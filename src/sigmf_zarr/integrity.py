@@ -37,6 +37,9 @@ STRING_DTYPE = "string"
 METADATA_DOMAIN = b"sigmf-zarr-metadata-v1\0"
 """Domain separator for recording and collection metadata hashes."""
 
+STORE_DOMAIN = b"sigmf-zarr-store-v1\0"
+"""Domain separator for the store-wide metadata hash."""
+
 
 def integrity_is_supported(value: object) -> bool:
     """Return whether an integrity object uses this format's algorithm.
@@ -350,6 +353,8 @@ def group_metadata_payload(
     group: Group,
     *,
     exclude_array_values: frozenset[str] = frozenset(),
+    exclude_groups: frozenset[str] = frozenset(),
+    exclude_integrity: bool = True,
     prefix: str = "",
 ) -> dict[str, object]:
     """Build a canonical logical metadata payload for a Zarr group.
@@ -357,6 +362,9 @@ def group_metadata_payload(
     Args:
         group: Group to describe.
         exclude_array_values: Relative array paths whose values are omitted.
+        exclude_groups: Immediate child groups omitted from the payload.
+        exclude_integrity: Whether to omit this group's own `integrity`
+            attribute. Child groups always keep theirs.
         prefix: Relative path used during recursion.
 
     Returns:
@@ -365,8 +373,10 @@ def group_metadata_payload(
     # Hashes cover the node metadata documents, never a consolidated copy.
     group = without_consolidated_metadata(group)
     attrs = dict(group.attrs)
-    # A resource hash cannot include the field that stores that hash.
-    attrs.pop(INTEGRITY_ATTR, None)
+    # A resource hash cannot include the field that stores that hash. Any other
+    # `integrity` attribute is ordinary content.
+    if exclude_integrity:
+        attrs.pop(INTEGRITY_ATTR, None)
     arrays: dict[str, object] = {}
     # Zarr does not guarantee member iteration order across store backends.
     for name in sorted(group.array_keys()):
@@ -384,12 +394,17 @@ def group_metadata_payload(
 
     groups: dict[str, object] = {}
     for name in sorted(group.group_keys()):
+        # Group exclusions are intentionally relative to the requested root.
+        if not prefix and name in exclude_groups:
+            continue
         child = group[name]
         assert isinstance(child, Group)
         child_prefix = f"{prefix}/{name}" if prefix else name
         groups[name] = group_metadata_payload(
             child,
             exclude_array_values=exclude_array_values,
+            exclude_groups=frozenset(),
+            exclude_integrity=False,
             prefix=child_prefix,
         )
     return {
@@ -403,6 +418,7 @@ def calculate_group_metadata_sha512(
     group: Group,
     *,
     exclude_array_values: frozenset[str] = frozenset(),
+    exclude_groups: frozenset[str] = frozenset(),
 ) -> str:
     """Hash the canonical logical metadata represented by a Zarr group.
 
@@ -412,6 +428,7 @@ def calculate_group_metadata_sha512(
     Args:
         group: Zarr group to hash.
         exclude_array_values: Relative array paths whose values are omitted.
+        exclude_groups: Immediate child groups omitted from the payload.
 
     Returns:
         Lowercase SHA-512 hexadecimal digest.
@@ -419,6 +436,7 @@ def calculate_group_metadata_sha512(
     payload = group_metadata_payload(
         group,
         exclude_array_values=exclude_array_values,
+        exclude_groups=exclude_groups,
     )
     return calculate_payload_sha512(payload, domain=METADATA_DOMAIN)
 
@@ -445,6 +463,7 @@ __all__ = [
     "INTEGRITY_ATTR",
     "INTEGRITY_VERSION",
     "METADATA_DOMAIN",
+    "STORE_DOMAIN",
     "STRING_DTYPE",
     "VARIABLE_LENGTH_ITEMSIZE",
     "array_slab_length",
