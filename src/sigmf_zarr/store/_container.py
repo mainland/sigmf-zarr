@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from os import PathLike, fspath
+from os import PathLike
 from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -25,6 +25,7 @@ from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import (
     ZarrFormat,
     _python_dimensions,
+    store_location,
 )
 
 
@@ -227,7 +228,12 @@ class SigMFZarrStore:
         existing target.
 
         Args:
-            store: Optional Zarr store backend.
+            store: Optional Zarr store backend, path, or URL. A string is a URL
+                only when it starts with an explicit scheme, as in
+                `s3://bucket/key`, `file:///data/a.zarr`, `memory://a`, or the
+                chained `simplecache::s3://bucket/key`. Any other string or
+                path-like object names a local directory, so `#` and `?` in it
+                are literal characters.
             overwrite: When true, recreate the target store.
             mode: Optional Zarr access mode. If omitted, defaults to `"w"` when
                 `overwrite` is true and `"a"` otherwise.
@@ -244,7 +250,9 @@ class SigMFZarrStore:
             ("w" if overwrite else "a") if mode is None else mode
         )
         self._store = (
-            fspath(store) if isinstance(store, str | PathLike) else store
+            store_location(store)
+            if isinstance(store, str | PathLike)
+            else store
         )
         self._mode = resolved_mode
         resolved_format = zarr_format
@@ -525,7 +533,10 @@ class SigMFZarrStore:
         This operation raises `FileNotFoundError` if the target does not exist.
 
         Args:
-            store: Zarr store backend, path, or URL.
+            store: Zarr store backend, path, or URL. A string is a URL only
+                when it starts with an explicit scheme, such as `s3://` or
+                `file://`. Any other string or path-like object names a local
+                directory.
             mode: `"r"` for read-only access or `"r+"` for writes.
             storage_options: Optional backend-specific storage options.
             zarr_format: Optional physical Zarr format requirement. When
@@ -561,8 +572,10 @@ class SigMFZarrStore:
         """Create an empty SigMF-Zarr store.
 
         Args:
-            store: Optional Zarr store backend, path, or URL. When omitted, the
-                store is held in memory.
+            store: Optional Zarr store backend, path, or URL. A string is a URL
+                only when it starts with an explicit scheme, such as `s3://` or
+                `file://`. Any other string or path-like object names a local
+                directory. When omitted, the store is held in memory.
             overwrite: Whether to replace existing content at the target.
             storage_options: Optional backend-specific storage options.
             zarr_format: Physical Zarr format. Defaults to Zarr format 3.
