@@ -20,7 +20,10 @@ from dataclasses import replace
 from typing import Any
 
 from zarr.core.array import Array
+from zarr.core.common import ZarrFormat
 from zarr.core.group import AsyncGroup, Group
+from zarr.core.sync import sync
+from zarr.storage import StorePath
 
 
 def without_consolidated_metadata(group: Group) -> Group:
@@ -43,6 +46,31 @@ def without_consolidated_metadata(group: Group) -> Group:
         AsyncGroup(
             metadata=replace(metadata, consolidated_metadata=None),
             store_path=group.store_path,
+        )
+    )
+
+
+def open_group(store_path: StorePath, *, zarr_format: ZarrFormat) -> Group:
+    """Open an existing group without reading consolidated metadata.
+
+    `Group.open()` reads consolidated metadata whenever it is present and
+    offers no way to decline it.
+
+    This operation raises `FileNotFoundError` if no group exists at
+    `store_path`.
+
+    Args:
+        store_path: Location of the group.
+        zarr_format: Physical Zarr format of the group.
+
+    Returns:
+        Group handle read from the group's own metadata document.
+    """
+    return Group(
+        sync(
+            AsyncGroup.open(
+                store_path, zarr_format=zarr_format, use_consolidated=False
+            )
         )
     )
 
@@ -89,4 +117,4 @@ def members(
     return tuple(found)
 
 
-__all__ = ["members", "without_consolidated_metadata"]
+__all__ = ["members", "open_group", "without_consolidated_metadata"]
