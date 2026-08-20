@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 from numcodecs import CRC32C, Blosc
 from zarr.codecs import BloscCodec
 
 from sigmf_zarr.json import JSONValue
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
+from sigmf_zarr.store._recording import _exact_samples
 
 
 def test_default_sample_chunks_preserves_existing_default() -> None:
@@ -614,3 +616,10 @@ def test_set_global_field_rejects_unencodable_keys(tmp_path: Path) -> None:
         recording.set_global_field("test:\ud800", 1)
     assert "test:\ud800" not in recording.global_metadata
     SigMFZarrStore.open(path).recordings.open("rec")
+
+
+def test_exact_integer_conversion() -> None:
+    """Preserve representable integers and reject wraparound."""
+    np.testing.assert_array_equal(_exact_samples([127], "int8"), [127])
+    with pytest.raises(ValueError, match="without changing"):
+        _exact_samples([128], "int8")
