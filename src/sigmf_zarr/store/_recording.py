@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import numpy as np
 import numpy.typing as npt
+from numcodecs import CRC32C as NumcodecsCRC32C
 from numcodecs import Blosc as NumcodecsBlosc
 from numcodecs import GZip as NumcodecsGZip
 from numcodecs import Zstd as NumcodecsZstd
@@ -20,14 +22,19 @@ from zarr.codecs import (
     ZstdCodec,
 )
 from zarr.core.array import (
+    Array,
     CompressorLike,
     CompressorsLike,
     ShardsLike,
 )
+from zarr.core.group import Group
 
+from sigmf_zarr._consolidated import without_consolidated_metadata
 from sigmf_zarr._dtype import (
     has_complex_iq_planes,
     is_integer_scalar,
+    is_logical_sample_dtype,
+    is_numeric_sample_dtype,
 )
 from sigmf_zarr.json import (
     JSONObject,
@@ -35,6 +42,7 @@ from sigmf_zarr.json import (
     json_object,
     json_object_list,
 )
+from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store._common import (
     DEFAULT_SAMPLE_CHUNK_BYTES,
     ChecksumName,
@@ -92,6 +100,86 @@ class SigMFRecording:
 
     _INTEGRITY_METADATA_FIELD: ClassVar[str] = "metadata_sha512"
     """Internal integrity field containing the logical metadata hash."""
+
+    def _validate_metadata_attrs(self) -> None:
+        """Validate recording JSON attributes and stored dtype metadata.
+
+        Raises:
+            ValueError: If metadata is malformed, the declared dtype is not
+                numeric, is not the canonical NumPy dtype string, is
+                big-endian, or does not describe the samples array, or a
+                complex dtype is declared with an `iq` axis.
+        """
+        global_metadata = json_object(
+            self._raw_group.attrs.get("global", {}),
+            name=f"recording {self.name!r} global metadata",
+        )
+        declarations = json_object_list(
+            global_metadata.get("core:extensions", []), name="core:extensions"
+        )
+        managed = [
+            entry
+            for entry in declarations
+            if entry.get("name") == self.ZARR_EXTENSION_NAMESPACE
+        ]
+        if (
+            len(managed) != 1
+            or managed[0].get("version") != self.ZARR_EXTENSION_VERSION
+            or managed[0].get("optional") is not True
+        ):
+            raise ValueError(
+                f"Recording {self.name!r} core:extensions must declare "
+                f"one optional {self.ZARR_EXTENSION_NAMESPACE!r} extension "
+                f"with version {self.ZARR_EXTENSION_VERSION!r}"
+            )
+        json_object_list(
+            self._raw_group.attrs.get("captures", []),
+            name=f"recording {self.name!r} captures",
+        )
+        json_object_list(
+            self._raw_group.attrs.get("annotations", []),
+            name=f"recording {self.name!r} annotations",
+        )
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:dtype"
+        declared_dtype = global_metadata.get(field)
+        if not isinstance(declared_dtype, str):
+            raise ValueError(
+                f"Recording {self.name!r} is missing required {field!r} "
+                "metadata"
+            )
+        try:
+            normalized_dtype = np.dtype(declared_dtype).str
+        except TypeError as exc:
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r}: "
+                f"{declared_dtype!r}"
+            ) from exc
+        if not is_numeric_sample_dtype(declared_dtype):
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                "is not a Boolean, integer, floating-point, or complex dtype"
+            )
+        if not is_logical_sample_dtype(declared_dtype):
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                "must use little-endian byte order"
+            )
+        # Other spellings, such as `float32` or `=f4`, would change the
+        # metadata hash for identical content and need NumPy to interpret.
+        if normalized_dtype != declared_dtype:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                f"is not the canonical dtype string {normalized_dtype!r}"
+            )
+        actual_dtype = np.dtype(cast(Any, self._samples_array.dtype)).str
+        if normalized_dtype != actual_dtype:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                f"does not match samples dtype {actual_dtype!r}"
+            )
+        type(self)._check_complex_axes(
+            np.dtype(declared_dtype), self._stored_sample_axes()
+        )
 
     @staticmethod
     def _check_complex_axes(
@@ -611,6 +699,171 @@ class SigMFRecording:
                 )
         return axes
 
+    def _stored_sample_shape(self) -> tuple[int, ...]:
+        """Return the stored logical sample shape metadata.
+
+        Returns:
+            Logical sample shape stored in global metadata.
+
+        Raises:
+            ValueError: If the metadata is missing or malformed.
+        """
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"
+        value = self.global_metadata.get(field)
+        if not isinstance(value, list):
+            raise ValueError(
+                f"Recording {self.name!r} is missing required {field!r} "
+                "metadata"
+            )
+
+        sample_shape: list[int] = []
+        for dim in value:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError(
+                    f"Recording {self.name!r} has invalid {field!r} "
+                    f"metadata: {value!r}"
+                )
+            sample_shape.append(dim)
+        return tuple(sample_shape)
+
+    def _stored_sample_axes(self) -> tuple[str, ...]:
+        """Return the stored logical sample-axis metadata.
+
+        Returns:
+            Logical sample-axis names stored in global metadata.
+
+        Raises:
+            ValueError: If the metadata is missing or malformed.
+        """
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:sample-axes"
+        value = self.global_metadata.get(field)
+        if not isinstance(value, list):
+            raise ValueError(
+                f"Recording {self.name!r} is missing required {field!r} "
+                "metadata"
+            )
+        if not all(isinstance(axis, str) for axis in value):
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r} metadata: "
+                f"{value!r}"
+            )
+        return tuple(cast(list[str], value))
+
+    def _validate_sample_array_shape(self) -> None:
+        """Validate that sample rank agrees with stored sample shape.
+
+        Raises:
+            ValueError: If the sample array rank is inconsistent with
+                `sigmf-zarr:sample-shape` or `sigmf-zarr:sample-axes`.
+        """
+        sample_shape = self._stored_sample_shape()
+        _ = self.sample_axes
+        actual_shape = (
+            tuple(int(dim) for dim in self.samples.shape[1:])
+            if self.batched
+            else tuple(int(dim) for dim in self.samples.shape)
+        )
+        if actual_shape != sample_shape:
+            raise ValueError(
+                f"Recording {self.name!r} sample array shape {actual_shape!r} "
+                "is inconsistent with stored "
+                f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape "
+                f"{sample_shape!r}"
+            )
+
+    def _validate_item_metadata_array(self) -> None:
+        """Validate optional per-item metadata storage.
+
+        Raises:
+            ValueError: If the recording layout, array shape, checksum, or an
+                encoded metadata entry is invalid.
+        """
+        present = "item_metadata" in self._raw_group.array_keys()
+        if not present:
+            return
+        if not self.batched:
+            raise ValueError(
+                f"Recording {self.name!r} has item_metadata but is not batched"
+            )
+
+        item_metadata = self._item_metadata_array
+        expected_shape = (len(self),)
+        if item_metadata.shape != expected_shape:
+            raise ValueError(
+                f"Recording {self.name!r} item_metadata shape "
+                f"{item_metadata.shape!r} does not match item axis shape "
+                f"{expected_shape!r}"
+            )
+        array_metadata = cast(Any, item_metadata.metadata)
+        if self._store.zarr_format == 2:
+            filters = array_metadata.filters or ()
+            has_crc32c = any(
+                isinstance(codec, NumcodecsCRC32C) for codec in filters
+            )
+        else:
+            has_crc32c = type(self)._codecs_have_crc32c(array_metadata.codecs)
+        if not has_crc32c:
+            raise ValueError(
+                f"Recording {self.name!r} item_metadata chunks must use CRC32C"
+            )
+
+        # Validate by physical chunk to bound memory and avoid one read per
+        # item on remote stores.
+        chunk_length = max(int(item_metadata.chunks[0]), 1)
+        for start in range(0, len(self), chunk_length):
+            stop = min(start + chunk_length, len(self))
+            encoded_entries = np.asarray(
+                item_metadata[start:stop], dtype=object
+            )
+            for offset, raw in enumerate(encoded_entries):
+                item_index = start + offset
+                type(self)._decode_item_metadata_entry(
+                    raw,
+                    item_index=item_index,
+                )
+
+    def _validate_channel_metadata_groups(self) -> None:
+        """Validate channel count metadata and channel subgroups.
+
+        Raises:
+            ValueError: If the stored channel count or subgroup names do not
+                match the declared sample axes.
+        """
+        if "channels" not in self._raw_group.group_keys():
+            raise ValueError(
+                f"Recording {self.name!r} is missing required 'channels' group"
+            )
+
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:num-channels"
+        declared = self.global_metadata.get(field)
+        if (
+            isinstance(declared, bool)
+            or not isinstance(declared, int)
+            or declared <= 0
+        ):
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r} metadata: "
+                f"{declared!r}"
+            )
+        if declared != self.num_channels:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared} does "
+                f"not match channel axis length {self.num_channels}"
+            )
+
+        expected_groups = (
+            {str(index) for index in range(self.num_channels)}
+            if "channel" in self.sample_axes
+            else set()
+        )
+        actual_groups = set(self._channels_group.group_keys())
+        if actual_groups != expected_groups:
+            raise ValueError(
+                f"Recording {self.name!r} channel groups "
+                f"{sorted(actual_groups)!r} do not match expected channels "
+                f"{sorted(expected_groups)!r}"
+            )
+
     @classmethod
     def _codecs_have_crc32c(cls, codecs: Sequence[object]) -> bool:
         """Return whether a codec pipeline protects sample chunks with CRC32C.
@@ -631,3 +884,320 @@ class SigMFRecording:
             ):
                 return True
         return False
+
+    def _validate_sample_checksum(self) -> None:
+        """Validate checksum metadata against the sample codec pipeline.
+
+        Raises:
+            ValueError: If checksum metadata is invalid or disagrees with the
+                sample array codecs.
+        """
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:checksum"
+        declared = self.global_metadata.get(field)
+        if declared is not None and declared != "crc32c":
+            raise ValueError(
+                f"Recording {self.name!r} has unsupported {field!r} "
+                f"metadata: {declared!r}"
+            )
+        if self._store.zarr_format == 2:
+            filters = cast(
+                Sequence[object],
+                getattr(self.samples.metadata, "filters", ()) or (),
+            )
+            has_crc32c = any(
+                isinstance(codec, NumcodecsCRC32C) for codec in filters
+            )
+        else:
+            codecs = cast(
+                Sequence[object],
+                getattr(self.samples.metadata, "codecs", ()),
+            )
+            has_crc32c = type(self)._codecs_have_crc32c(codecs)
+        actual: ChecksumName | None = "crc32c" if has_crc32c else None
+        if declared != actual:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared!r} "
+                f"does not match sample codec checksum {actual!r}"
+            )
+
+    def __len__(self) -> int:
+        """Return the number of batch items or one unbatched recording.
+
+        Returns:
+            Number of logical items in the recording.
+        """
+        return int(self.samples.shape[0]) if self.batched else 1
+
+    @property
+    def name(self) -> str:
+        """Recording identifier relative to the `recordings/` group.
+
+        Returns:
+            Recording name.
+        """
+        return self._recording_name
+
+    @property
+    def _raw_group(self) -> Group:
+        """Writable recording group used by managed implementation code.
+
+        Returns:
+            Backing Zarr group.
+        """
+        return without_consolidated_metadata(
+            cast(Group, self._store._recordings_group[self._recording_name])
+        )
+
+    @property
+    def _samples_array(self) -> Array[Any]:
+        """Writable sample array used by managed mutation paths.
+
+        Returns:
+            Backing Zarr sample array.
+        """
+        return cast(Array[Any], self._raw_group["samples"])
+
+    @property
+    def samples(self) -> ReadOnlyArray:
+        """Chunked sample array for the recording.
+
+        Returns:
+            Read-only Zarr sample array view.
+        """
+        return ReadOnlyArray(self._samples_array)
+
+    @property
+    def _channels_group(self) -> Group:
+        """Writable channel group used by managed implementation code.
+
+        Returns:
+            Backing channels group.
+        """
+        return without_consolidated_metadata(
+            cast(Group, self._raw_group["channels"])
+        )
+
+    @property
+    def sample_shape(self) -> tuple[int, ...]:
+        """Per-sample tensor shape.
+
+        This is the stored logical sample shape. When the recording is batched,
+        it excludes the leading batch axis.
+
+        Returns:
+            Per-sample tensor shape.
+        """
+        return self._stored_sample_shape()
+
+    @property
+    def sample_axes(self) -> tuple[str, ...]:
+        """Axis names for one logical sample item.
+
+        This operation raises `ValueError` if the stored axis metadata is
+        invalid.
+
+        Returns:
+            Sample-axis names corresponding to `sample_shape`.
+        """
+        return type(self)._normalize_sample_axes(
+            self.sample_shape,
+            sample_axes=self._stored_sample_axes(),
+        )
+
+    @property
+    def runtime_axes(self) -> tuple[str, ...]:
+        """Axis names for the actual sample array.
+
+        Returns:
+            Runtime axis names, including leading `item` for batched
+            recordings.
+        """
+        if self.batched:
+            return ("item", *self.sample_axes)
+        return self.sample_axes
+
+    def axis_index(self, axis_name: str) -> int:
+        """Return the runtime index for a named sample axis.
+
+        Args:
+            axis_name: Axis name to locate.
+
+        Returns:
+            Axis index in the actual `samples` array.
+
+        Raises:
+            ValueError: If the axis is not present.
+        """
+        try:
+            return self.runtime_axes.index(axis_name)
+        except ValueError as exc:
+            raise ValueError(
+                f"Recording {self.name!r} has no axis {axis_name!r}"
+            ) from exc
+
+    @property
+    def num_channels(self) -> int:
+        """Number of simultaneous sample channels.
+
+        Returns:
+            Explicit channel-axis length, or one when no channel axis is
+            declared.
+        """
+        if "channel" not in self.sample_axes:
+            return 1
+        return int(self.samples.shape[self.axis_index("channel")])
+
+    @property
+    def batched(self) -> bool:
+        """Whether the stored sample array includes a batch axis.
+
+        Returns:
+            True when the sample array has a leading batch axis.
+
+        Raises:
+            ValueError: If the sample array rank is inconsistent with
+                `sigmf-zarr:sample-shape`.
+        """
+        stored_sample_shape = self._stored_sample_shape()
+        sample_ndim = len(self.samples.shape)
+        sample_shape_ndim = len(stored_sample_shape)
+
+        if sample_ndim == sample_shape_ndim:
+            return False
+        if sample_ndim == sample_shape_ndim + 1:
+            return True
+        raise ValueError(
+            f"Recording {self.name!r} sample array rank {sample_ndim} "
+            "is inconsistent with stored "
+            f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape "
+            f"{stored_sample_shape!r}"
+        )
+
+    @property
+    def has_item_metadata(self) -> bool:
+        """Whether this batched recording has per-item metadata.
+
+        Returns:
+            True when the optional `item_metadata` array is present.
+        """
+        return "item_metadata" in self._raw_group.array_keys()
+
+    @property
+    def _item_metadata_array(self) -> Array[Any]:
+        """Writable item metadata array used by managed mutation paths.
+
+        Returns:
+            Backing item metadata array.
+
+        Raises:
+            KeyError: If no per-item metadata array is present.
+        """
+        if not self.has_item_metadata:
+            raise KeyError("item_metadata")
+        return cast(Array[Any], self._raw_group["item_metadata"])
+
+    @property
+    def global_metadata(self) -> JSONObject:
+        """SigMF-like global metadata object for the recording.
+
+        Returns:
+            Recording global metadata.
+        """
+        return cast(JSONObject, self._raw_group.attrs.get("global", {}))
+
+    @classmethod
+    def _normalize_item_metadata_entry(
+        cls,
+        value: JSONObject | None,
+        *,
+        name: str,
+    ) -> JSONObject:
+        """Validate and copy one per-item metadata bundle.
+
+        Args:
+            value: Metadata bundle or `None` for no item-specific metadata.
+            name: Human-readable value name for errors.
+
+        Returns:
+            Normalized metadata bundle.
+
+        Raises:
+            ValueError: If the bundle has unknown keys, malformed SigMF
+                sections, storage-level overrides, or non-JSON values.
+        """
+        if value is None:
+            return {}
+        entry = json_object(value, name=name)
+        allowed_keys = {"global", "captures", "annotations"}
+        unknown_keys = set(entry) - allowed_keys
+        if unknown_keys:
+            raise ValueError(
+                f"{name} has unsupported keys {sorted(unknown_keys)!r}"
+            )
+
+        normalized: JSONObject = {}
+        if "global" in entry:
+            item_global = json_object(
+                entry["global"],
+                name=f"{name} global metadata",
+            )
+            forbidden = [
+                key
+                for key in item_global
+                if key == "core:extensions"
+                or key.startswith(f"{cls.ZARR_EXTENSION_NAMESPACE}:")
+            ]
+            if forbidden:
+                raise ValueError(
+                    f"{name} global metadata cannot override storage "
+                    f"fields {sorted(forbidden)!r}"
+                )
+            normalized["global"] = dict(item_global)
+        if "captures" in entry:
+            normalized["captures"] = cast(
+                JSONValue,
+                json_object_list(
+                    entry["captures"],
+                    name=f"{name} captures",
+                ),
+            )
+        if "annotations" in entry:
+            normalized["annotations"] = cast(
+                JSONValue,
+                json_object_list(
+                    entry["annotations"],
+                    name=f"{name} annotations",
+                ),
+            )
+        return normalized
+
+    @classmethod
+    def _decode_item_metadata_entry(
+        cls,
+        raw: object,
+        *,
+        item_index: int,
+    ) -> JSONObject:
+        """Decode and validate one stored per-item metadata bundle.
+
+        Args:
+            raw: Encoded JSON value read from the Zarr array.
+            item_index: Item-axis index used in validation errors.
+
+        Returns:
+            Validated item metadata bundle.
+
+        Raises:
+            ValueError: If the stored value is not a valid metadata bundle.
+        """
+        name = f"stored item_metadata[{item_index}]"
+        try:
+            decoded = json.loads(str(raw))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name} is not valid JSON") from exc
+        except RecursionError as exc:
+            raise ValueError(f"{name} is nested too deeply") from exc
+        return cls._normalize_item_metadata_entry(
+            json_object(decoded, name=name),
+            name=name,
+        )
