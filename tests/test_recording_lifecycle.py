@@ -11,6 +11,37 @@ from zarr.core.array import ShardsLike
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 
 
+def test_recordings_open_and_create_are_strict(tmp_path: Path) -> None:
+    """Recordings must be opened only when present and created explicitly.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    with pytest.raises(KeyError):
+        store.recordings.open("missing")
+    with pytest.raises(KeyError):
+        store.recordings["missing"]
+    assert store.list_recordings() == ()
+
+    store.recordings.create(
+        "rec", sample_shape=(4,), global_metadata={"test:label": "first"}
+    )
+    with pytest.raises(ValueError, match="already exists"):
+        store.recordings.create("rec", sample_shape=(8,))
+    original = store.recordings["rec"]
+    assert original.sample_shape == (4,)
+    assert original.global_metadata["test:label"] == "first"
+
+    replaced = store.recordings.create(
+        "rec", sample_shape=(8,), overwrite=True
+    )
+    assert replaced.sample_shape == (8,)
+    assert "test:label" not in replaced.global_metadata
+    with pytest.raises(ValueError, match="requires create=True"):
+        SigMFRecording(store, "rec", overwrite=True)
+
+
 @pytest.mark.parametrize(
     ("batched", "dtype", "sample_shape", "sample_axes", "chunks"),
     [
@@ -50,10 +81,8 @@ def test_created_recordings_use_one_mebibyte_growth_chunks(
         chunks: Expected chunk shape.
     """
     store = SigMFZarrStore.create(tmp_path / "store.zarr")
-    recording = SigMFRecording(
-        store,
+    recording = store.recordings.create(
         "rec",
-        create=True,
         batched=batched,
         sample_dtype=dtype,
         sample_shape=sample_shape,
@@ -90,10 +119,8 @@ def test_default_chunks_divide_explicit_shards(
         chunks: Expected chunk shape.
     """
     store = SigMFZarrStore.create(tmp_path / "store.zarr")
-    recording = SigMFRecording(
-        store,
+    recording = store.recordings.create(
         "rec",
-        create=True,
         batched=batched,
         sample_shape=sample_shape,
         sample_axes=sample_axes,
@@ -121,13 +148,8 @@ def test_default_chunks_divide_every_shard_form(
         shards: Explicit shard shape in a non-tuple form.
     """
     store = SigMFZarrStore.create(tmp_path / "store.zarr")
-    recording = SigMFRecording(
-        store,
-        "rec",
-        create=True,
-        batched=True,
-        sample_shape=(2, 128),
-        sample_shards=shards,
+    recording = store.recordings.create(
+        "rec", batched=True, sample_shape=(2, 128), sample_shards=shards
     )
     assert recording.samples.chunks == (64, 2, 128)
     assert recording.samples.shards == (64, 2, 128)
@@ -140,12 +162,7 @@ def test_explicit_sample_chunks_are_retained(tmp_path: Path) -> None:
         tmp_path: Pytest temporary path fixture.
     """
     store = SigMFZarrStore.create(tmp_path / "store.zarr")
-    recording = SigMFRecording(
-        store,
-        "rec",
-        create=True,
-        batched=True,
-        sample_shape=(2, 8),
-        sample_chunks=(16, 2, 8),
+    recording = store.recordings.create(
+        "rec", batched=True, sample_shape=(2, 8), sample_chunks=(16, 2, 8)
     )
     assert recording.samples.chunks == (16, 2, 8)
