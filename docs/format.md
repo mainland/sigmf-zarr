@@ -178,7 +178,8 @@ The extension defines these `global` fields. Every field is required:
   `null` rather than omit it.
 
 These fields describe the stored `samples` array, and a writer must keep them
-consistent with it.
+consistent with it. The Python API maintains them during creation and rejects
+direct assignment through `set_global_field()`.
 
 A recording is treated as batched when
 `samples.ndim == len(sigmf-zarr:sample-shape) + 1`. The leading runtime axis is

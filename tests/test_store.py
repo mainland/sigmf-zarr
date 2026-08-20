@@ -497,6 +497,35 @@ def test_recording_creation_replaces_supplied_zarr_metadata(
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
+def test_extension_updates_preserve_the_managed_declaration(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Extension edits retain the storage declaration and other namespaces.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    own = SigMFRecording._zarr_extension_declaration()
+    other = {"name": "other", "version": "1.0.0", "optional": True}
+    stale = {"name": "sigmf-zarr", "version": "stale", "optional": False}
+    for declarations in ([], [other], [stale, other, stale]):
+        recording.set_global_field("core:extensions", declarations)
+        expected = [other, own] if other in declarations else [own]
+        assert recording.global_metadata["core:extensions"] == expected
+        assert (
+            store.recordings["rec"].global_metadata
+            == recording.global_metadata
+        )
+    with pytest.raises(ValueError, match="core:extensions"):
+        recording.set_global_field("core:extensions", ["invalid"])
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
 @pytest.mark.parametrize(
     "declarations",
     [
@@ -528,6 +557,28 @@ def test_open_rejects_invalid_storage_extension_declarations(
         store.recordings.open("rec")
 
 
+def test_set_global_field_rejects_managed_storage_fields(
+    tmp_path: Path,
+) -> None:
+    """Storage fields must stay consistent with the sample array.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create("rec", sample_shape=(2, 8))
+    original = recording.global_metadata
+    for key, value in (
+        ("sigmf-zarr:sample-shape", [3]),
+        ("sigmf-zarr:sample-axes", ["time", "iq"]),
+        ("sigmf-zarr:dtype", "<i2"),
+    ):
+        with pytest.raises(ValueError, match="managed by the recording"):
+            recording.set_global_field(key, value)
+    assert recording.global_metadata == original
+    assert store.recordings["rec"].sample_shape == (2, 8)
+
+
 def test_recording_open_rejects_invalid_sample_shape_rank(
     tmp_path: Path,
 ) -> None:
@@ -548,3 +599,18 @@ def test_recording_open_rejects_invalid_sample_shape_rank(
 
     with pytest.raises(ValueError, match="same length as sample_shape"):
         store.recordings.open("rec")
+
+
+def test_set_global_field_rejects_unencodable_keys(tmp_path: Path) -> None:
+    """A key with a lone surrogate must not break the next open.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(path)
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    with pytest.raises(ValueError, match="lone surrogates"):
+        recording.set_global_field("test:\ud800", 1)
+    assert "test:\ud800" not in recording.global_metadata
+    SigMFZarrStore.open(path).recordings.open("rec")
