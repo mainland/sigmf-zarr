@@ -245,6 +245,34 @@ recording.add_index(
 Index length must match the selected runtime axis. For example, an `item`
 index on a batched recording with `16` items must have length `16`.
 
+## Channel metadata
+
+Supply one metadata object for each explicit sample channel when creating a
+recording:
+
+```python
+recording = store.recordings.create(
+    "dual-polarized",
+    batched=False,
+    sample_shape=(2, 2, 2048),
+    sample_axes=("channel", "iq", "time"),
+    channel_metadata=[
+        {"antenna:element": 0, "antenna:polarization": "H"},
+        {"antenna:element": 1, "antenna:polarization": "V"},
+    ],
+)
+
+print(recording.channel_metadata(0))
+recording.set_channel_metadata(
+    1,
+    {"antenna:element": 1, "antenna:gain": 12.5},
+)
+```
+
+Channel metadata is stored in numbered groups under `channels/`. A recording
+without an explicit channel axis has one implicit channel and an empty
+`channels/` group.
+
 ## Integrity
 
 New sample arrays use per-chunk CRC32C checksums by default. Zarr validates the

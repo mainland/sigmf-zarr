@@ -2431,6 +2431,36 @@ class SigMFRecording:
             raise IndexError(channel_index)
         return cast(Group, self._channels_group[str(position)])
 
+    def set_channel_metadata(
+        self,
+        channel_index: int | np.integer[Any],
+        metadata: JSONObject,
+    ) -> None:
+        """Replace metadata for one explicit sample channel.
+
+        This operation raises `TypeError` if the channel index is Boolean or
+        not an integer.
+
+        This operation raises `ValueError` if the recording has no channel axis
+        or metadata is not JSON serializable.
+
+        This operation raises `IndexError` if the channel index is out of
+        range.
+
+        Args:
+            channel_index: Zero-based channel index.
+            metadata: JSON-compatible channel metadata object.
+        """
+        channel = self._channel_group(channel_index)
+        copied = json_object(
+            dict(metadata),
+            name=f"channel {channel_index} metadata",
+        )
+        self._invalidate_integrity(metadata=True)
+        # One write replaces every attribute, so a failure cannot leave the
+        # channel with only some of its old or new attributes.
+        channel.attrs.put(cast(dict[str, Any], copied))
+
     def _append_capture(
         self,
         capture: JSONObject | None,
