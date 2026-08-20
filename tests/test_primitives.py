@@ -1,0 +1,81 @@
+"""Tests for JSON validation, read-only views, and canonical hashing."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from sigmf_zarr.json import json_object, json_object_list, json_value
+
+
+def test_json_value_detaches_nested_containers() -> None:
+    """Validated JSON must not share containers with the input."""
+    source: dict[str, Any] = {"list": [1, {"x": None}], "flag": True}
+    result = json_value(source, name="value")
+    assert result == source
+    assert isinstance(result, dict)
+    result_list = result["list"]
+    assert isinstance(result_list, list)
+    assert result_list is not source["list"]
+    assert result_list[1] is not source["list"][1]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {1: "integer key"},
+        {"x": float("nan")},
+        [float("inf")],
+        ("tuple",),
+        {"nested": [object()]},
+        {"x": "\udc80"},
+        {"\ud800": 1},
+    ],
+)
+def test_json_value_rejects_non_json_values(value: object) -> None:
+    """Non-string keys, non-finite numbers, and other types are rejected.
+
+    Lone surrogates have no UTF-8 encoding, so canonical hashing could not
+    encode them.
+
+    Args:
+        value: Invalid candidate.
+    """
+    with pytest.raises(ValueError, match="Expected value"):
+        json_value(value, name="value")
+
+
+def _nested_list(depth: int) -> object:
+    """Return a scalar wrapped in `depth` lists.
+
+    Args:
+        depth: Number of enclosing lists.
+
+    Returns:
+        Nested list value.
+    """
+    value: object = 0
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_json_value_limits_nesting_depth() -> None:
+    """Deep values must fail with ValueError, not RecursionError."""
+    assert json_value(_nested_list(128), name="value") is not None
+    for depth in (129, 100_000):
+        with pytest.raises(ValueError, match="nested at most 128 levels"):
+            json_value(_nested_list(depth), name="value")
+
+
+def test_json_object_helpers_require_objects() -> None:
+    """Object and object-list helpers reject other JSON values."""
+    assert json_object({"a": 1}, name="value") == {"a": 1}
+    assert json_object_list([{"a": 1}], name="value") == [{"a": 1}]
+    with pytest.raises(ValueError, match="JSON object"):
+        json_object([], name="value")
+    with pytest.raises(ValueError, match="list of JSON objects"):
+        json_object_list({}, name="value")
+    with pytest.raises(ValueError, match=r"value\[0\]"):
+        json_object_list([1], name="value")
