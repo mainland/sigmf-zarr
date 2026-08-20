@@ -76,6 +76,20 @@ compatibility does not require or support the older zarr-python 2.x runtime.
 The logical groups, arrays, attributes, and SigMF-Zarr metadata fields are the
 same in both formats.
 
+## Channel metadata
+
+The implementation can infer default axes for common shapes:
+
+- Rank 1: `(time)`
+- Rank 2 with first dimension `2`: `(iq, time)`
+- Rank 2 with second dimension `2`: `(time, iq)`
+- Rank 2 otherwise: `(channel, time)`
+- Rank 3 with middle dimension `2`: `(channel, iq, time)`
+- Rank 3 with first dimension `2`: `(iq, channel, time)`
+- Rank 3 with last dimension `2`: `(time, channel, iq)`
+
+For other shapes, writers should provide `sample_axes` explicitly.
+
 ## Logical integrity
 
 Sample chunks use CRC32C by default. In Zarr format 3, CRC32C is the final

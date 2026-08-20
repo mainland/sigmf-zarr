@@ -347,3 +347,94 @@ class SigMFRecording:
             "bytes-to-bytes codec or codec mapping, or a numcodecs Blosc, "
             "Zstd, or GZip codec"
         )
+
+    @classmethod
+    def _default_sample_axes(
+        cls,
+        sample_shape: tuple[int, ...],
+    ) -> tuple[str, ...]:
+        """Infer a default axis order for a logical sample shape.
+
+        Args:
+            sample_shape: Logical sample shape.
+
+        Returns:
+            Inferred sample-axis names.
+
+        Raises:
+            ValueError: If the shape cannot be mapped to default axes.
+        """
+        if len(sample_shape) == 1:
+            return ("time",)
+        if len(sample_shape) == 2:
+            if sample_shape[0] == 2:
+                return ("iq", "time")
+            if sample_shape[1] == 2:
+                return ("time", "iq")
+            return ("channel", "time")
+        if len(sample_shape) == 3:
+            if sample_shape[1] == 2:
+                return ("channel", "iq", "time")
+            if sample_shape[0] == 2:
+                return ("iq", "channel", "time")
+            if sample_shape[2] == 2:
+                return ("time", "channel", "iq")
+        raise ValueError(
+            f"sample_axes must be provided for sample_shape {sample_shape!r}"
+        )
+
+    @classmethod
+    def _normalize_sample_axes(
+        cls,
+        sample_shape: tuple[int, ...],
+        *,
+        sample_axes: tuple[str, ...] | None,
+    ) -> tuple[str, ...]:
+        """Validate and normalize sample-axis metadata.
+
+        Args:
+            sample_shape: Logical sample shape.
+            sample_axes: Optional axis names for the sample shape.
+
+        Returns:
+            Normalized axis-name tuple.
+
+        Raises:
+            ValueError: If axis metadata is missing, ambiguous, or invalid.
+        """
+        axes = (
+            cls._default_sample_axes(sample_shape)
+            if sample_axes is None
+            else tuple(sample_axes)
+        )
+        if len(axes) != len(sample_shape):
+            raise ValueError(
+                "sample_axes must have the same length as sample_shape: "
+                f"got {axes!r} for {sample_shape!r}"
+            )
+        if len(set(axes)) != len(axes):
+            raise ValueError(
+                f"sample_axes must not contain duplicates: {axes!r}"
+            )
+        if "item" in axes:
+            raise ValueError(
+                "sample_axes must not contain reserved axis 'item'"
+            )
+        if axes.count("time") != 1:
+            raise ValueError(
+                "sample_axes must contain exactly one 'time' axis"
+            )
+        if axes.count("iq") > 1:
+            raise ValueError("sample_axes may contain at most one 'iq' axis")
+        if axes.count("channel") > 1:
+            raise ValueError(
+                "sample_axes may contain at most one 'channel' axis"
+            )
+        if "iq" in axes:
+            iq_axis = axes.index("iq")
+            if sample_shape[iq_axis] != 2:
+                raise ValueError(
+                    "The 'iq' axis must have length 2, got "
+                    f"{sample_shape[iq_axis]}"
+                )
+        return axes
