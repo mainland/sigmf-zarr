@@ -94,3 +94,18 @@ def test_index_validity_requires_a_boolean() -> None:
     assert index_marker_error("snr", {}) is None
     assert index_marker_error("snr", {"sigmf-zarr:valid": True}) is None
     assert index_marker_error("snr", {"sigmf-zarr:valid": 1}) is not None
+
+
+def test_batched_chunks_fit_the_item_shard() -> None:
+    """Keep the I/Q and time dimensions intact within a batch shard."""
+    from sigmf_zarr.store._recording import SigMFRecording
+
+    chunks = SigMFRecording._default_creation_chunks(
+        "float32",
+        (2, 8),
+        sample_axes=("iq", "time"),
+        batched=True,
+        sample_shards=(16, 2, 8),
+    )
+    assert chunks[1:] == (2, 8)
+    assert 16 % chunks[0] == 0

@@ -14,6 +14,9 @@ from sigmf_zarr._dtype import is_integer_scalar
 type ZarrFormat = Literal[2, 3]
 """Supported physical Zarr storage formats."""
 
+DEFAULT_SAMPLE_CHUNK_BYTES = 1024 * 1024
+"""Target logical chunk size for recordings created without explicit chunks."""
+
 
 ZARR_METADATA_KEYS = frozenset(
     {".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"}
