@@ -405,6 +405,8 @@ class SigMFZarrStore:
       indexes aligned with sample axes.
     - The `recordings/<recording_name>/channels/` group stores channel
       metadata.
+    - The optional `recordings/<recording_name>/item_metadata` array stores
+      per-item JSON metadata bundles.
     - The `collections/<collection_name>` group stores relationships among
       recordings.
     - The `indexes/` group stores optional cross-recording indexes.
@@ -759,6 +761,18 @@ class SigMFZarrStore:
 
         batch = min(max_batch, max(1, num_samples))
         return (batch, *sample_shape)
+
+    @staticmethod
+    def default_index_chunks(num_values: int) -> tuple[int]:
+        """Choose a default chunk shape for one-dimensional index arrays.
+
+        Args:
+            num_values: Number of values in the index.
+
+        Returns:
+            One-dimensional chunk shape.
+        """
+        return (min(4096, max(1, _python_dimensions(num_values))),)
 
     @property
     def _indexes_group(self) -> Group:
