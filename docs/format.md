@@ -98,7 +98,80 @@ The logical groups, arrays, attributes, and SigMF-Zarr metadata fields are the
 same in both formats. Their physical array encodings differ:
 
 - Zarr format 3 uses serializers and codec pipelines.
-- Zarr format 2 uses numcodecs filters and a single compressor.
+- Zarr format 2 uses numcodecs filters and a single compressor. Variable-length
+  string arrays use the VLenUTF8 filter. The `item_metadata` array places a
+  CRC32C filter after VLenUTF8 and before compression.
+- Array sharding is available only in Zarr format 3. Writers must reject shard
+  settings when creating a Zarr format 2 store.
+
+A recording created through the Python API without explicit chunks uses logical
+chunks of approximately 1 MiB along its growth axis: `item` for a batched
+recording and `time` otherwise. Each chunk holds complete items, or complete
+I/Q and channel planes. The chunk length does not depend on the initial
+recording length, because appends extend that axis. With an explicit shard
+shape, the chunk length is the largest divisor of the shard length that does
+not exceed that size, so every shard holds whole chunks.
+
+## Recording layout
+
+Each recording lives at `recordings/<recording_name>/`:
+
+```text
+recordings/<recording_name>/
+|-- samples
+|-- channels/
+|-- extensions/
+|-- indexes/
+`-- item_metadata (optional)
+```
+
+The recording group stores core metadata as Zarr group attributes:
+
+- The `global` attribute contains the SigMF-like global metadata object.
+- The `captures` attribute contains a list of SigMF-like capture metadata
+  objects.
+- The `annotations` attribute contains a list of SigMF-like annotation metadata
+  objects.
+
+The `channels/`, `extensions/`, and `indexes/` groups are required, even when
+they are empty. The `samples` array stores the recording's sample tensor. The
+`extensions/` group is reserved for extension-owned data that does not fit the
+generic index model. The `indexes/` group stores dense metadata arrays aligned
+with sample axes. The `channels/` group stores per-channel metadata when the
+sample tensor declares a `channel` axis. The optional `item_metadata` array
+stores structured metadata for individual items in a batched recording.
+
+## Sample axes
+
+Sample axes make the tensor layout explicit. The stored
+`sigmf-zarr:sample-axes` list must:
+
+- Have the same length as `sigmf-zarr:sample-shape`
+- Contain no duplicate axis names
+- Contain exactly one `time` axis
+- Not contain the reserved `item` axis
+- Contain at most one `iq` axis
+- Contain at most one `channel` axis
+- Use an `iq` axis of length `2` when `iq` is present
+- Contain no `iq` axis when `sigmf-zarr:dtype` is complex
+
+Common unbatched RF layouts include:
+
+```text
+(time)
+(iq, time)
+(channel, iq, time)
+```
+
+Common homogeneous batch layouts include:
+
+```text
+(item, iq, time)
+(item, channel, iq, time)
+```
+
+In batched layouts, `item` is a runtime axis derived from the `samples` array
+shape. It is not written into `sigmf-zarr:sample-axes`.
 
 ## Collections
 
@@ -108,6 +181,11 @@ two required attributes:
 - The `metadata` attribute is a JSON object that describes the collection.
 - The `recording_ids` attribute is a list of recording names that the collection
   references.
+
+Each recording identifier must name a recording in the store. The Python API
+rejects creating a collection that references a missing recording and rejects
+removing a recording that a collection references. Readers should tolerate
+dangling references written by other tools.
 
 Collections are useful for representing relationships among recordings without
 moving or duplicating sample arrays.

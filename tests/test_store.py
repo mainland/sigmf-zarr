@@ -122,3 +122,14 @@ def test_sample_checksum_follows_compression() -> None:
     )
     assert isinstance(codecs, tuple)
     assert [type(codec) for codec in codecs] == [ZstdCodec, Crc32cCodec]
+
+
+def test_axis_count_matches_sample_rank() -> None:
+    """Reject an axis declaration that omits a dimension."""
+    from sigmf_zarr.store._recording import SigMFRecording
+
+    assert SigMFRecording._normalize_sample_axes(
+        (2, 8), sample_axes=("iq", "time")
+    ) == ("iq", "time")
+    with pytest.raises(ValueError, match="length"):
+        SigMFRecording._normalize_sample_axes((2, 8), sample_axes=("time",))

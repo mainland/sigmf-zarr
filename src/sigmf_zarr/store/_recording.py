@@ -26,7 +26,12 @@ from zarr.core.array import (
 )
 
 from sigmf_zarr._dtype import (
+    has_complex_iq_planes,
     is_integer_scalar,
+)
+from sigmf_zarr.json import (
+    JSONObject,
+    json_object,
 )
 from sigmf_zarr.store._common import (
     DEFAULT_SAMPLE_CHUNK_BYTES,
@@ -85,6 +90,30 @@ class SigMFRecording:
 
     _INTEGRITY_METADATA_FIELD: ClassVar[str] = "metadata_sha512"
     """Internal integrity field containing the logical metadata hash."""
+
+    @staticmethod
+    def _check_complex_axes(
+        sample_dtype: np.dtype[Any], sample_axes: Sequence[str]
+    ) -> None:
+        """Reject a complex sample dtype combined with an `iq` axis.
+
+        Each element of a complex dtype holds one I/Q pair, so an `iq` axis
+        would give a second, contradictory place for the components.
+
+        Args:
+            sample_dtype: Sample element dtype.
+            sample_axes: Sample axis names.
+
+        Raises:
+            ValueError: If `sample_dtype` is complex and `sample_axes` contains
+                `iq`.
+        """
+        if has_complex_iq_planes(sample_dtype, sample_axes):
+            raise ValueError(
+                f"A complex sample dtype {sample_dtype.str!r} holds I and Q "
+                "in each element, so the sample axes must not contain an "
+                f"'iq' axis, got {tuple(sample_axes)!r}"
+            )
 
     @staticmethod
     def _largest_divisor_at_most(value: int, limit: int) -> int:
@@ -339,6 +368,145 @@ class SigMFRecording:
             "bytes-to-bytes codec or codec mapping, or a numcodecs Blosc, "
             "Zstd, or GZip codec"
         )
+
+    @classmethod
+    def _normalize_channel_metadata(
+        cls,
+        sample_shape: tuple[int, ...],
+        *,
+        sample_axes: tuple[str, ...],
+        channel_metadata: Sequence[JSONObject] | None,
+    ) -> tuple[JSONObject, ...]:
+        """Validate metadata supplied for an explicit channel axis.
+
+        Args:
+            sample_shape: Logical sample tensor shape.
+            sample_axes: Validated logical sample axes.
+            channel_metadata: Optional metadata object for each channel.
+
+        Returns:
+            One copied metadata object per explicit channel.
+
+        Raises:
+            ValueError: If metadata is supplied without a channel axis, has the
+                wrong length, or is not JSON serializable.
+        """
+        if "channel" not in sample_axes:
+            if channel_metadata is not None:
+                raise ValueError(
+                    "channel_metadata requires a declared 'channel' axis"
+                )
+            return ()
+
+        num_channels = sample_shape[sample_axes.index("channel")]
+        if channel_metadata is None:
+            return tuple({} for _ in range(num_channels))
+        if len(channel_metadata) != num_channels:
+            raise ValueError(
+                f"Expected metadata for {num_channels} channels, got "
+                f"{len(channel_metadata)}"
+            )
+
+        normalized: list[JSONObject] = []
+        for channel_index, metadata in enumerate(channel_metadata):
+            normalized.append(
+                json_object(
+                    dict(metadata),
+                    name=f"channel {channel_index} metadata",
+                )
+            )
+        return tuple(normalized)
+
+    @classmethod
+    def _default_sample_axes(
+        cls,
+        sample_shape: tuple[int, ...],
+    ) -> tuple[str, ...]:
+        """Infer a default axis order for a logical sample shape.
+
+        Args:
+            sample_shape: Logical sample shape.
+
+        Returns:
+            Inferred sample-axis names.
+
+        Raises:
+            ValueError: If the shape cannot be mapped to default axes.
+        """
+        if len(sample_shape) == 1:
+            return ("time",)
+        if len(sample_shape) == 2:
+            if sample_shape[0] == 2:
+                return ("iq", "time")
+            if sample_shape[1] == 2:
+                return ("time", "iq")
+            return ("channel", "time")
+        if len(sample_shape) == 3:
+            if sample_shape[1] == 2:
+                return ("channel", "iq", "time")
+            if sample_shape[0] == 2:
+                return ("iq", "channel", "time")
+            if sample_shape[2] == 2:
+                return ("time", "channel", "iq")
+        raise ValueError(
+            f"sample_axes must be provided for sample_shape {sample_shape!r}"
+        )
+
+    @classmethod
+    def _normalize_sample_axes(
+        cls,
+        sample_shape: tuple[int, ...],
+        *,
+        sample_axes: tuple[str, ...] | None,
+    ) -> tuple[str, ...]:
+        """Validate and normalize sample-axis metadata.
+
+        Args:
+            sample_shape: Logical sample shape.
+            sample_axes: Optional axis names for the sample shape.
+
+        Returns:
+            Normalized axis-name tuple.
+
+        Raises:
+            ValueError: If axis metadata is missing, ambiguous, or invalid.
+        """
+        axes = (
+            cls._default_sample_axes(sample_shape)
+            if sample_axes is None
+            else tuple(sample_axes)
+        )
+        if len(axes) != len(sample_shape):
+            raise ValueError(
+                "sample_axes must have the same length as sample_shape: "
+                f"got {axes!r} for {sample_shape!r}"
+            )
+        if len(set(axes)) != len(axes):
+            raise ValueError(
+                f"sample_axes must not contain duplicates: {axes!r}"
+            )
+        if "item" in axes:
+            raise ValueError(
+                "sample_axes must not contain reserved axis 'item'"
+            )
+        if axes.count("time") != 1:
+            raise ValueError(
+                "sample_axes must contain exactly one 'time' axis"
+            )
+        if axes.count("iq") > 1:
+            raise ValueError("sample_axes may contain at most one 'iq' axis")
+        if axes.count("channel") > 1:
+            raise ValueError(
+                "sample_axes may contain at most one 'channel' axis"
+            )
+        if "iq" in axes:
+            iq_axis = axes.index("iq")
+            if sample_shape[iq_axis] != 2:
+                raise ValueError(
+                    "The 'iq' axis must have length 2, got "
+                    f"{sample_shape[iq_axis]}"
+                )
+        return axes
 
     @classmethod
     def _codecs_have_crc32c(cls, codecs: Sequence[object]) -> bool:
