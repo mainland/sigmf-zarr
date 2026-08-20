@@ -6,12 +6,18 @@ import json
 from collections import Counter
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from zarr.core.group import Group
 
 from sigmf_zarr._consolidated import without_consolidated_metadata
-from sigmf_zarr.integrity import INTEGRITY_ATTR
+from sigmf_zarr.integrity import (
+    INTEGRITY_ALGORITHM,
+    INTEGRITY_ATTR,
+    INTEGRITY_VERSION,
+    calculate_group_metadata_sha512,
+    integrity_is_supported,
+)
 from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.readonly import ReadOnlyGroup
 from sigmf_zarr.store._common import _validate_resource_name
@@ -28,6 +34,9 @@ class SigMFCollection:
 
     _collection_name: str
     """Collection identifier relative to the store's `collections/` group."""
+
+    _INTEGRITY_METADATA_FIELD: ClassVar[str] = "metadata_sha512"
+    """Internal integrity field containing the collection metadata hash."""
 
     def __init__(
         self,
@@ -201,6 +210,48 @@ class SigMFCollection:
         )
         return tuple(values)
 
+    @property
+    def integrity(self) -> JSONObject:
+        """SigMF-Zarr-native integrity metadata for this collection.
+
+        Returns:
+            Integrity object containing any current internal hash.
+        """
+        value = self._raw_group.attrs.get(INTEGRITY_ATTR, {})
+        return cast(JSONObject, value) if isinstance(value, dict) else {}
+
+    @property
+    def metadata_sha512(self) -> str | None:
+        """Internal hash of the collection's logical metadata.
+
+        Returns:
+            Declared metadata SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_METADATA_FIELD)
+        return value if isinstance(value, str) else None
+
+    def calculate_metadata_sha512(self) -> str:
+        """Calculate the internal collection metadata hash.
+
+        Returns:
+            Lowercase SHA-512 hexadecimal digest.
+        """
+        return calculate_group_metadata_sha512(self._raw_group)
+
+    def update_integrity(self) -> JSONObject:
+        """Calculate and store the current collection metadata hash.
+
+        Returns:
+            Updated integrity metadata object.
+        """
+        integrity: JSONObject = {
+            "algorithm": INTEGRITY_ALGORITHM,
+            "version": INTEGRITY_VERSION,
+            self._INTEGRITY_METADATA_FIELD: (self.calculate_metadata_sha512()),
+        }
+        self._raw_group.attrs[INTEGRITY_ATTR] = integrity
+        return self.integrity
+
     def _invalidate_integrity(self) -> None:
         """Invalidate collection and store metadata hashes."""
         self._store._invalidate_metadata_integrity()
@@ -311,6 +362,18 @@ class SigMFCollection:
             group.attrs.put(original)
             raise
 
+    def verify_integrity(self) -> bool:
+        """Verify the internal collection metadata hash.
+
+        Returns:
+            True only when the hash is present and matches current metadata.
+        """
+        return (
+            integrity_is_supported(self.integrity)
+            and self.metadata_sha512 is not None
+            and self.metadata_sha512 == self.calculate_metadata_sha512()
+        )
+
     def info(self) -> str:
         """Return a human-readable summary of one collection.
 
@@ -322,6 +385,7 @@ class SigMFCollection:
             f"  name={self.name!r},",
             f"  num_recordings={len(self.recording_ids)},",
             f"  recording_ids={list(self.recording_ids)!r},",
+            f"  metadata_sha512={self.metadata_sha512!r},",
             f"  metadata_keys={sorted(self.metadata.keys())},",
             ")",
         ]
