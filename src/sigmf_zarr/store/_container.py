@@ -5,6 +5,8 @@ from __future__ import annotations
 from os import PathLike, fspath
 from typing import Any, ClassVar, Literal, cast
 
+import numpy as np
+import numpy.typing as npt
 import zarr
 from zarr.core.common import AccessModeLiteral
 from zarr.core.group import Group
@@ -21,6 +23,7 @@ from sigmf_zarr.json import JSONObject
 from sigmf_zarr.readonly import ReadOnlyGroup
 from sigmf_zarr.store._common import (
     ZarrFormat,
+    _python_dimensions,
 )
 
 
@@ -351,6 +354,67 @@ class SigMFZarrStore:
             )
 
         type(self)._initialize_root(self._group)
+
+    @staticmethod
+    def default_sample_chunks(
+        sample_dtype: npt.DTypeLike,
+        sample_shape: tuple[int, ...],
+        num_samples: int,
+        *,
+        batched: bool = True,
+        target_chunk_bytes: int | None = None,
+    ) -> tuple[int, ...]:
+        """Choose a sample-major chunk shape for recording samples.
+
+        Args:
+            sample_dtype: Sample array dtype.
+            sample_shape: Per-sample shape.
+            num_samples: Number of logical samples.
+            batched: Whether the sample array includes a batch axis.
+            target_chunk_bytes: Optional target chunk size in bytes.
+
+        Returns:
+            Chunk shape for the sample array.
+
+        Raises:
+            ValueError: If `target_chunk_bytes` is not positive.
+        """
+        sample_shape = _python_dimensions(sample_shape)
+        num_samples = _python_dimensions(num_samples)
+        target_chunk_bytes = _python_dimensions(target_chunk_bytes)
+        if not batched:
+            return sample_shape
+
+        if target_chunk_bytes is None:
+            # A bounded item batch avoids a single chunk for large datasets
+            # while keeping individual fixed-size samples contiguous.
+            max_batch = 1024
+        else:
+            if target_chunk_bytes <= 0:
+                raise ValueError(
+                    "target_chunk_bytes must be positive, got "
+                    f"{target_chunk_bytes}"
+                )
+
+            dtype = np.dtype(sample_dtype)
+            elements_per_sample = int(np.prod(sample_shape, dtype=np.int64))
+            bytes_per_sample = dtype.itemsize * elements_per_sample
+            max_batch = max(1, target_chunk_bytes // bytes_per_sample)
+
+        batch = min(max_batch, max(1, num_samples))
+        return (batch, *sample_shape)
+
+    @staticmethod
+    def default_index_chunks(num_values: int) -> tuple[int]:
+        """Choose a default chunk shape for one-dimensional index arrays.
+
+        Args:
+            num_values: Number of values in the index.
+
+        Returns:
+            One-dimensional chunk shape.
+        """
+        return (min(4096, max(1, _python_dimensions(num_values))),)
 
     @property
     def _indexes_group(self) -> Group:
