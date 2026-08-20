@@ -226,6 +226,14 @@ Use `set_samples()` or `append_samples()` for shape changes.
 `mutate_samples()` restores the original sample array shape if the
 caller resizes it, then raises `ValueError`.
 
+Store-wide indexes are read-only and have an explicit writable context:
+
+```python
+store.add_index("fold", np.zeros(4, dtype=np.int8), overwrite=True)
+with store.mutate_index("fold") as index:
+    index[:] = np.array([0, 1, 0, 1], dtype=np.int8)
+```
+
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
 components, or a NUL character.
@@ -257,4 +265,5 @@ Overflow, rounding, NaN or infinity stored as an integer, and a nonzero
 imaginary part stored as a real value are rejected. Rejected inputs preserve
 the recording. Writable mutation contexts invalidate affected hashes before
 exposing an array or group. These contexts do not roll back partial writes
-after a storage I/O failure.
+after a storage I/O failure. Index mutation contexts leave incomplete indexes
+marked invalid until repaired.

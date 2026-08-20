@@ -61,6 +61,14 @@ has length 2. `sample-axes` must not contain `iq` when `dtype` is complex. A
 A recording is batched when the `samples` array has one more axis than
 `sample-shape`. The leading runtime axis is then named `item`.
 
+The namespace also names two attributes of Zarr index arrays, which are not
+SigMF metadata fields. `sigmf-zarr:valid` is a Boolean. The value `false` marks
+an index whose mutation did not complete or whose aligned axis changed, and
+readers must reject such an index. Absence or `true` means valid. Readers must
+also reject an index whose `sigmf-zarr:valid` value is not a Boolean. The
+optional `sigmf-zarr:invalid-reason` string explains `sigmf-zarr:valid=false`.
+The complete [format model](format.md) defines the index model.
+
 ## 2 Captures
 
 The extension does not add fields to SigMF capture objects.

@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 
 import numpy as np
 from zarr.core.array import Array
+from zarr.core.group import Group
 
 from sigmf_zarr._dtype import is_integer_scalar
 
@@ -20,7 +21,6 @@ type ZarrFormat = Literal[2, 3]
 
 DEFAULT_SAMPLE_CHUNK_BYTES = 1024 * 1024
 """Target logical chunk size for recordings created without explicit chunks."""
-
 
 ZARR_METADATA_KEYS = frozenset(
     {".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"}
@@ -119,6 +119,17 @@ def mark_index_invalid(
     index.attrs[INDEX_INVALID_REASON_FIELD] = reason
 
 
+def clear_index_markers(index: Array[Any]) -> None:
+    """Remove the mutation markers from a validated index.
+
+    Args:
+        index: Index whose mutation completed successfully.
+    """
+    for field in (INDEX_VALID_FIELD, INDEX_INVALID_REASON_FIELD):
+        if field in index.attrs:
+            del index.attrs[field]
+
+
 def index_marker_error(name: str, attrs: Mapping[str, object]) -> str | None:
     """Describe why the mutation markers of an index prevent its use.
 
@@ -213,6 +224,137 @@ def _validate_resource_name(name: str, *, kind: str) -> None:
         raise ValueError(
             f"{kind} name {name!r} must not contain control characters or "
             "lone surrogates"
+        )
+
+
+def _validate_array_name(name: str, *, kind: str) -> None:
+    """Require a name to identify one array below its parent group.
+
+    Names may contain nested groups separated by `/`. An empty name or empty
+    segment would name the parent group itself. A segment equal to a Zarr
+    metadata document name would name that document.
+
+    Args:
+        name: Index, split, or extension-array name relative to its group.
+        kind: Name kind used in the error message.
+
+    Raises:
+        ValueError: If the name is empty, has an empty, `.`, or `..` segment,
+            starts or ends with `/`, contains NUL, has a segment that is a
+            reserved Zarr metadata document name, or contains a control
+            character or lone surrogate.
+    """
+    # Untyped callers can pass any value.
+    if (
+        not isinstance(name, str)  # type: ignore[redundant-expr]
+        or "\x00" in name
+        or any(segment in {"", ".", ".."} for segment in name.split("/"))
+    ):
+        raise ValueError(
+            f"{kind} name {name!r} must be one or more nonempty segments "
+            "separated by '/', without '.' or '..' segments or NUL"
+        )
+    reserved = sorted(set(name.split("/")) & ZARR_METADATA_KEYS)
+    if reserved:
+        raise ValueError(
+            f"{kind} name {name!r} has segment {reserved[0]!r}, which is "
+            "reserved for Zarr metadata documents"
+        )
+    if has_invalid_name_character(name):
+        raise ValueError(
+            f"{kind} name {name!r} must not contain control characters or "
+            "lone surrogates"
+        )
+
+
+def _check_array_dtype(dtype: np.dtype[Any]) -> None:
+    """Reject an array dtype that a store must not contain.
+
+    Array hashes do not cover the field names, offsets, or field dtypes of a
+    structured dtype, so the format forbids structured and void dtypes.
+
+    Args:
+        dtype: Dtype of the values to store.
+
+    Raises:
+        ValueError: If `dtype` is a structured or void dtype.
+    """
+    if dtype.kind == "V":
+        raise ValueError(
+            f"Structured and void dtypes are not supported, got {dtype.str!r}."
+            " Store each field as a separate array"
+        )
+
+
+def _require_array(group: Group, name: str, *, kind: str) -> Array[Any]:
+    """Return the array that a name identifies below a group.
+
+    This operation raises `ValueError` if the name is malformed.
+
+    Args:
+        group: Parent group.
+        name: Array name relative to `group`.
+        kind: Name kind used in error messages.
+
+    Returns:
+        Existing array.
+
+    Raises:
+        KeyError: If no array has this name. A group is not an array.
+    """
+    _validate_array_name(name, kind=kind)
+    if name not in group:
+        raise KeyError(name)
+    member = group[name]
+    if not isinstance(member, Array):
+        raise KeyError(f"{kind} {name!r} names a group, not an array")
+    return member
+
+
+def _check_array_target(
+    group: Group, name: str, *, kind: str, overwrite: bool
+) -> None:
+    """Reject a name that cannot be created or replaced as one array.
+
+    Callers check before any write, including hash invalidation, because
+    replacing a group would delete every array nested under it, and a rejected
+    call must leave every hash intact.
+
+    A name below an existing array is rejected. Zarr stores the chunks of an
+    array under the array's own prefix, as in `ids/c/0` for array `ids` in Zarr
+    format 3, so such a name addresses that array's chunks.
+
+    Args:
+        group: Parent group.
+        name: Array name relative to `group`.
+        kind: Name kind used in error messages.
+        overwrite: Whether the caller may replace an existing array.
+
+    Raises:
+        ValueError: If the name is malformed, an ancestor of the name is an
+            existing array, the target exists and `overwrite` is false, or an
+            overwrite targets an existing group.
+    """
+    _validate_array_name(name, kind=kind)
+    segments = name.split("/")
+    for depth in range(1, len(segments)):
+        ancestor = "/".join(segments[:depth])
+        if ancestor in group and isinstance(group[ancestor], Array):
+            raise ValueError(
+                f"{kind} {name!r} is below the existing array "
+                f"{ancestor!r}. An array cannot contain other nodes"
+            )
+    if name not in group:
+        return
+    if not overwrite:
+        raise ValueError(
+            f"{kind} {name!r} already exists. Pass overwrite=True to "
+            "replace it"
+        )
+    if not isinstance(group[name], Array):
+        raise ValueError(
+            f"{kind} {name!r} names an existing group. Overwrite replaces "
+            "only an array"
         )
 
 

@@ -48,20 +48,21 @@ Recording and collection identifiers must be nonempty names of immediate child
 groups. Identifiers must not be `.` or `..`, contain `/` or `\`, or contain a
 NUL character.
 
-Recording and collection identifiers must be Unicode text without control
-characters or lone surrogates. These are the code points in Unicode categories
-`Cc` and `Cs`. A lone surrogate has no UTF-8 encoding. Python uses one to
-represent a file-name byte that is not valid UTF-8. A control character, such
-as a line feed or an escape, can forge terminal output when a name is printed.
-Writers reject such names.
+Recording and collection identifiers, and every `/`-separated segment of an
+index name, must be Unicode text without control characters or lone surrogates.
+These are the code points in Unicode categories `Cc` and `Cs`. A lone surrogate
+has no UTF-8 encoding. Python uses one to represent a file-name byte that is not
+valid UTF-8. A control character, such as a line feed or an escape, can forge
+terminal output when a name is printed. Writers reject such names.
 
 Names compare by Unicode code point without normalization. Canonically
 equivalent names in different normalization forms identify distinct resources.
 
 The Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`,
 and `zarr.json` are reserved in both Zarr formats. A recording or collection
-identifier must not be a reserved name. In each Zarr format, a child with such
-a name either replaces its parent's metadata document or is omitted from group
+identifier must not be a reserved name. No `/`-separated segment of an index
+name may be a reserved name. In each Zarr format, a child with such a name
+either replaces its parent's metadata document or is omitted from group
 listings.
 
 ### Physical Zarr format
@@ -322,6 +323,25 @@ format 2 does not support sharding.
 Writers may disable sample checksums explicitly, in which case
 `sigmf-zarr:checksum` is `null`. Readers must verify that this metadata field
 agrees with the sample array codec pipeline.
+
+No array in a store may have a structured or void dtype, which is NumPy kind
+`V`. Writers reject such arrays.
+
+## Store-wide indexes
+
+Store-wide indexes live under root `indexes/`:
+
+```text
+indexes/<index_name>
+```
+
+These arrays are also one-dimensional, but schema version 1 does not require
+standard attributes for them. They are intended for cross-recording lookup
+data, manifests, or other container-level query aids. String values are stored
+as variable-length UTF-8 arrays, and JSON object indexes can be stored as JSON
+strings and decoded by the Python API. Store-wide indexes use the same optional
+`sigmf-zarr:valid` and `sigmf-zarr:invalid-reason` mutation markers as
+recording-level indexes.
 
 ## Collections
 

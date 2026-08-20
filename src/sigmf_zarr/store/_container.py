@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+import json
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from os import PathLike
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 import zarr
+from numcodecs.abc import Codec as NumcodecsCodec
+from zarr.codecs import VLenUTF8Codec
 from zarr.core.array import (
+    Array,
     CompressorLike,
+    CompressorsLike,
+    SerializerLike,
     ShardsLike,
 )
 from zarr.core.common import AccessModeLiteral
+from zarr.core.dtype import VariableLengthUTF8
 from zarr.core.group import Group
 from zarr.storage import StoreLike
 
@@ -25,15 +33,21 @@ from sigmf_zarr._consolidated import (
 from sigmf_zarr.integrity import (
     INTEGRITY_ATTR,
 )
-from sigmf_zarr.json import JSONObject
+from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import (
     ChecksumName,
     ZarrFormat,
+    _check_array_dtype,
+    _check_array_target,
     _python_dimensions,
+    _require_array,
     _validate_resource_name,
+    clear_index_markers,
+    index_marker_error,
+    mark_index_invalid,
     store_location,
 )
 from sigmf_zarr.store._recording import SigMFRecording
@@ -793,6 +807,504 @@ class SigMFZarrStore:
             Read-only store-wide indexes group.
         """
         return ReadOnlyGroup(self._indexes_group)
+
+    @staticmethod
+    def _create_array_v2(
+        group: Group,
+        name: str,
+        values: npt.NDArray[Any],
+        *,
+        chunks: tuple[int, ...] | Literal["auto"],
+        compressor: CompressorLike,
+        string_data: bool,
+    ) -> Array[Any]:
+        """Create an initialized Zarr format 2 array.
+
+        Args:
+            group: Parent group.
+            name: Array name within `group`.
+            values: Values used to initialize the array.
+            chunks: Logical chunk shape, or `"auto"` for Zarr's choice.
+            compressor: Format-2 compressor configuration.
+            string_data: Whether values require variable-length UTF-8 storage.
+
+        Returns:
+            Created array.
+        """
+        if string_data:
+            array = group.create_array(
+                name,
+                shape=values.shape,
+                dtype=cast(Any, VariableLengthUTF8()),
+                chunks=chunks,
+                compressor=compressor,
+            )
+            array[...] = values
+            return array
+        return group.create_array(
+            name,
+            data=values,
+            chunks=chunks,
+            compressor=compressor,
+        )
+
+    @staticmethod
+    def _create_array_v3(
+        group: Group,
+        name: str,
+        values: npt.NDArray[Any],
+        *,
+        chunks: tuple[int, ...] | Literal["auto"],
+        shards: ShardsLike | None,
+        compressors: CompressorsLike,
+        serializer: SerializerLike,
+        string_data: bool,
+    ) -> Array[Any]:
+        """Create an initialized Zarr format 3 array.
+
+        Args:
+            group: Parent group.
+            name: Array name within `group`.
+            values: Values used to initialize the array.
+            chunks: Logical chunk shape, or `"auto"` for Zarr's choice.
+            shards: Optional physical shard shape.
+            compressors: Compressor pipeline configuration.
+            serializer: Array serializer configuration.
+            string_data: Whether values require variable-length UTF-8 storage.
+
+        Returns:
+            Created array.
+        """
+        if string_data:
+            array = group.create_array(
+                name,
+                shape=values.shape,
+                dtype=cast(Any, VariableLengthUTF8()),
+                chunks=chunks,
+                shards=shards,
+                compressors=compressors,
+                serializer=serializer,
+            )
+            array[...] = values
+            return array
+        return group.create_array(
+            name,
+            data=values,
+            chunks=chunks,
+            shards=shards,
+            compressors=compressors,
+            serializer=serializer,
+        )
+
+    def create_array(
+        self,
+        group: Group,
+        name: str,
+        data: npt.ArrayLike,
+        *,
+        overwrite: bool,
+        chunks: tuple[int, ...] | None = None,
+        shards: ShardsLike | None = None,
+        compressors: CompressorsLike = "auto",
+        compressor: CompressorLike = "auto",
+        serializer: SerializerLike = "auto",
+    ) -> Array[Any]:
+        """Create one array under a group, optionally at a nested path.
+
+        Each compressor is `"auto"`, `None`, or a codec. Both formats accept
+        numcodecs `Blosc`, `Zstd`, and `GZip` instances and `zarr.codecs`
+        `BloscCodec`, `ZstdCodec`, and `GzipCodec` instances, translated to the
+        equivalent codec of the store's format. Zarr format 2 also accepts any
+        other numcodecs codec. Zarr format 3 also accepts any other
+        bytes-to-bytes codec and codec mappings.
+
+        Args:
+            group: Parent group in which to create the array.
+            name: Array name or nested relative path under `group`.
+            data: Array-like values used to initialize the new array.
+            overwrite: Whether an existing array at the same path may be
+                replaced.
+            chunks: Optional chunk shape for the created array. When omitted, a
+                one-dimensional array uses chunks of at most 4096 values, and
+                an array of any other rank uses Zarr's automatic chunk shape. A
+                zero-dimensional array has one chunk.
+            shards: Optional shard shape passed through to Zarr. Requires Zarr
+                format 3.
+            compressors: Optional compressor, or sequence of compressors,
+                applied in order. Zarr format 2 accepts at most one.
+            compressor: Optional single compressor. Specify at most one of
+                `compressors` and `compressor`.
+            serializer: Optional serializer configuration passed through to
+                Zarr. Requires Zarr format 3.
+
+        Returns:
+            The created Zarr array.
+
+        Raises:
+            ValueError: If `name` is empty or has an empty, `.`, or `..`
+                segment, `data` has a structured or void dtype, an object array
+                holds a value that is not a string, the target array already
+                exists and `overwrite` is false, `overwrite` targets an
+                existing group, an encoding available only in Zarr format 3 is
+                requested for a Zarr format 2 store, or a compressor has no
+                equivalent in the store's format.
+        """
+        _check_array_target(group, name, kind="Array", overwrite=overwrite)
+        chunks = _python_dimensions(chunks)
+        shards = _python_dimensions(shards)
+        value_array = np.asarray(data)
+        _check_array_dtype(value_array.dtype)
+        # Object arrays are stored as UTF-8 text. Converting other objects with
+        # str() would store 7 as "7" and None as "None".
+        if value_array.dtype.kind == "O" and not all(
+            isinstance(value, str) for value in value_array.flat
+        ):
+            raise ValueError(
+                "Object array values must be strings. Encode other values, "
+                "such as JSON objects, as strings with json.dumps()"
+            )
+        # Resolve every encoding option before any write, so a rejected option
+        # neither invalidates hashes nor moves an existing array.
+        compressors, compressor = self._resolve_encoding(
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )
+        self._invalidate_metadata_integrity()
+        # Zarr paths always use "/" separators, independently of the OS.
+        name_path = PurePosixPath(name)
+        array_name = name_path.name
+        array_group = (
+            group
+            if name_path.parent == PurePosixPath(".")
+            else group.require_group(str(name_path.parent))
+        )
+
+        if array_name in array_group:
+            if overwrite:
+                del array_group[array_name]
+            else:
+                raise ValueError(
+                    f"Array {name!r} already exists. Pass overwrite=True "
+                    "to replace it"
+                )
+
+        string_data = value_array.dtype.kind in {"U", "O"}
+        if string_data and serializer == "auto":
+            # UTF-8 codecs own the wire representation instead of fixing a
+            # NumPy Unicode width. Object values are already strings.
+            # Converting them through dtype `U` would strip trailing NUL
+            # characters.
+            value_array = (
+                value_array.copy()
+                if value_array.dtype.kind == "O"
+                else value_array.astype(object)
+            )
+            if self.zarr_format == 3:
+                serializer = VLenUTF8Codec()
+
+        resolved_chunks: tuple[int, ...] | Literal["auto"]
+        if chunks is not None:
+            resolved_chunks = chunks
+        elif value_array.ndim == 1:
+            resolved_chunks = self.default_index_chunks(len(value_array))
+        else:
+            # Zarr's automatic shape bounds the chunk size for any rank. A
+            # zero-dimensional array has a single chunk.
+            resolved_chunks = "auto"
+
+        if self.zarr_format == 2:
+            return type(self)._create_array_v2(
+                array_group,
+                array_name,
+                value_array,
+                chunks=resolved_chunks,
+                compressor=compressor,
+                string_data=string_data,
+            )
+
+        return type(self)._create_array_v3(
+            array_group,
+            array_name,
+            value_array,
+            chunks=resolved_chunks,
+            shards=shards,
+            compressors=compressors,
+            serializer=serializer,
+            string_data=string_data,
+        )
+
+    def _resolve_encoding(
+        self,
+        *,
+        shards: ShardsLike | None,
+        compressors: CompressorsLike,
+        compressor: CompressorLike,
+        serializer: SerializerLike,
+    ) -> tuple[CompressorsLike, CompressorLike]:
+        """Check encoding options and translate compressors for this store.
+
+        Args:
+            shards: Optional shard shape.
+            compressors: Compressor or compressor pipeline.
+            compressor: Single compressor configuration.
+            serializer: Serializer configuration.
+
+        Returns:
+            Compressor pipeline and single compressor for Zarr. In Zarr format
+            2 the pipeline is `"auto"` and the single compressor is a numcodecs
+            codec. In Zarr format 3 the single compressor is `"auto"`.
+
+        Raises:
+            ValueError: If an encoding available only in Zarr format 3 is
+                requested for a Zarr format 2 store, both compressor settings
+                are supplied, or a compressor has no equivalent in the store's
+                format.
+        """
+        if self.zarr_format == 3:
+            return (
+                type(self)._compressors_v3(
+                    compressors=compressors, compressor=compressor
+                ),
+                "auto",
+            )
+        if shards is not None:
+            raise ValueError(
+                "Array sharding requires Zarr format 3. Omit shards "
+                "or create a Zarr format 3 store"
+            )
+        if serializer != "auto":
+            raise ValueError("Explicit serializers require Zarr format 3")
+        return "auto", type(self)._compressor_v2(
+            compressors=compressors, compressor=compressor
+        )
+
+    @classmethod
+    def _compressor_v2(
+        cls,
+        *,
+        compressors: CompressorsLike,
+        compressor: CompressorLike,
+    ) -> NumcodecsCodec | None | Literal["auto"]:
+        """Resolve generic array compression for Zarr format 2.
+
+        Args:
+            compressors: Zarr format 3 compressor pipeline.
+            compressor: Single compressor configuration.
+
+        Returns:
+            A Zarr format 2 compressor configuration.
+
+        Raises:
+            ValueError: If multiple compressors or conflicting settings are
+                supplied, or a codec cannot be represented in Zarr format 2.
+        """
+        if compressors == "auto":
+            return SigMFRecording._sample_compressor_v2(compressor)
+        if compressor != "auto":
+            raise ValueError(
+                "Specify either compressors or compressor, not both"
+            )
+        if compressors is None:
+            return None
+        if not isinstance(compressors, Iterable) or isinstance(
+            compressors, str | Mapping
+        ):
+            return SigMFRecording._sample_compressor_v2(
+                cast(CompressorLike, compressors)
+            )
+        pipeline = list(compressors)
+        if len(pipeline) != 1:
+            raise ValueError(
+                "Zarr format 2 supports one compressor, not a compressor "
+                "pipeline"
+            )
+        return SigMFRecording._sample_compressor_v2(
+            cast(CompressorLike, pipeline[0])
+        )
+
+    @classmethod
+    def _compressors_v3(
+        cls,
+        *,
+        compressors: CompressorsLike,
+        compressor: CompressorLike,
+    ) -> CompressorsLike:
+        """Resolve generic array compression for Zarr format 3.
+
+        Args:
+            compressors: Compressor or compressor pipeline.
+            compressor: Single compressor configuration.
+
+        Returns:
+            A Zarr format 3 compressor pipeline configuration.
+
+        Raises:
+            ValueError: If both settings are supplied, or a codec cannot be
+                represented in Zarr format 3.
+        """
+        if compressor != "auto":
+            if compressors != "auto":
+                raise ValueError(
+                    "Specify either compressors or compressor, not both"
+                )
+            # A single compressor is a one-codec pipeline. Passing it as
+            # `compressors` avoids Zarr's deprecated `compressor` argument.
+            compressors = cast(
+                CompressorsLike, () if compressor is None else (compressor,)
+            )
+        if compressors == "auto" or compressors is None:
+            return compressors
+        if not isinstance(compressors, Iterable) or isinstance(
+            compressors, str | Mapping
+        ):
+            compressors = cast(CompressorsLike, (compressors,))
+        return cast(
+            CompressorsLike,
+            tuple(
+                SigMFRecording._compressor_v3(codec)
+                for codec in cast(Iterable[object], compressors)
+            ),
+        )
+
+    def add_index(
+        self,
+        index_name: str,
+        values: npt.ArrayLike,
+        *,
+        overwrite: bool = False,
+        chunks: tuple[int] | None = None,
+    ) -> ReadOnlyArray:
+        """Create or replace a one-dimensional store-wide index array.
+
+        Args:
+            index_name: Index array name.
+            values: One-dimensional index values.
+            overwrite: Whether an existing index may be replaced.
+            chunks: Optional chunk shape.
+
+        Returns:
+            Created index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed, `values` is not
+                one-dimensional or is an object array with a value that is not
+                a string, the target index exists and `overwrite` is false, or
+                `overwrite` targets an existing group.
+        """
+        _check_array_target(
+            self._indexes_group, index_name, kind="Index", overwrite=overwrite
+        )
+        value_array = np.asarray(values)
+        if value_array.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {value_array.shape}"
+            )
+        index = self.create_array(
+            self._indexes_group,
+            index_name,
+            value_array,
+            overwrite=overwrite,
+            chunks=chunks or self.default_index_chunks(len(value_array)),
+        )
+        return ReadOnlyArray(index)
+
+    def index(self, index_name: str) -> ReadOnlyArray:
+        """Return one store-wide index array.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Index array name.
+
+        Returns:
+            Read-only store-wide index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed or an earlier mutation did
+                not complete.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        marker_error = index_marker_error(index_name, index.attrs)
+        if marker_error is not None:
+            raise ValueError(
+                f"{marker_error}. Repair it with mutate_index() or replace "
+                "it with add_index()"
+            )
+        if index.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {index.shape}"
+            )
+        return ReadOnlyArray(index)
+
+    @contextmanager
+    def mutate_index(
+        self,
+        index_name: str,
+    ) -> Generator[Array[Any], None, None]:
+        """Provide writable access to one store-wide index.
+
+        The index is marked invalid before writable access is granted. A
+        successful context exit validates that it remains one-dimensional and
+        marks it current again. If the body raises, it remains invalid.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Store-wide index name.
+
+        Yields:
+            Writable backing Zarr index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed or the mutated index is
+                not one-dimensional.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        self._invalidate_metadata_integrity()
+        # Mark invalid before exposing the array. An exception or abandoned
+        # mutation therefore cannot make incomplete data appear trustworthy.
+        mark_index_invalid(index)
+        yield index
+        # Code after the yield runs only for a normal context-manager exit.
+        if index.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {index.shape}"
+            )
+        clear_index_markers(index)
+
+    def decode_json_index(self, index_name: str) -> list[JSONObject]:
+        """Decode a JSON-string store-wide index array into objects.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Index array name.
+
+        Returns:
+            Decoded JSON objects from the index.
+
+        Raises:
+            ValueError: If the index or its name is invalid, or an entry is not
+                a finite JSON object or is nested too deeply.
+        """
+        array = self.index(index_name)
+        raw_values = np.asarray(array[:], dtype=object)
+        result = []
+        for position, value in enumerate(raw_values):
+            name = f"index {index_name!r} entry {position}"
+            try:
+                decoded = json.loads(str(value))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{name} is not valid JSON") from exc
+            except RecursionError as exc:
+                raise ValueError(f"{name} is nested too deeply") from exc
+            result.append(json_object(decoded, name=name))
+        return result
 
     @classmethod
     def open(
