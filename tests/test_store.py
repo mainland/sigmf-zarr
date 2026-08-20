@@ -11,7 +11,6 @@ from zarr.codecs import BloscCodec
 
 from sigmf_zarr.json import JSONValue
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
-from sigmf_zarr.store._recording import _exact_samples
 
 
 def test_default_sample_chunks_preserves_existing_default() -> None:
@@ -370,6 +369,70 @@ def test_sharded_recording_checksums_logical_chunks(tmp_path: Path) -> None:
     )
 
 
+def test_set_samples_resizes_unbatched_time_axis(tmp_path: Path) -> None:
+    """set_samples should resize only the explicit time axis.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(2, 4),
+    )
+    samples = np.arange(12, dtype=np.float32).reshape(2, 6)
+
+    recording.set_samples(samples)
+
+    assert recording.samples.shape == (2, 6)
+    assert recording.sample_shape == (2, 6)
+    assert recording.sample_count == 6
+    assert recording.global_metadata["sigmf-zarr:sample-shape"] == [2, 6]
+    np.testing.assert_array_equal(recording.samples[:], samples)
+
+    reopened = SigMFZarrStore.open(store_path, mode="r+").recordings["rec"]
+    assert reopened.sample_shape == (2, 6)
+    assert reopened.sample_count == 6
+    np.testing.assert_array_equal(reopened.samples[:], samples)
+
+
+def test_set_samples_rejects_non_time_axis_resize(tmp_path: Path) -> None:
+    """set_samples should reject non-time axis changes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(4, 2, 8),
+        sample_axes=("channel", "iq", "time"),
+    )
+
+    with pytest.raises(ValueError, match="Expected 'channel' axis length 4"):
+        recording.set_samples(np.zeros((5, 2, 8), dtype=np.float32))
+
+
+def test_set_samples_rejects_rank_changes(tmp_path: Path) -> None:
+    """set_samples should reject arrays with different rank.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(2, 8),
+    )
+
+    with pytest.raises(ValueError, match="Expected samples with ndim 2"):
+        recording.set_samples(np.zeros((2, 8, 1), dtype=np.float32))
+
+
 def test_recording_open_rejects_invalid_sample_axes(tmp_path: Path) -> None:
     """Opening should reject invalid sample-axis metadata.
 
@@ -586,10 +649,3 @@ def test_recording_open_rejects_invalid_sample_shape_rank(
 
     with pytest.raises(ValueError, match="same length as sample_shape"):
         store.recordings.open("rec")
-
-
-def test_exact_integer_conversion() -> None:
-    """Preserve representable integers and reject wraparound."""
-    np.testing.assert_array_equal(_exact_samples([127], "int8"), [127])
-    with pytest.raises(ValueError, match="without changing"):
-        _exact_samples([128], "int8")

@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import math
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -32,7 +33,7 @@ from zarr.core.array import (
 )
 from zarr.core.group import Group
 
-from sigmf_zarr._consolidated import without_consolidated_metadata
+from sigmf_zarr._consolidated import members, without_consolidated_metadata
 from sigmf_zarr._dtype import (
     equal_sample_values,
     has_complex_iq_planes,
@@ -58,6 +59,7 @@ from sigmf_zarr.store._common import (
     ZarrFormat,
     _python_dimensions,
     _validate_resource_name,
+    mark_index_invalid,
 )
 
 if TYPE_CHECKING:
@@ -1743,6 +1745,81 @@ class SigMFRecording:
             return
         self._raw_group.attrs[INTEGRITY_ATTR] = integrity
 
+    @contextmanager
+    def _mutation(
+        self,
+        *,
+        metadata: bool = False,
+        samples: bool = False,
+    ) -> Generator[None, None, None]:
+        """Invalidate affected hashes before a managed mutation.
+
+        Args:
+            metadata: Whether logical metadata may change.
+            samples: Whether logical sample values may change.
+
+        Yields:
+            Control to the mutation body after invalidation.
+        """
+        # Invalidate before yielding so an exception can never leave a stale
+        # hash that still claims to describe partially mutated content.
+        self._invalidate_integrity(metadata=metadata, samples=samples)
+        if samples:
+            self.clear_sha512()
+        yield
+
+    def _invalidate_axis_indexes(self, axis: str) -> None:
+        """Mark every index aligned with an axis as invalid.
+
+        Args:
+            axis: Runtime axis whose length or positions changed.
+        """
+        self._invalidate_integrity(metadata=True)
+        for _, index in members(self._indexes_group, max_depth=None):
+            if not isinstance(index, Array):
+                continue
+            if index.attrs.get("axis") != axis:
+                continue
+            mark_index_invalid(index, f"axis {axis!r} changed")
+
+    @contextmanager
+    def mutate_samples(self) -> Generator[Array[Any], None, None]:
+        """Provide writable sample access with conservative invalidation.
+
+        The context is intended for value updates that do not resize or
+        otherwise reconfigure the sample array. Use :meth:`set_samples` to
+        change its shape.
+
+        Yields:
+            Writable backing Zarr sample array.
+
+        Raises:
+            ValueError: If the mutation changes the sample array shape.
+        """
+        samples = self._samples_array
+        original_shape = tuple(int(size) for size in samples.shape)
+        try:
+            with self._mutation(metadata=True, samples=True):
+                yield samples
+        finally:
+            # Shape changes must invalidate aligned indexes even when the
+            # caller exits the context by raising an exception.
+            current_shape = tuple(int(size) for size in samples.shape)
+            if current_shape != original_shape:
+                for axis, old_size, new_size in zip(
+                    self.runtime_axes,
+                    original_shape,
+                    current_shape,
+                    strict=False,
+                ):
+                    if old_size != new_size:
+                        self._invalidate_axis_indexes(axis)
+        if current_shape != original_shape:
+            raise ValueError(
+                "mutate_samples() cannot resize the sample array. Use "
+                "set_samples() or append_samples()"
+            )
+
     @property
     def sha512(self) -> str | None:
         """Whole-recording standard SigMF dataset digest.
@@ -2087,6 +2164,61 @@ class SigMFRecording:
         if position < 0 or position >= self.num_channels:
             raise IndexError(channel_index)
         return cast(Group, self._channels_group[str(position)])
+
+    def set_samples(self, samples: npt.ArrayLike) -> None:
+        """Set the full sample array for an unbatched recording.
+
+        Args:
+            samples: Full sample array to write.
+
+        Raises:
+            ValueError: If the recording is batched, rank differs from the
+                sample array rank, any non-time axis changes size, the time
+                axis is empty, or the samples are not numeric or cannot be
+                stored in the sample dtype without changing a value.
+        """
+        if self.batched:
+            raise ValueError(
+                "set_samples is only supported for unbatched recordings"
+            )
+        sample_array = np.asarray(samples)
+        if sample_array.ndim != self.samples.ndim:
+            raise ValueError(
+                f"Expected samples with ndim {self.samples.ndim}, got "
+                f"{sample_array.ndim}"
+            )
+
+        for axis_name in self.sample_axes:
+            if axis_name == "time":
+                continue
+            axis = self.axis_index(axis_name)
+            if sample_array.shape[axis] != self.samples.shape[axis]:
+                raise ValueError(
+                    f"Expected {axis_name!r} axis length "
+                    f"{self.samples.shape[axis]}, got "
+                    f"{sample_array.shape[axis]}"
+                )
+
+        sample_shape = tuple(int(dim) for dim in sample_array.shape)
+        old_time_length = int(
+            self._samples_array.shape[self.axis_index("time")]
+        )
+        new_time_length = int(sample_shape[self.axis_index("time")])
+        if new_time_length == 0:
+            raise ValueError("The time axis must contain at least one sample")
+        sample_array = _exact_samples(sample_array, self._samples_array.dtype)
+        if new_time_length != old_time_length:
+            self._invalidate_axis_indexes("time")
+        with self._mutation(metadata=True, samples=True):
+            samples_array = self._samples_array
+            samples_array.resize(sample_shape)
+            samples_array[:] = sample_array
+
+        metadata = dict(self.global_metadata)
+        metadata[f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
+            int(dim) for dim in sample_shape
+        ]
+        self._raw_group.attrs["global"] = metadata
 
     def info(self) -> str:
         """Return a human-readable summary of one recording.
