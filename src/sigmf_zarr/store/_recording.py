@@ -31,6 +31,7 @@ from zarr.core.array import (
     Array,
     CompressorLike,
     CompressorsLike,
+    SerializerLike,
     ShardsLike,
 )
 from zarr.core.dtype import VariableLengthUTF8
@@ -2623,3 +2624,50 @@ class SigMFRecording:
             ")",
         ]
         return "\n".join(lines)
+
+    def _create_array(
+        self,
+        group: Group,
+        name: str,
+        data: npt.ArrayLike,
+        *,
+        overwrite: bool,
+        chunks: tuple[int, ...] | None = None,
+        shards: ShardsLike | None = None,
+        compressors: CompressorsLike = "auto",
+        compressor: CompressorLike = "auto",
+        serializer: SerializerLike = "auto",
+    ) -> Array[Any]:
+        """Create one managed array, optionally at a nested path.
+
+        This operation raises `ValueError` if the target exists and `overwrite`
+        is false.
+
+        Args:
+            group: Parent group in which to create the array.
+            name: Array name or nested relative path under `group`.
+            data: Array-like values used to initialize the new array.
+            overwrite: Whether an existing array may be replaced.
+            chunks: Optional chunk shape.
+            shards: Optional shard shape passed through to Zarr.
+            compressors: Optional compressors configuration.
+            compressor: Optional single-compressor configuration.
+            serializer: Optional serializer configuration.
+
+        Returns:
+            Created Zarr array.
+        """
+        chunks = _python_dimensions(chunks)
+        shards = _python_dimensions(shards)
+        self._invalidate_integrity(metadata=True)
+        return self._store.create_array(
+            group,
+            name,
+            data,
+            overwrite=overwrite,
+            chunks=chunks,
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )

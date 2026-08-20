@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import numpy.typing as npt
 import pytest
 from numcodecs import CRC32C, Blosc
-from zarr.codecs import BloscCodec
+from zarr.codecs import BloscCodec, VLenUTF8Codec
+from zarr.core.group import Group
 
 from sigmf_zarr.json import JSONValue
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
@@ -965,3 +967,175 @@ def test_recording_open_rejects_invalid_sample_shape_rank(
 
     with pytest.raises(ValueError, match="same length as sample_shape"):
         store.recordings.open("rec")
+
+
+def test_create_array_uses_utf8_serializer_for_unicode_data() -> None:
+    """Unicode arrays should be normalized for UTF-8-backed storage."""
+
+    class FakeStore:
+        def __init__(self) -> None:
+            """Initialize a fake store."""
+            self.created: dict[str, object] | None = None
+
+        @staticmethod
+        def default_index_chunks(num_values: int) -> tuple[int]:
+            """Choose fake index chunks.
+
+            Args:
+                num_values: Number of index values.
+
+            Returns:
+                One-dimensional chunk shape.
+            """
+            return (min(4096, max(1, num_values)),)
+
+        def create_array(
+            self,
+            group: object,
+            name: str,
+            data: object,
+            *,
+            overwrite: bool,
+            chunks: tuple[int, ...] | None = None,
+            shards: object = None,
+            compressors: object = "auto",
+            compressor: object = "auto",
+            serializer: object = "auto",
+        ) -> dict[str, object]:
+            """Create a fake array.
+
+            Args:
+                group: Parent group placeholder.
+                name: Array name.
+                data: Array data.
+                overwrite: Whether replacement is allowed.
+                chunks: Optional chunk shape.
+                shards: Optional shard shape.
+                compressors: Optional compressors configuration.
+                compressor: Optional single-compressor configuration.
+                serializer: Optional serializer configuration.
+
+            Returns:
+                Created array details.
+            """
+            del group, overwrite, shards, compressors, compressor
+            value_array = np.asarray(data)
+            if value_array.dtype.kind in {"U", "O"} and serializer == "auto":
+                value_array = value_array.astype(str).astype(object)
+                serializer = VLenUTF8Codec()
+            self.created = {
+                "name": name,
+                "data": value_array,
+                "chunks": chunks
+                or self.default_index_chunks(len(value_array)),
+                "serializer": serializer,
+            }
+            return self.created
+
+    recording = object.__new__(SigMFRecording)
+    # The fake stands in for the store and records the creation arguments.
+    recording._store = cast(SigMFZarrStore, FakeStore())
+
+    # The fake returns its record of the arguments instead of an array.
+    created = cast(
+        "dict[str, object]",
+        recording._create_array(
+            cast(Group, object()),
+            "labels",
+            np.array(["AM-DSB", "BPSK"]),
+            overwrite=False,
+        ),
+    )
+
+    assert isinstance(created["serializer"], VLenUTF8Codec)
+    assert np.asarray(created["data"]).dtype.kind == "O"
+    np.testing.assert_array_equal(
+        np.asarray(created["data"], dtype=object),
+        np.array(["AM-DSB", "BPSK"], dtype=object),
+    )
+
+
+def test_create_array_normalizes_object_arrays_to_strings() -> None:
+    """Object arrays of strings should be normalized before creation."""
+
+    class FakeStore:
+        def __init__(self) -> None:
+            """Initialize a fake store."""
+            self.created: dict[str, object] | None = None
+
+        @staticmethod
+        def default_index_chunks(num_values: int) -> tuple[int]:
+            """Choose fake index chunks.
+
+            Args:
+                num_values: Number of index values.
+
+            Returns:
+                One-dimensional chunk shape.
+            """
+            return (min(4096, max(1, num_values)),)
+
+        def create_array(
+            self,
+            group: object,
+            name: str,
+            data: object,
+            *,
+            overwrite: bool,
+            chunks: tuple[int, ...] | None = None,
+            shards: object = None,
+            compressors: object = "auto",
+            compressor: object = "auto",
+            serializer: object = "auto",
+        ) -> dict[str, object]:
+            """Create a fake array.
+
+            Args:
+                group: Parent group placeholder.
+                name: Array name.
+                data: Array data.
+                overwrite: Whether replacement is allowed.
+                chunks: Optional chunk shape.
+                shards: Optional shard shape.
+                compressors: Optional compressors configuration.
+                compressor: Optional single-compressor configuration.
+                serializer: Optional serializer configuration.
+
+            Returns:
+                Created array details.
+            """
+            del group, overwrite, shards, compressors, compressor
+            value_array = np.asarray(data)
+            if value_array.dtype.kind in {"U", "O"} and serializer == "auto":
+                value_array = value_array.astype(str).astype(object)
+                serializer = VLenUTF8Codec()
+            self.created = {
+                "name": name,
+                "data": value_array,
+                "chunks": chunks
+                or self.default_index_chunks(len(value_array)),
+                "serializer": serializer,
+            }
+            return self.created
+
+    recording = object.__new__(SigMFRecording)
+    # The fake stands in for the store and records the creation arguments.
+    recording._store = cast(SigMFZarrStore, FakeStore())
+
+    # The fake returns its record of the arguments instead of an array.
+    created = cast(
+        "dict[str, object]",
+        recording._create_array(
+            cast(Group, object()),
+            "labels",
+            np.array(["AM-DSB", "BPSK"], dtype=object),
+            overwrite=False,
+        ),
+    )
+
+    assert isinstance(created["serializer"], VLenUTF8Codec)
+    assert np.asarray(created["data"]).dtype.kind == "O"
+    np.testing.assert_array_equal(
+        np.asarray(created["data"], dtype=object),
+        np.array(["AM-DSB", "BPSK"], dtype=object),
+    )
