@@ -221,3 +221,19 @@ def test_array_hash_is_independent_of_zarr_chunks() -> None:
         for chunks in ((1, 4), (3, 2))
     ]
     assert digests[0] == digests[1]
+
+
+def test_group_hash_is_independent_of_insertion_order() -> None:
+    """Hash child metadata in name order and detect a changed value."""
+    from sigmf_zarr.integrity import calculate_group_metadata_sha512
+
+    groups = [
+        zarr.open_group(zarr.storage.MemoryStore(), mode="w") for _ in range(2)
+    ]
+    for group, order in zip(groups, (("a", "b"), ("b", "a")), strict=True):
+        for name in order:
+            group.create_group(name).attrs["label"] = name
+    digest = calculate_group_metadata_sha512(groups[0])
+    assert digest == calculate_group_metadata_sha512(groups[1])
+    groups[1].attrs["unit"] = "dB"
+    assert digest != calculate_group_metadata_sha512(groups[1])

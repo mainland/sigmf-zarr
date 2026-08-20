@@ -12,9 +12,37 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 from zarr.core.array import Array
+from zarr.core.group import Group
+
+from sigmf_zarr._consolidated import without_consolidated_metadata
+
+INTEGRITY_ATTR = "integrity"
+"""Group attribute containing SigMF-Zarr-native integrity hashes."""
+
+INTEGRITY_ALGORITHM = "sha512"
+"""Hash algorithm used by the initial integrity format."""
 
 INTEGRITY_VERSION = 1
 """Canonical integrity payload version."""
+
+
+def integrity_is_supported(value: object) -> bool:
+    """Return whether an integrity object uses this format's algorithm.
+
+    Args:
+        value: Candidate integrity metadata object.
+
+    Returns:
+        True for a dictionary declaring the supported algorithm and version.
+    """
+    if not isinstance(value, dict):
+        return False
+    version = value.get("version")
+    return (
+        value.get("algorithm") == INTEGRITY_ALGORITHM
+        and type(version) is int
+        and version == INTEGRITY_VERSION
+    )
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -177,8 +205,101 @@ def calculate_array_sha512(array: Array[Any]) -> str:
     return digest.hexdigest()
 
 
+def _group_metadata_payload(
+    group: Group,
+    *,
+    exclude_array_values: frozenset[str],
+    exclude_groups: frozenset[str],
+    prefix: str = "",
+) -> dict[str, object]:
+    """Build a canonical logical metadata payload for a Zarr group.
+
+    Args:
+        group: Group to describe.
+        exclude_array_values: Relative array paths whose values are omitted.
+        exclude_groups: Immediate child groups omitted from the payload.
+        prefix: Relative path used during recursion.
+
+    Returns:
+        JSON-compatible metadata payload.
+    """
+    # Hashes cover the node metadata documents, never a consolidated copy.
+    group = without_consolidated_metadata(group)
+    attrs = dict(group.attrs)
+    # A resource hash cannot include the field that stores that hash.
+    attrs.pop(INTEGRITY_ATTR, None)
+    arrays: dict[str, object] = {}
+    # Zarr does not guarantee member iteration order across store backends.
+    for name in sorted(group.array_keys()):
+        array = group[name]
+        assert isinstance(array, Array)
+        path = f"{prefix}/{name}" if prefix else name
+        entry: dict[str, object] = {
+            "attrs": dict(array.attrs),
+            "dtype": _canonical_dtype(array.dtype),
+            "shape": [int(size) for size in array.shape],
+        }
+        if path not in exclude_array_values:
+            entry["sha512"] = calculate_array_sha512(array)
+        arrays[name] = entry
+
+    groups: dict[str, object] = {}
+    for name in sorted(group.group_keys()):
+        # Group exclusions are intentionally relative to the requested root.
+        if not prefix and name in exclude_groups:
+            continue
+        child = group[name]
+        assert isinstance(child, Group)
+        child_prefix = f"{prefix}/{name}" if prefix else name
+        groups[name] = _group_metadata_payload(
+            child,
+            exclude_array_values=exclude_array_values,
+            exclude_groups=frozenset(),
+            prefix=child_prefix,
+        )
+    return {
+        "arrays": arrays,
+        "attrs": attrs,
+        "groups": groups,
+    }
+
+
+def calculate_group_metadata_sha512(
+    group: Group,
+    *,
+    exclude_array_values: frozenset[str] = frozenset(),
+    exclude_groups: frozenset[str] = frozenset(),
+) -> str:
+    """Hash the canonical logical metadata represented by a Zarr group.
+
+    Array descriptors and attributes are always included. Array values are
+    included unless their relative path appears in ``exclude_array_values``.
+
+    Args:
+        group: Zarr group to hash.
+        exclude_array_values: Relative array paths whose values are omitted.
+        exclude_groups: Immediate child groups omitted from the payload.
+
+    Returns:
+        Lowercase SHA-512 hexadecimal digest.
+    """
+    payload = _group_metadata_payload(
+        group,
+        exclude_array_values=exclude_array_values,
+        exclude_groups=exclude_groups,
+    )
+    digest = hashlib.sha512()
+    digest.update(b"sigmf-zarr-metadata-v1\0")
+    digest.update(canonical_json_bytes(payload))
+    return digest.hexdigest()
+
+
 __all__ = [
+    "INTEGRITY_ALGORITHM",
+    "INTEGRITY_ATTR",
     "INTEGRITY_VERSION",
     "calculate_array_sha512",
+    "calculate_group_metadata_sha512",
     "canonical_json_bytes",
+    "integrity_is_supported",
 ]
