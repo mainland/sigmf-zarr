@@ -2,9 +2,12 @@
 
 from sigmf_zarr._version import __version__
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
+from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 
 __all__ = [
     "ReadOnlyArray",
     "ReadOnlyGroup",
+    "SigMFZarrStore",
+    "ZarrFormat",
     "__version__",
 ]
