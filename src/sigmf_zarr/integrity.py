@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+from collections.abc import Iterator
+from itertools import product
+from typing import Any, cast
+
+import numpy as np
+import numpy.typing as npt
+from zarr.core.array import Array
+
+INTEGRITY_VERSION = 1
+"""Canonical integrity payload version."""
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -28,4 +40,145 @@ def canonical_json_bytes(value: object) -> bytes:
     ).encode("utf-8")
 
 
-__all__ = ["canonical_json_bytes"]
+def _canonical_dtype(dtype: object) -> str:
+    """Return a stable logical dtype identifier.
+
+    Args:
+        dtype: Zarr or NumPy dtype object.
+
+    Returns:
+        Canonical dtype string.
+    """
+    try:
+        numpy_dtype = np.dtype(cast(Any, dtype))
+    except TypeError:
+        return str(dtype)
+    # Numeric hashes use little-endian values, so the descriptor must use the
+    # same byte order instead of exposing the host or store byte order.
+    if numpy_dtype.kind in "biufcmM":
+        return str(numpy_dtype.newbyteorder("<").str)
+    return str(numpy_dtype.str)
+
+
+def _iter_array_blocks(array: Array[Any]) -> Iterator[npt.NDArray[Any]]:
+    """Yield array values in bounded C-order blocks.
+
+    Args:
+        array: Zarr array to read.
+
+    Yields:
+        NumPy arrays whose concatenated elements follow logical C order.
+    """
+    shape = tuple(int(size) for size in array.shape)
+    if not shape:
+        yield np.asarray(array[()])
+        return
+    if any(size == 0 for size in shape):
+        return
+
+    try:
+        itemsize = max(int(np.dtype(cast(Any, array.dtype)).itemsize), 1)
+    except TypeError:
+        itemsize = 16
+    # Bound temporary allocations without making the digest depend on Zarr's
+    # physical chunks, which may differ across equivalent stores.
+    target_bytes = 16 * 1024 * 1024
+    trailing_elements = math.prod(shape[1:])
+    trailing_bytes = trailing_elements * itemsize
+    if trailing_bytes <= target_bytes:
+        rows_per_block = max(target_bytes // max(trailing_bytes, 1), 1)
+        for start in range(0, shape[0], rows_per_block):
+            key: tuple[slice, ...] = (
+                slice(start, min(start + rows_per_block, shape[0])),
+                *(slice(None) for _ in shape[1:]),
+            )
+            yield np.asarray(array[key])
+        return
+
+    # A complete trailing plane may exceed the target. Read bounded segments of
+    # the final axis while preserving logical C order.
+    chunks = getattr(array, "chunks", None)
+    block_size = shape[-1]
+    if isinstance(chunks, tuple) and chunks:
+        block_size = max(int(chunks[-1]), 1)
+    prefixes = product(*(range(size) for size in shape[:-1]))
+    for prefix in prefixes:
+        for start in range(0, shape[-1], block_size):
+            block_key: tuple[int | slice, ...] = (
+                *prefix,
+                slice(start, min(start + block_size, shape[-1])),
+            )
+            yield np.asarray(array[block_key])
+
+
+def _update_array_values(
+    digest: Any,
+    values: npt.NDArray[Any],
+) -> None:
+    """Add canonical array values to a digest.
+
+    This operation raises `TypeError` if an object value is not JSON
+    serializable.
+
+    This operation raises `ValueError` if an object value contains a non-finite
+    float.
+
+    Args:
+        digest: Hash object to update.
+        values: Array values in logical C order.
+    """
+    if values.dtype.kind == "b":
+        # A NumPy Boolean can store True as any nonzero byte. Integer
+        # conversion emits 0 or 1 for the logical value of each element.
+        digest.update(values.astype(np.uint8).tobytes())
+        return
+    if values.dtype.kind in "iufcmM":
+        dtype = values.dtype.newbyteorder("<")
+        digest.update(np.ascontiguousarray(values, dtype=dtype).tobytes())
+        return
+    if values.dtype.kind == "S":
+        digest.update(np.ascontiguousarray(values).tobytes())
+        return
+
+    # Length prefixes keep adjacent variable-length encodings unambiguous.
+    for value in values.reshape(-1):
+        scalar = value.item() if isinstance(value, np.generic) else value
+        encoded = canonical_json_bytes(scalar)
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+
+
+def calculate_array_sha512(array: Array[Any]) -> str:
+    """Hash one logical Zarr array independently of chunk encoding.
+
+    The digest includes logical shape and dtype, then values in C order.
+    Numeric values use little-endian bytes so the result is independent of host
+    byte order and physical Zarr format.
+
+    Args:
+        array: Zarr array to hash.
+
+    Returns:
+        Lowercase SHA-512 hexadecimal digest.
+    """
+    descriptor = {
+        "dtype": _canonical_dtype(array.dtype),
+        "shape": [int(size) for size in array.shape],
+        "version": INTEGRITY_VERSION,
+    }
+    digest = hashlib.sha512()
+    # Domain separation prevents an array payload from colliding with another
+    # canonical object that happens to contain the same bytes.
+    digest.update(b"sigmf-zarr-array-v1\0")
+    digest.update(canonical_json_bytes(descriptor))
+    digest.update(b"\0")
+    for block in _iter_array_blocks(array):
+        _update_array_values(digest, block)
+    return digest.hexdigest()
+
+
+__all__ = [
+    "INTEGRITY_VERSION",
+    "calculate_array_sha512",
+    "canonical_json_bytes",
+]
