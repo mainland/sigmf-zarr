@@ -109,3 +109,16 @@ def test_batched_chunks_fit_the_item_shard() -> None:
     )
     assert chunks[1:] == (2, 8)
     assert 16 % chunks[0] == 0
+
+
+def test_sample_checksum_follows_compression() -> None:
+    """Check the bytes produced by the preceding compressor."""
+    from zarr.codecs import Crc32cCodec, ZstdCodec
+
+    from sigmf_zarr.store._recording import SigMFRecording
+
+    codecs = SigMFRecording._sample_compressors(
+        "auto", sample_checksum="crc32c"
+    )
+    assert isinstance(codecs, tuple)
+    assert [type(codec) for codec in codecs] == [ZstdCodec, Crc32cCodec]
