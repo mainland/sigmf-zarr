@@ -60,6 +60,7 @@ nitpick_ignore = [
     # API reference documents their public names.
     ("py:class", "sigmf_zarr.readonly._ReadOnlyIndexer"),
     ("py:class", "sigmf_zarr.store._common.ZarrFormat"),
+    ("py:class", "sigmf_zarr.store._container.SigMFCollections"),
 ]
 
 intersphinx_mapping = {

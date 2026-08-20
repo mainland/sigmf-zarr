@@ -6,8 +6,23 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from zarr.storage import LocalStore
 
-from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
+from sigmf_zarr.store import SigMFCollection, SigMFZarrStore, ZarrFormat
+
+
+def test_create_refuses_existing_store(tmp_path: Path) -> None:
+    """Creation must not adopt or replace an existing store implicitly.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    path = tmp_path / "store.zarr"
+    SigMFZarrStore.create(path).collections.create("kept")
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        SigMFZarrStore.create(path)
+    assert SigMFZarrStore.open(path).list_collections() == ("kept",)
+    assert SigMFZarrStore.create(path, overwrite=True).list_collections() == ()
 
 
 def test_create_accepts_empty_directory(tmp_path: Path) -> None:
@@ -48,6 +63,18 @@ def test_open_rejects_creating_modes(tmp_path: Path, mode: str) -> None:
     assert not path.exists()
 
 
+def test_open_r_plus_writes_existing_store(tmp_path: Path) -> None:
+    """Mode `r+` opens an existing store for managed writes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    path = tmp_path / "store.zarr"
+    SigMFZarrStore.create(path)
+    SigMFZarrStore.open(path, mode="r+").collections.create("new")
+    assert SigMFZarrStore.open(path).list_collections() == ("new",)
+
+
 @pytest.mark.parametrize(("existing", "requested"), [(3, 2), (2, 3)])
 def test_requested_format_must_match_existing_store(
     tmp_path: Path, existing: int, requested: int
@@ -85,3 +112,42 @@ def test_append_mode_initializes_empty_target_as_format_3(
     path = tmp_path / "store.zarr"
     assert SigMFZarrStore(path).zarr_format == 3
     assert SigMFZarrStore(path).zarr_format == 3
+
+
+def test_context_manager_closes_backend(tmp_path: Path) -> None:
+    """Leaving a store context must close its backend.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    backend = LocalStore(tmp_path / "store.zarr")
+    with SigMFZarrStore.create(backend) as store:
+        assert backend._is_open
+        store.collections.create("kept")
+    assert not backend._is_open
+
+
+def test_collections_open_and_create_are_strict(tmp_path: Path) -> None:
+    """Collections must be opened only when present and created explicitly.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    with pytest.raises(KeyError):
+        store.collections.open("missing")
+    with pytest.raises(KeyError):
+        store.collections["missing"]
+    assert store.list_collections() == ()
+
+    store.collections.create("group", metadata={"author": "first"})
+    with pytest.raises(ValueError, match="already exists"):
+        store.collections.create("group")
+    assert store.collections["group"].metadata == {"author": "first"}
+
+    replaced = store.collections.create(
+        "group", metadata={"author": "second"}, overwrite=True
+    )
+    assert replaced.metadata == {"author": "second"}
+    with pytest.raises(ValueError, match="requires create=True"):
+        SigMFCollection(store, "group", overwrite=True)

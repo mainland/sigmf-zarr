@@ -55,3 +55,19 @@ compatibility does not require or support the older zarr-python 2.x runtime.
 
 The logical groups, arrays, attributes, and SigMF-Zarr metadata fields are the
 same in both formats.
+
+## Collections
+
+Collections live at `collections/<collection_name>/`. A collection group has
+two required attributes:
+
+- The `metadata` attribute is a JSON object that describes the collection.
+- The `recording_ids` attribute is a list of recording names that the collection
+  references.
+
+Each recording identifier must name a recording in the store. The Python API
+rejects creating a collection that references a missing recording. Readers
+should tolerate dangling references written by other tools.
+
+Collections are useful for representing relationships among recordings without
+moving or duplicating sample arrays.
