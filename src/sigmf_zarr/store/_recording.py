@@ -2401,6 +2401,107 @@ class SigMFRecording:
         )
         return ReadOnlyArray(array)
 
+    def set_item_metadata_entry(
+        self,
+        item_index: int | np.integer[Any],
+        value: JSONObject | None,
+    ) -> None:
+        """Set one validated per-item metadata bundle.
+
+        An absent metadata array is created with empty bundles for every other
+        item.
+
+        This operation raises `IndexError` if the item index is out of range.
+
+        This operation raises `TypeError` if the item index is not an integer
+        or is Boolean.
+
+        Args:
+            item_index: Item-axis index. Negative indexes and NumPy integers
+                are supported.
+            value: Metadata bundle or `None` for an empty bundle.
+
+        Raises:
+            ValueError: If the recording is unbatched or the bundle is invalid.
+        """
+        if not self.batched:
+            raise ValueError(
+                "item_metadata is only supported for batched recordings"
+            )
+        normalized_index = self._item_position(item_index)
+        encoded = type(self)._encode_item_metadata_entry(
+            value,
+            item_index=normalized_index,
+        )
+        if not self.has_item_metadata:
+            entries = np.full(len(self), "{}", dtype=object)
+            entries[normalized_index] = encoded
+            self._create_item_metadata_array(entries, overwrite=False)
+            return
+        self._invalidate_integrity(metadata=True)
+        self._item_metadata_array[normalized_index] = encoded
+
+    def set_item_metadata_slice(
+        self,
+        selection: slice,
+        values: Sequence[JSONObject | None],
+    ) -> None:
+        """Set a contiguous slice of validated item metadata bundles.
+
+        An absent metadata array is created with empty bundles outside the
+        selected range.
+
+        Args:
+            selection: Contiguous item-axis slice with step 1.
+            values: One metadata bundle for each selected item.
+
+        Raises:
+            TypeError: If the selection is not a slice or has non-integer
+                bounds.
+            ValueError: If the recording is unbatched, the slice is not
+                contiguous, the value count is wrong, or a bundle is invalid.
+        """
+        if not self.batched:
+            raise ValueError(
+                "item_metadata is only supported for batched recordings"
+            )
+        # Untyped callers can pass any value.
+        if not isinstance(selection, slice):
+            raise TypeError("Item metadata selection must be a slice")
+        start, stop, step = selection.indices(len(self))
+        if step != 1:
+            raise ValueError("item metadata slices must use a step of 1")
+        item_indexes = range(start, stop)
+        if len(values) != len(item_indexes):
+            raise ValueError(
+                f"Expected metadata for {len(item_indexes)} selected items, "
+                f"got {len(values)}"
+            )
+        encoded = np.asarray(
+            [
+                type(self)._encode_item_metadata_entry(
+                    value,
+                    item_index=item_index,
+                )
+                for item_index, value in zip(
+                    item_indexes,
+                    values,
+                    strict=True,
+                )
+            ],
+            dtype=object,
+        )
+        if not len(encoded):
+            return
+        normalized_selection = slice(start, stop)
+        if not self.has_item_metadata:
+            entries = np.full(len(self), "{}", dtype=object)
+            entries[normalized_selection] = encoded
+            self._create_item_metadata_array(entries, overwrite=False)
+            return
+        self._invalidate_integrity(metadata=True)
+        self._item_metadata_array[normalized_selection] = encoded
+
     def clear_item_metadata(self) -> None:
         """Remove optional per-item metadata from this recording."""
         self._invalidate_integrity(metadata=True)
@@ -2460,6 +2561,28 @@ class SigMFRecording:
             self._item_metadata_array[normalized_index],
             item_index=normalized_index,
         )
+
+    def resolved_item_metadata(self, item_index: int) -> JSONObject:
+        """Resolve shared recording metadata for one batch item.
+
+        Item `global` fields shallowly override shared global fields. Item
+        captures and annotations are appended to their shared counterparts.
+
+        Args:
+            item_index: Item-axis index.
+
+        Returns:
+            Object containing resolved `global`, `captures`, and `annotations`.
+        """
+        entry = self.get_item_metadata(item_index)
+        item_global = cast(JSONObject, entry.get("global", {}))
+        item_captures = cast(list[JSONObject], entry.get("captures", []))
+        item_annotations = cast(list[JSONObject], entry.get("annotations", []))
+        return {
+            "global": {**self.global_metadata, **item_global},
+            "captures": [*self.captures, *item_captures],
+            "annotations": [*self.annotations, *item_annotations],
+        }
 
     def channel_metadata(
         self, channel_index: int | np.integer[Any]
