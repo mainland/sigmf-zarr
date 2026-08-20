@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
 import pytest
 from numcodecs import CRC32C, Blosc
-from zarr.codecs import BloscCodec, VLenUTF8Codec
+from zarr.codecs import (
+    BloscCodec,
+    VLenUTF8Codec,
+)
 from zarr.core.group import Group
 
 from sigmf_zarr.json import JSONValue
@@ -318,6 +321,111 @@ def test_recording_can_use_channel_iq_time_axes(tmp_path: Path) -> None:
     assert recording.axis_index("iq") == 2
     assert recording.axis_index("time") == 3
     assert recording.sample_count == 128
+
+
+def test_recording_stores_channel_metadata(tmp_path: Path) -> None:
+    """Channel metadata should align with the explicit channel axis.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, overwrite=True)
+    recording = store.recordings.create(
+        "array",
+        batched=True,
+        sample_shape=(2, 2, 8),
+        sample_axes=("channel", "iq", "time"),
+        channel_metadata=[
+            {"antenna:element": 0, "antenna:polarization": "H"},
+            {"antenna:element": 1, "antenna:polarization": "V"},
+        ],
+    )
+
+    assert recording.num_channels == 2
+    assert recording.global_metadata["sigmf-zarr:num-channels"] == 2
+    assert recording.channel_metadata(0) == {
+        "antenna:element": 0,
+        "antenna:polarization": "H",
+    }
+    recording.set_channel_metadata(
+        1,
+        {"antenna:element": 1, "antenna:gain": 12.5},
+    )
+
+    reopened = SigMFZarrStore.open(store_path).recordings.open("array")
+    assert reopened.channel_metadata(1) == {
+        "antenna:element": 1,
+        "antenna:gain": 12.5,
+    }
+
+
+@pytest.mark.parametrize(
+    "channel_index",
+    [
+        True,
+        np.True_,
+        1.0,
+        "1",
+        None,
+        np.timedelta64(1, "ns"),
+        np.timedelta64(1, "D"),
+    ],
+)
+def test_channel_metadata_rejects_noninteger_indexes(
+    tmp_path: Path, channel_index: object
+) -> None:
+    """Channel indexes must be integers, not values that format as names.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        channel_index: Invalid channel index.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create(
+        "rec", sample_shape=(2, 8), sample_axes=("channel", "time")
+    )
+    with pytest.raises(TypeError, match="integer"):
+        recording.channel_metadata(cast(int, channel_index))
+    with pytest.raises(TypeError, match="integer"):
+        recording.set_channel_metadata(cast(int, channel_index), {})
+    recording.set_channel_metadata(np.int64(1), {"test:value": 1})
+    assert recording.channel_metadata(np.int32(1)) == {"test:value": 1}
+
+
+def test_failed_channel_metadata_write_keeps_old_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacement must write all channel attributes at once.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 8),
+        sample_axes=("channel", "time"),
+        channel_metadata=[{"test:value": 0}, {"test:value": 1}],
+    )
+    update_attributes = Group.update_attributes
+
+    def fail_new_attributes(
+        group: Group, new_attributes: dict[str, Any]
+    ) -> Group:
+        if "test:gain" in new_attributes:
+            raise OSError("injected write failure")
+        return update_attributes(group, new_attributes)
+
+    monkeypatch.setattr(Group, "update_attributes", fail_new_attributes)
+    with pytest.raises(OSError, match="injected"):
+        recording.set_channel_metadata(1, {"test:gain": 2.0})
+    monkeypatch.undo()
+    reopened = SigMFZarrStore.open(tmp_path / "store.zarr").recordings.open(
+        "rec"
+    )
+    assert reopened.channel_metadata(1) == {"test:value": 1}
 
 
 def test_recording_rejects_mismatched_channel_metadata(tmp_path: Path) -> None:

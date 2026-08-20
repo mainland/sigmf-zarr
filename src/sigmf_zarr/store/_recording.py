@@ -2400,9 +2400,7 @@ class SigMFRecording:
         """
         # Untyped callers can pass any value. A Boolean or float would
         # otherwise name a group such as "True" or "1.0".
-        if isinstance(channel_index, bool | np.bool_) or not isinstance(
-            channel_index, int | np.integer
-        ):
+        if not is_integer_scalar(channel_index):
             raise TypeError(
                 "Channel index must be an integer, got "
                 f"{type(channel_index).__name__}"
@@ -2415,6 +2413,36 @@ class SigMFRecording:
         if position < 0 or position >= self.num_channels:
             raise IndexError(channel_index)
         return cast(Group, self._channels_group[str(position)])
+
+    def set_channel_metadata(
+        self,
+        channel_index: int | np.integer[Any],
+        metadata: JSONObject,
+    ) -> None:
+        """Replace metadata for one explicit sample channel.
+
+        This operation raises `TypeError` if the channel index is Boolean or
+        not an integer.
+
+        This operation raises `ValueError` if the recording has no channel axis
+        or metadata is not JSON serializable.
+
+        This operation raises `IndexError` if the channel index is out of
+        range.
+
+        Args:
+            channel_index: Zero-based channel index.
+            metadata: JSON-compatible channel metadata object.
+        """
+        channel = self._channel_group(channel_index)
+        copied = json_object(
+            dict(metadata),
+            name=f"channel {channel_index} metadata",
+        )
+        self._invalidate_integrity(metadata=True)
+        # One write replaces every attribute, so a failure cannot leave the
+        # channel with only some of its old or new attributes.
+        channel.attrs.put(cast(dict[str, Any], copied))
 
     def _append_capture(
         self,
