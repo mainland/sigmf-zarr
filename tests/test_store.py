@@ -729,6 +729,25 @@ def test_append_samples_rejects_unbatched_non_time_axis_change(
         recording.append_samples(np.zeros((5, 2, 3), dtype=np.float32))
 
 
+def test_decode_json_index_rejects_non_object_entries(tmp_path: Path) -> None:
+    """Decoded index entries must be finite JSON objects.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    store.add_index("good", np.array(['{"a": 1}', "{}"]))
+    assert store.decode_json_index("good") == [{"a": 1}, {}]
+    for name, entries in (
+        ("list", ['{"a": 1}', "[1, 2]"]),
+        ("nan", ['{"a": NaN}']),
+        ("text", ["not json"]),
+    ):
+        store.add_index(name, np.array(entries))
+        with pytest.raises(ValueError, match=f"index '{name}' entry"):
+            store.decode_json_index(name)
+
+
 def test_recording_open_rejects_invalid_sample_axes(tmp_path: Path) -> None:
     """Opening should reject invalid sample-axis metadata.
 
@@ -1139,3 +1158,45 @@ def test_create_array_normalizes_object_arrays_to_strings() -> None:
         np.asarray(created["data"], dtype=object),
         np.array(["AM-DSB", "BPSK"], dtype=object),
     )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_store_string_index_uses_variable_length_utf8(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Store-wide string indexes should use variable-length UTF-8 storage.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+
+    index = store.add_index("labels", np.array(["AM-DSB", "BPSK"]))
+
+    assert index.shape == (2,)
+    assert index.chunks == (2,)
+    assert list(index[:]) == ["AM-DSB", "BPSK"]
+    if zarr_format == 3:
+        assert isinstance(index.serializer, VLenUTF8Codec)
+    else:
+        assert any(
+            codec.codec_id == "vlen-utf8"
+            for codec in index.metadata.filters or ()
+        )
+
+
+def test_decode_json_index_rejects_deep_entries(tmp_path: Path) -> None:
+    """An entry too deep for the JSON decoder raises `ValueError`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    depth = 100_000
+    store.add_index("deep", np.array(["[" * depth + "]" * depth, "{}"]))
+
+    with pytest.raises(ValueError, match="entry 0 is nested too deeply"):
+        store.decode_json_index("deep")

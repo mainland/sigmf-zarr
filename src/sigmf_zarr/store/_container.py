@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+import json
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import contextmanager
 from os import PathLike
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
@@ -31,15 +33,20 @@ from sigmf_zarr._consolidated import (
 from sigmf_zarr.integrity import (
     INTEGRITY_ATTR,
 )
-from sigmf_zarr.json import JSONObject
+from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import (
     ChecksumName,
     ZarrFormat,
+    _check_array_target,
     _python_dimensions,
+    _require_array,
     _validate_resource_name,
+    clear_index_markers,
+    index_marker_error,
+    mark_index_invalid,
     store_location,
 )
 from sigmf_zarr.store._recording import SigMFRecording
@@ -1055,6 +1062,144 @@ class SigMFZarrStore:
         return SigMFRecording._sample_compressor_v2(
             cast(CompressorLike, compressors[0])
         )
+
+    def add_index(
+        self,
+        index_name: str,
+        values: npt.ArrayLike,
+        *,
+        overwrite: bool = False,
+        chunks: tuple[int] | None = None,
+    ) -> ReadOnlyArray:
+        """Create or replace a one-dimensional store-wide index array.
+
+        Args:
+            index_name: Index array name.
+            values: One-dimensional index values.
+            overwrite: Whether an existing index may be replaced.
+            chunks: Optional chunk shape.
+
+        Returns:
+            Created index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed, `values` is not
+                one-dimensional or is an object array with a value that is not
+                a string, the target index exists and `overwrite` is false, or
+                `overwrite` targets an existing group.
+        """
+        _check_array_target(
+            self._indexes_group, index_name, kind="Index", overwrite=overwrite
+        )
+        value_array = np.asarray(values)
+        if value_array.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {value_array.shape}"
+            )
+        index = self.create_array(
+            self._indexes_group,
+            index_name,
+            value_array,
+            overwrite=overwrite,
+            chunks=chunks or self.default_index_chunks(len(value_array)),
+        )
+        return ReadOnlyArray(index)
+
+    def index(self, index_name: str) -> ReadOnlyArray:
+        """Return one store-wide index array.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Index array name.
+
+        Returns:
+            Read-only store-wide index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed or an earlier mutation did
+                not complete.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        marker_error = index_marker_error(index_name, index.attrs)
+        if marker_error is not None:
+            raise ValueError(
+                f"{marker_error}. Repair it with mutate_index() or replace "
+                "it with add_index()"
+            )
+        if index.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {index.shape}"
+            )
+        return ReadOnlyArray(index)
+
+    @contextmanager
+    def mutate_index(
+        self,
+        index_name: str,
+    ) -> Generator[Array[Any], None, None]:
+        """Provide writable access to one store-wide index.
+
+        The index is marked invalid before writable access is granted. A
+        successful context exit validates that it remains one-dimensional and
+        marks it current again. If the body raises, it remains invalid.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Store-wide index name.
+
+        Yields:
+            Writable backing Zarr index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed or the mutated index is
+                not one-dimensional.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        self._invalidate_metadata_integrity()
+        # Mark invalid before exposing the array. An exception or abandoned
+        # mutation therefore cannot make incomplete data appear trustworthy.
+        mark_index_invalid(index)
+        yield index
+        # Code after the yield runs only for a normal context-manager exit.
+        if index.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {index.shape}"
+            )
+        clear_index_markers(index)
+
+    def decode_json_index(self, index_name: str) -> list[JSONObject]:
+        """Decode a JSON-string store-wide index array into objects.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Index array name.
+
+        Returns:
+            Decoded JSON objects from the index.
+
+        Raises:
+            ValueError: If the index or its name is invalid, or an entry is not
+                a finite JSON object or is nested too deeply.
+        """
+        array = self.index(index_name)
+        raw_values = np.asarray(array[:], dtype=object)
+        result = []
+        for position, value in enumerate(raw_values):
+            name = f"index {index_name!r} entry {position}"
+            try:
+                decoded = json.loads(str(value))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{name} is not valid JSON") from exc
+            except RecursionError as exc:
+                raise ValueError(f"{name} is nested too deeply") from exc
+            result.append(json_object(decoded, name=name))
+        return result
 
     @classmethod
     def open(

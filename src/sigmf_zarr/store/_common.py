@@ -119,6 +119,17 @@ def mark_index_invalid(
     index.attrs[INDEX_INVALID_REASON_FIELD] = reason
 
 
+def clear_index_markers(index: Array[Any]) -> None:
+    """Remove the mutation markers from a validated index.
+
+    Args:
+        index: Index whose mutation completed successfully.
+    """
+    for field in (INDEX_VALID_FIELD, INDEX_INVALID_REASON_FIELD):
+        if field in index.attrs:
+            del index.attrs[field]
+
+
 def index_marker_error(name: str, attrs: Mapping[str, object]) -> str | None:
     """Describe why the mutation markers of an index prevent its use.
 
