@@ -1,6 +1,9 @@
 """Types and helpers shared by SigMF-Zarr store implementations."""
 
+import re
 from collections.abc import Mapping
+from os import PathLike
+from pathlib import Path
 from typing import Literal, cast
 
 import numpy as np
@@ -8,12 +11,51 @@ import numpy as np
 from sigmf_zarr._dtype import is_integer_scalar
 
 type ChecksumName = Literal["crc32c"]
-"""Supported chunk-level sample checksum names."""
 
 type ZarrFormat = Literal[2, 3]
-"""Supported physical Zarr storage formats."""
 
-__all__ = ["ChecksumName", "ZarrFormat"]
+
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+(?:://|::)")
+"""Explicit scheme that starts a store URL, as in `s3://` or `zip::`.
+
+A scheme has at least two characters, so a Windows drive letter is part of
+a path.
+"""
+
+
+def is_store_url(location: str) -> bool:
+    """Return whether a store location string is a URL.
+
+    A string is a URL only when it starts with an explicit scheme followed by
+    `://`, as in `s3://bucket/key`, `file:///data/a.zarr`, or `memory://store`,
+    or by `::`, as in the chained URL `simplecache::s3://bucket/key`. Every
+    other string is a local path.
+
+    Args:
+        location: Store path or URL.
+
+    Returns:
+        True when Zarr should parse `location` as a URL.
+    """
+    return _URL_SCHEME.match(location) is not None
+
+
+def store_location(location: str | PathLike[str]) -> str | Path:
+    """Return a store location in the form that Zarr interprets as intended.
+
+    Zarr parses every string as a URL and drops a fragment or query from it. A
+    local path therefore goes to Zarr as a `Path`, which keeps `#` and `?`
+    literal.
+
+    Args:
+        location: Store path or URL.
+
+    Returns:
+        A URL string unchanged, or a local path as a `Path`.
+    """
+    if isinstance(location, str) and is_store_url(location):
+        return location
+    return Path(location)
 
 
 def _python_dimensions[T](dimensions: T) -> T:
@@ -49,3 +91,6 @@ def _python_dimensions[T](dimensions: T) -> T:
             )
         return cast(T, int(dimensions))
     return dimensions
+
+
+__all__ = ["ChecksumName", "ZarrFormat"]
