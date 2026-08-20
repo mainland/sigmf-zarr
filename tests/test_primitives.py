@@ -205,3 +205,19 @@ def test_read_only_attributes_reject_deep_values() -> None:
 
     with pytest.raises(ValueError, match="'labels' is nested too deeply"):
         view.get("labels")
+
+
+def test_array_hash_is_independent_of_zarr_chunks() -> None:
+    """Hash the same logical values equally for different chunk shapes."""
+    from sigmf_zarr.integrity import calculate_array_sha512
+
+    values = np.arange(12, dtype=np.int16).reshape(3, 4)
+    digests = [
+        calculate_array_sha512(
+            zarr.create_array(
+                zarr.storage.MemoryStore(), data=values, chunks=chunks
+            )
+        )
+        for chunks in ((1, 4), (3, 2))
+    ]
+    assert digests[0] == digests[1]
