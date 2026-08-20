@@ -1200,3 +1200,15 @@ def test_decode_json_index_rejects_deep_entries(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="entry 0 is nested too deeply"):
         store.decode_json_index("deep")
+
+
+def test_extension_array_values(tmp_path: Path) -> None:
+    """Read extension values back through the managed view.
+
+    Args:
+        tmp_path: Temporary store directory.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store")
+    rec = store.recordings.create("rec", sample_shape=(4,))
+    array = rec.add_extension_array("gain", np.array([1.0, 0.5]))
+    np.testing.assert_array_equal(array[:], [1.0, 0.5])
