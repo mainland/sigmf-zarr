@@ -2,6 +2,7 @@
 
 from zarr.core.common import AccessModeLiteral as _ZarrAccessMode
 
+from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import ChecksumName, ZarrFormat
 from sigmf_zarr.store._container import SigMFZarrStore
 
@@ -18,6 +19,7 @@ content.
 __all__ = [
     "AccessModeLiteral",
     "ChecksumName",
+    "SigMFCollection",
     "SigMFZarrStore",
     "ZarrFormat",
 ]

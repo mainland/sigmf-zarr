@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from os import PathLike, fspath
 from typing import Any, ClassVar, Literal, cast
 
@@ -21,10 +22,149 @@ from sigmf_zarr.integrity import (
 )
 from sigmf_zarr.json import JSONObject
 from sigmf_zarr.readonly import ReadOnlyGroup
+from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import (
     ZarrFormat,
     _python_dimensions,
 )
+
+
+class SigMFCollections:
+    """Proxy view over the collections in a SigMF-Zarr store."""
+
+    _store: SigMFZarrStore
+    """Parent SigMF-Zarr store."""
+
+    def __init__(self, store: SigMFZarrStore) -> None:
+        """Initialize a collections view for one store.
+
+        Args:
+            store: Parent SigMF-Zarr store.
+        """
+        self._store = store
+
+    def __iter__(self) -> Iterator[SigMFCollection]:
+        """Iterate over collections in sorted name order.
+
+        Returns:
+            Iterator over collection wrappers.
+        """
+        return self.values()
+
+    def __getitem__(self, collection_name: str) -> SigMFCollection:
+        """Return one collection by name.
+
+        This operation raises `KeyError` if no collection has the requested
+        name.
+
+        Args:
+            collection_name: Collection name to open.
+
+        Returns:
+            Collection wrapper.
+        """
+        return self.open(collection_name)
+
+    def __contains__(self, collection_name: object) -> bool:
+        """Return whether a collection with this name exists.
+
+        Args:
+            collection_name: Candidate collection name.
+
+        Returns:
+            True when a collection with this name exists.
+        """
+        return (
+            isinstance(collection_name, str)
+            and collection_name in self._store._collections_group
+        )
+
+    def __len__(self) -> int:
+        """Return the number of collections in the store.
+
+        Returns:
+            Number of collections.
+        """
+        return len(self._store.list_collections())
+
+    def names(self) -> tuple[str, ...]:
+        """Return collection identifiers in sorted order.
+
+        Returns:
+            Collection names.
+        """
+        return self._store.list_collections()
+
+    def values(
+        self,
+        *,
+        collection_cls: type[SigMFCollection] = SigMFCollection,
+    ) -> Iterator[SigMFCollection]:
+        """Iterate over collections in sorted name order.
+
+        Args:
+            collection_cls: Collection wrapper class to instantiate.
+
+        Yields:
+            Each collection in sorted name order.
+        """
+        for collection_name in self.names():
+            yield self.open(collection_name, collection_cls=collection_cls)
+
+    def open(
+        self,
+        collection_name: str,
+        *,
+        collection_cls: type[SigMFCollection] = SigMFCollection,
+    ) -> SigMFCollection:
+        """Open one existing collection.
+
+        This operation raises `KeyError` if the collection does not exist.
+
+        This operation raises `ValueError` if stored attributes are malformed.
+
+        Args:
+            collection_name: Collection name.
+            collection_cls: Collection wrapper class to instantiate.
+
+        Returns:
+            Collection wrapper.
+        """
+        return collection_cls(self._store, collection_name)
+
+    def create(
+        self,
+        collection_name: str,
+        *,
+        overwrite: bool = False,
+        collection_cls: type[SigMFCollection] = SigMFCollection,
+        metadata: JSONObject | None = None,
+        recording_ids: list[str] | tuple[str, ...] = (),
+    ) -> SigMFCollection:
+        """Create one collection.
+
+        This operation raises `ValueError` if the collection exists and
+        `overwrite` is false, new metadata is not finite JSON, or a recording
+        identifier is invalid, repeated, or absent from the store.
+
+        Args:
+            collection_name: Collection name.
+            overwrite: Whether to replace an existing collection.
+            collection_cls: Collection wrapper class to instantiate.
+            metadata: Collection metadata.
+            recording_ids: Recording identifiers referenced by the collection.
+
+        Returns:
+            Collection wrapper.
+        """
+        return collection_cls(
+            self._store,
+            collection_name,
+            create=True,
+            overwrite=overwrite,
+            metadata=metadata,
+            recording_ids=recording_ids,
+        )
 
 
 class SigMFZarrStore:
@@ -229,6 +369,14 @@ class SigMFZarrStore:
         """
         value = self.integrity.get(self._INTEGRITY_METADATA_FIELD)
         return value if isinstance(value, str) else None
+
+    def _invalidate_metadata_integrity(self) -> None:
+        """Remove the store-wide metadata hash after a managed mutation."""
+        if self._mode == "r":
+            return
+        attrs = self._refresh_root().attrs
+        if INTEGRITY_ATTR in attrs:
+            del attrs[INTEGRITY_ATTR]
 
     @classmethod
     def _required_groups_present(cls, group: Group) -> bool:
@@ -564,6 +712,15 @@ class SigMFZarrStore:
         return without_consolidated_metadata(
             cast(Group, self._group["collections"])
         )
+
+    @property
+    def collections(self) -> SigMFCollections:
+        """Proxy view over collections in this store.
+
+        Returns:
+            Collections proxy view.
+        """
+        return SigMFCollections(self)
 
     def list_recordings(self) -> tuple[str, ...]:
         """Return recording identifiers in sorted order.
