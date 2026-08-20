@@ -766,6 +766,107 @@ def test_item_metadata_validation_reads_chunks(
     recording._validate_item_metadata_array()
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_one_item_appends_do_not_fix_item_metadata_chunks(
+    tmp_path: Path, zarr_format: int
+) -> None:
+    """The first append must not choose a one-item metadata chunk.
+
+    The chunk length is fixed when the array is created, so a few appends stand
+    in for the long one-item append loop of `docs/usage.md`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec", batched=True, sample_shape=(2, 128)
+    )
+    for _ in range(5):
+        recording.append_samples(
+            np.zeros((1, 2, 128), dtype=np.float32), item_metadata=[None]
+        )
+    assert recording.samples.chunks == (1024, 2, 128)
+    assert recording.item_metadata_array.chunks == (1024,)
+    assert recording._item_metadata_array.nchunks_initialized == 1
+
+
+def test_append_samples_keeps_item_metadata_aligned(tmp_path: Path) -> None:
+    """Batched appends should extend item metadata with explicit defaults.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((1, 2, 4), dtype=np.float32))
+    recording.append_samples(
+        np.ones((2, 2, 4), dtype=np.float32),
+        item_metadata=[
+            {"global": {"core:frequency": 100.0}},
+            None,
+        ],
+    )
+    recording.append_samples(np.ones((1, 2, 4), dtype=np.float32))
+
+    assert recording.item_metadata_array.shape == (4,)
+    assert recording.get_item_metadata(0) == {}
+    assert recording.get_item_metadata(1) == {
+        "global": {"core:frequency": 100.0}
+    }
+    assert recording.get_item_metadata(2) == {}
+    assert recording.get_item_metadata(3) == {}
+
+
+def test_item_metadata_rejects_storage_overrides(tmp_path: Path) -> None:
+    """Item metadata should not override SigMF-Zarr storage fields.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((1, 2, 4), dtype=np.float32))
+
+    with pytest.raises(ValueError, match="cannot override storage fields"):
+        recording.set_item_metadata([{"global": {"sigmf-zarr:dtype": "<i2"}}])
+
+
+def test_clear_item_metadata_removes_array(tmp_path: Path) -> None:
+    """Clearing item metadata should restore the absent-array state.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(
+        np.zeros((1, 2, 4), dtype=np.float32),
+        item_metadata=[None],
+    )
+
+    recording.clear_item_metadata()
+
+    assert recording.has_item_metadata is False
+    assert "sigmf-zarr:has-item-metadata" not in recording.global_metadata
+    assert recording.get_item_metadata(0) == {}
+
+
 def test_item_metadata_detects_corrupted_zarr_format_3_chunk(
     tmp_path: Path,
 ) -> None:
@@ -793,6 +894,37 @@ def test_item_metadata_detects_corrupted_zarr_format_3_chunk(
     chunk_path.write_bytes(encoded)
 
     with pytest.raises(ValueError, match="checksum do not match"):
+        recording.get_item_metadata(0)
+
+
+def test_item_metadata_detects_corrupted_zarr_format_2_chunk(
+    tmp_path: Path,
+) -> None:
+    """CRC32C should reject corrupted format-2 item metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=2)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(
+        np.zeros((1, 2, 4), dtype=np.float32),
+        item_metadata=[{"global": {"example:value": 1}}],
+    )
+    item_metadata = recording.item_metadata_array
+    compressor = item_metadata.metadata.compressor
+    assert compressor is not None
+    chunk_path = store_path / "recordings" / "rec" / "item_metadata" / "0"
+    decoded = bytearray(compressor.decode(chunk_path.read_bytes()))
+    decoded[0] ^= 0xFF
+    chunk_path.write_bytes(bytes(compressor.encode(decoded)))
+
+    with pytest.raises(RuntimeError, match="crc32c checksum do not match"):
         recording.get_item_metadata(0)
 
 

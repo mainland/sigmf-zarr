@@ -210,6 +210,16 @@ with `core:offset`, or zero when `core:offset` is absent, plus the old time
 sample count. For batched recordings, appends extend the
 leading `item` axis and `core:sample_start` defaults to the old item count.
 
+The low-level `mutate_item_metadata()` context remains available for bulk
+encoded-array changes. On exit it reads and validates complete Zarr chunks,
+not individual scalar entries. Like `mutate_samples()`, it cannot resize the
+array. If the body changes the shape, the context restores the original shape,
+even when the body raises. It then raises `ValueError`, unless the body raised
+its own exception. Entries outside a shrunken extent are lost and become empty
+metadata objects. Values written inside the context remain, and the metadata
+hashes remain absent. All `item_metadata` chunks use CRC32C so normal reads
+detect physical corruption before JSON is accepted.
+
 The metadata list must contain one entry per appended item. If a recording
 already has item metadata, appending without `item_metadata` adds empty objects
 to keep the array aligned.
