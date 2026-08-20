@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from os import PathLike
+from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -21,6 +22,7 @@ from sigmf_zarr.integrity import (
     INTEGRITY_ATTR,
 )
 from sigmf_zarr.json import JSONObject
+from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import (
     ZarrFormat,
@@ -249,11 +251,17 @@ class SigMFZarrStore:
         resolved_mode: AccessModeLiteral = (
             ("w" if overwrite else "a") if mode is None else mode
         )
-        self._store = (
-            store_location(store)
-            if isinstance(store, str | PathLike)
-            else store
-        )
+        if isinstance(store, str | PathLike):
+            self._store = backend_store(
+                store_location(store),
+                read_only=resolved_mode == "r",
+                storage_options=storage_options,
+            )
+            if not isinstance(self._store, str | Path):
+                # The options configured the backend that was just opened.
+                storage_options = None
+        else:
+            self._store = store
         self._mode = resolved_mode
         resolved_format = zarr_format
         if resolved_mode not in {"w", "w-"}:
