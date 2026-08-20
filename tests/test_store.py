@@ -76,3 +76,12 @@ def test_create_defaults_to_zarr_format_3(tmp_path: Path) -> None:
 
     assert store.zarr_format == 3
     assert (store_path / "zarr.json").is_file()
+
+
+def test_resource_name_is_one_child() -> None:
+    """Reject paths before interpreting the name as a Zarr key."""
+    from sigmf_zarr.store._common import _validate_resource_name
+
+    _validate_resource_name("part-1", kind="recording")
+    with pytest.raises(ValueError, match="single nonempty"):
+        _validate_resource_name("part/1", kind="recording")
