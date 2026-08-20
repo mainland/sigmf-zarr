@@ -57,6 +57,9 @@ recording = store.recordings.create(
         }
     ],
 )
+
+samples = np.zeros((1024,), dtype=np.float32)
+recording.set_samples(samples)
 ```
 
 `SigMFZarrStore.create` defaults to Zarr format 3. To create the same logical
@@ -127,6 +130,9 @@ recording = store.recordings.create(
     overwrite=True,
 )
 
+samples = np.zeros((4, 2, 2048), dtype=np.float32)
+recording.set_samples(samples)
+
 assert recording.sample_axes == ("channel", "iq", "time")
 assert recording.runtime_axes == ("channel", "iq", "time")
 assert recording.axis_index("time") == 2
@@ -146,12 +152,47 @@ recording = store.recordings.create(
     overwrite=True,
 )
 
+batch = np.zeros((12, 2, 128), dtype=np.float32)
+recording.append_samples(batch)
+
 assert recording.batched is True
 assert recording.runtime_axes == ("item", "iq", "time")
 ```
 
 Batching is derived from the stored array rank and
 `sigmf-zarr:sample-shape`. There is no separate stored batching flag.
+
+## Append samples with captures
+
+Use `append_samples(..., capture=...)` to grow a recording and attach capture
+metadata to the appended segment.
+
+```python
+segment = np.ones((4, 2, 128), dtype=np.float32)
+
+recording.append_samples(
+    segment,
+    capture={
+        "core:frequency": 916_000_000.0,
+        "core:datetime": "2026-06-02T12:00:00Z",
+    },
+)
+```
+
+An append of zero items or samples validates its arguments and changes
+nothing, so every hash remains current. Such an append must not pass `capture`,
+because a capture describes at least one sample. `append_samples()` raises
+`ValueError` before any write in that case.
+
+For unbatched recordings, appends extend the `time` axis. If
+`core:sample_start` is omitted from the capture metadata, SigMF-Zarr fills it
+with `core:offset`, or zero when `core:offset` is absent, plus the old time
+sample count. For batched recordings, appends extend the
+leading `item` axis and `core:sample_start` defaults to the old item count.
+
+The metadata list must contain one entry per appended item. If a recording
+already has item metadata, appending without `item_metadata` adds empty objects
+to keep the array aligned.
 
 ## Integrity
 
@@ -169,6 +210,21 @@ recording = store.recordings.create(
     sample_checksum=None,
 )
 ```
+
+`set_samples()` and `append_samples()` automatically remove a stored
+`core:sha512` digest. Public sample views are read-only. Use a mutation context
+for same-shape value updates. It invalidates hashes before granting writable
+access:
+
+```python
+replacement = np.ones(100, dtype=np.float32)
+with recording.mutate_samples() as samples:
+    samples[100:200] = replacement
+```
+
+Use `set_samples()` or `append_samples()` for shape changes.
+`mutate_samples()` restores the original sample array shape if the
+caller resizes it, then raises `ValueError`.
 
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
@@ -189,3 +245,16 @@ name an existing recording or that appear more than once.
 `store.recordings.remove()` rejects a recording that a collection references.
 Update the collection first. `SigMFCollection.mutate()` restores the original
 collection attributes if the body raises or the result is invalid.
+
+Serialize all writes to a store, including integrity updates. The Python API
+does not coordinate concurrent writers. Readers must not assume a consistent
+snapshot while another process modifies the store.
+
+Managed sample replacement and append operations validate shapes, convert
+sample values, and validate supplied metadata before changing storage. A value
+is converted to the stored dtype only when the conversion preserves it exactly.
+Overflow, rounding, NaN or infinity stored as an integer, and a nonzero
+imaginary part stored as a real value are rejected. Rejected inputs preserve
+the recording. Writable mutation contexts invalidate affected hashes before
+exposing an array or group. These contexts do not roll back partial writes
+after a storage I/O failure.

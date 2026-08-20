@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Mapping, Sequence
+import warnings
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -11,13 +14,17 @@ import numpy.typing as npt
 from numcodecs import CRC32C as NumcodecsCRC32C
 from numcodecs import Blosc as NumcodecsBlosc
 from numcodecs import GZip as NumcodecsGZip
+from numcodecs import VLenUTF8 as NumcodecsVLenUTF8
 from numcodecs import Zstd as NumcodecsZstd
 from numcodecs.abc import Codec as NumcodecsCodec
+from sigmf import SHA512_KEY
+from sigmf.sigmffile import SigMFAccessError, SigMFFile
 from zarr.abc.codec import BytesBytesCodec
 from zarr.codecs import (
     BloscCodec,
     Crc32cCodec,
     GzipCodec,
+    VLenUTF8Codec,
     ZstdCodec,
 )
 from zarr.core.array import (
@@ -26,21 +33,27 @@ from zarr.core.array import (
     CompressorsLike,
     ShardsLike,
 )
+from zarr.core.dtype import VariableLengthUTF8
 from zarr.core.group import Group
 
-from sigmf_zarr._consolidated import without_consolidated_metadata
+from sigmf_zarr._consolidated import members, without_consolidated_metadata
 from sigmf_zarr._dtype import (
+    equal_sample_values,
     has_complex_iq_planes,
     is_integer_scalar,
     is_logical_sample_dtype,
     is_numeric_sample_dtype,
     logical_sample_dtype,
 )
+from sigmf_zarr.integrity import (
+    INTEGRITY_ATTR,
+)
 from sigmf_zarr.json import (
     JSONObject,
     JSONValue,
     json_object,
     json_object_list,
+    json_value,
 )
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store._common import (
@@ -49,14 +62,107 @@ from sigmf_zarr.store._common import (
     ZarrFormat,
     _python_dimensions,
     _validate_resource_name,
+    mark_index_invalid,
 )
 
 if TYPE_CHECKING:
     from sigmf_zarr.store._container import SigMFZarrStore
 
 
+def _exact_samples(
+    samples: npt.ArrayLike, dtype: npt.DTypeLike
+) -> npt.NDArray[Any]:
+    """Convert samples to a stored dtype only when every value is preserved.
+
+    Args:
+        samples: Numeric or Boolean sample values.
+        dtype: Stored sample dtype.
+
+    Returns:
+        Samples with the stored dtype.
+
+    Raises:
+        ValueError: If the values are not numeric, or the conversion would
+            wrap, round, saturate, or discard an imaginary component.
+    """
+    source = np.asarray(samples)
+    target = np.dtype(dtype)
+    if not is_numeric_sample_dtype(source.dtype):
+        raise ValueError(f"Samples must be numeric, got dtype {source.dtype}")
+    if source.dtype.kind in "iu" and target.kind in "iu":
+        source_limits = np.iinfo(source.dtype)
+        target_limits = np.iinfo(target)
+        # Signedness changes can wrap and still survive a round trip. Each
+        # compared bound fits the source dtype, avoiding mixed-sign promotion.
+        if (
+            target_limits.min > source_limits.min
+            and np.any(source < target_limits.min)
+        ) or (
+            target_limits.max < source_limits.max
+            and np.any(source > target_limits.max)
+        ):
+            raise ValueError(
+                f"Samples of dtype {source.dtype} cannot be stored as "
+                f"{target} "
+                "without changing their values"
+            )
+    # Widening within one kind is exact. Other casts, including integer to
+    # floating point, are checked by a round trip through the stored dtype.
+    if source.dtype.kind == target.kind and np.can_cast(
+        source.dtype, target, casting="safe"
+    ):
+        return np.asarray(source, dtype=target)
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore", np.exceptions.ComplexWarning)
+        converted = source.astype(target)
+        restored = converted.astype(source.dtype)
+    # A round trip does not detect infinity. Integer conversion maps it to an
+    # integer bound, and float16 maps a large integer bound back to it.
+    non_finite = (
+        target.kind in "biu" and not np.all(np.isfinite(source))
+    ) or (
+        target.kind in "fc"
+        and np.any(np.isfinite(source) & ~np.isfinite(converted))
+    )
+    if non_finite or not equal_sample_values(source, restored):
+        raise ValueError(
+            f"Samples of dtype {source.dtype} cannot be stored as {target} "
+            "without changing their values"
+        )
+    return converted
+
+
 _NAME_PREVIEW_LENGTH = 8
 """Greatest number of names that an error message lists."""
+
+
+def _check_reserved_signal_fields(
+    metadata: Mapping[str, object], *, namespace: str, name: str
+) -> None:
+    """Reject fields reserved by a namespace in captures and annotations.
+
+    Args:
+        metadata: SigMF document containing captures and annotations.
+        namespace: Namespace that defines no fields in those sections.
+        name: Context included in the failure message.
+
+    Raises:
+        ValueError: If a capture or annotation uses the namespace.
+    """
+    prefix = f"{namespace}:"
+    for section in ("captures", "annotations"):
+        entries = metadata.get(section)
+        if not isinstance(entries, list):
+            continue
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            reserved = sorted(key for key in entry if key.startswith(prefix))
+            if reserved:
+                raise ValueError(
+                    f"{name} does not accept reserved {prefix!r} fields in "
+                    f"{section} entry {index}: {reserved}"
+                )
 
 
 def _name_preview(names: Sequence[str]) -> str:
@@ -129,6 +235,17 @@ class SigMFRecording:
 
     ZARR_EXTENSION_VERSION: ClassVar[str] = "0.1.0"
     """Version of the SigMF-Zarr metadata extension schema."""
+
+    _SHA512_ENCODING_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"core:datatype"}
+    )
+    """Settable metadata fields whose changes alter SigMF dataset bytes."""
+
+    _INTEGRITY_SAMPLE_FIELD: ClassVar[str] = "sample_sha512"
+    """Internal integrity field containing the logical sample-array hash."""
+
+    _INTEGRITY_METADATA_FIELD: ClassVar[str] = "metadata_sha512"
+    """Internal integrity field containing the logical metadata hash."""
 
     def __init__(
         self,
@@ -224,6 +341,7 @@ class SigMFRecording:
         )
         self._validate_metadata_attrs()
         self._validate_sample_array_shape()
+        self._validate_item_metadata_array()
         self._validate_channel_metadata_groups()
         self._validate_sample_checksum()
 
@@ -1113,6 +1231,57 @@ class SigMFRecording:
                 f"{sample_shape!r}"
             )
 
+    def _validate_item_metadata_array(self) -> None:
+        """Validate optional per-item metadata storage.
+
+        Raises:
+            ValueError: If the recording layout, array shape, checksum, or an
+                encoded metadata entry is invalid.
+        """
+        present = "item_metadata" in self._raw_group.array_keys()
+        if not present:
+            return
+        if not self.batched:
+            raise ValueError(
+                f"Recording {self.name!r} has item_metadata but is not batched"
+            )
+
+        item_metadata = self._item_metadata_array
+        expected_shape = (len(self),)
+        if item_metadata.shape != expected_shape:
+            raise ValueError(
+                f"Recording {self.name!r} item_metadata shape "
+                f"{item_metadata.shape!r} does not match item axis shape "
+                f"{expected_shape!r}"
+            )
+        array_metadata = cast(Any, item_metadata.metadata)
+        if self._store.zarr_format == 2:
+            filters = array_metadata.filters or ()
+            has_crc32c = any(
+                isinstance(codec, NumcodecsCRC32C) for codec in filters
+            )
+        else:
+            has_crc32c = type(self)._codecs_have_crc32c(array_metadata.codecs)
+        if not has_crc32c:
+            raise ValueError(
+                f"Recording {self.name!r} item_metadata chunks must use CRC32C"
+            )
+
+        # Validate by physical chunk to bound memory and avoid one read per
+        # item on remote stores.
+        chunk_length = max(int(item_metadata.chunks[0]), 1)
+        for start in range(0, len(self), chunk_length):
+            stop = min(start + chunk_length, len(self))
+            encoded_entries = np.asarray(
+                item_metadata[start:stop], dtype=object
+            )
+            for offset, raw in enumerate(encoded_entries):
+                item_index = start + offset
+                type(self)._decode_item_metadata_entry(
+                    raw,
+                    item_index=item_index,
+                )
+
     def _validate_channel_metadata_groups(self) -> None:
         """Validate channel count metadata and channel subgroups.
 
@@ -1256,6 +1425,53 @@ class SigMFRecording:
             f"sample_dtype={self.sample_dtype!r})"
         )
 
+    def __getattr__(self, name: str) -> object:
+        """Enable dynamic access to core global metadata fields.
+
+        For example, `recording.sample_rate` maps to the `core:sample_rate`
+        field in the recording's global metadata.
+
+        Args:
+            name: Attribute name to resolve.
+
+        Returns:
+            Metadata field value.
+
+        Raises:
+            SigMFAccessError: If the dynamic SigMF field is known but absent.
+            AttributeError: If the name is not a supported dynamic attribute.
+        """
+        for key in SigMFFile.VALID_GLOBAL_KEYS:
+            if key.startswith("core:") and key[5:] == name:
+                field_value = self.get_global_field(key)
+                if field_value is None:
+                    raise SigMFAccessError(
+                        f"Core field '{key}' does not exist in global metadata"
+                    )
+                return field_value
+
+        raise AttributeError(
+            f"'{type(self).__name__}' object has no attribute '{name}'"
+        )
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Enable dynamic setting of core global metadata fields.
+
+        Args:
+            name: Attribute name to set.
+            value: Attribute value.
+        """
+        if name.startswith("_") or hasattr(type(self), name):
+            super().__setattr__(name, value)
+            return
+
+        for key in SigMFFile.VALID_GLOBAL_KEYS:
+            if key.startswith("core:") and key[5:] == name:
+                self.set_global_field(key, value)
+                return
+
+        super().__setattr__(name, value)
+
     @property
     def name(self) -> str:
         """Recording identifier relative to the `recordings/` group.
@@ -1304,6 +1520,47 @@ class SigMFRecording:
         return ReadOnlyArray(self._samples_array)
 
     @property
+    def _indexes_group(self) -> Group:
+        """Writable index group used by managed mutation paths.
+
+        This operation raises `ValueError` if `indexes` is not a group.
+
+        Returns:
+            Backing Zarr indexes group.
+        """
+        return self._required_child_group("indexes")
+
+    def _required_child_group(self, name: str) -> Group:
+        """Return a required child group of this recording.
+
+        This operation raises `KeyError` if the child is absent.
+
+        Args:
+            name: Child group name.
+
+        Returns:
+            Backing child group.
+
+        Raises:
+            ValueError: If the child is an array rather than a group.
+        """
+        member = self._raw_group[name]
+        if not isinstance(member, Group):
+            raise ValueError(
+                f"Recording {self.name!r} {name!r} must be a group"
+            )
+        return without_consolidated_metadata(member)
+
+    @property
+    def indexes(self) -> ReadOnlyGroup:
+        """Axis-aligned metadata indexes for this recording.
+
+        Returns:
+            Read-only recording indexes group.
+        """
+        return ReadOnlyGroup(self._indexes_group)
+
+    @property
     def _channels_group(self) -> Group:
         """Writable channel group used by managed implementation code.
 
@@ -1313,6 +1570,16 @@ class SigMFRecording:
         return without_consolidated_metadata(
             cast(Group, self._raw_group["channels"])
         )
+
+    @property
+    def channels(self) -> ReadOnlyGroup:
+        """Channel-specific metadata groups for this recording.
+
+        Returns:
+            Recording channels group. It is empty when no explicit channel axis
+            is declared.
+        """
+        return ReadOnlyGroup(self._channels_group)
 
     @property
     def sample_shape(self) -> tuple[int, ...]:
@@ -1452,6 +1719,179 @@ class SigMFRecording:
         )
 
     @property
+    def integrity(self) -> JSONObject:
+        """SigMF-Zarr-native integrity metadata for this recording.
+
+        Returns:
+            Integrity object containing any current internal hashes.
+        """
+        value = self._raw_group.attrs.get(INTEGRITY_ATTR, {})
+        return cast(JSONObject, value) if isinstance(value, dict) else {}
+
+    @property
+    def sample_sha512(self) -> str | None:
+        """Internal hash of the logical sample array.
+
+        Returns:
+            Declared sample SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_SAMPLE_FIELD)
+        return value if isinstance(value, str) else None
+
+    @property
+    def metadata_sha512(self) -> str | None:
+        """Internal hash of the recording's logical metadata.
+
+        Returns:
+            Declared metadata SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_METADATA_FIELD)
+        return value if isinstance(value, str) else None
+
+    def _invalidate_integrity(
+        self,
+        *,
+        metadata: bool = False,
+        samples: bool = False,
+    ) -> None:
+        """Remove internal hashes affected by a managed mutation.
+
+        Args:
+            metadata: Whether logical metadata changed.
+            samples: Whether logical sample values changed.
+        """
+        if metadata:
+            invalidate_store = getattr(
+                self._store,
+                "_invalidate_metadata_integrity",
+                None,
+            )
+            if callable(invalidate_store):
+                invalidate_store()
+        group = getattr(self, "group", None)
+        if group is None:
+            return
+        integrity = dict(self.integrity)
+        if metadata:
+            integrity.pop(self._INTEGRITY_METADATA_FIELD, None)
+        if samples:
+            integrity.pop(self._INTEGRITY_SAMPLE_FIELD, None)
+        hash_fields = {
+            self._INTEGRITY_METADATA_FIELD,
+            self._INTEGRITY_SAMPLE_FIELD,
+        }
+        if not hash_fields.intersection(integrity):
+            if INTEGRITY_ATTR in self._raw_group.attrs:
+                del self._raw_group.attrs[INTEGRITY_ATTR]
+            return
+        self._raw_group.attrs[INTEGRITY_ATTR] = integrity
+
+    @contextmanager
+    def _mutation(
+        self,
+        *,
+        metadata: bool = False,
+        samples: bool = False,
+    ) -> Generator[None, None, None]:
+        """Invalidate affected hashes before a managed mutation.
+
+        Args:
+            metadata: Whether logical metadata may change.
+            samples: Whether logical sample values may change.
+
+        Yields:
+            Control to the mutation body after invalidation.
+        """
+        # Invalidate before yielding so an exception can never leave a stale
+        # hash that still claims to describe partially mutated content.
+        self._invalidate_integrity(metadata=metadata, samples=samples)
+        if samples:
+            self.clear_sha512()
+        yield
+
+    def _invalidate_axis_indexes(self, axis: str) -> None:
+        """Mark every index aligned with an axis as invalid.
+
+        Args:
+            axis: Runtime axis whose length or positions changed.
+        """
+        self._invalidate_integrity(metadata=True)
+        for _, index in members(self._indexes_group, max_depth=None):
+            if not isinstance(index, Array):
+                continue
+            if index.attrs.get("axis") != axis:
+                continue
+            mark_index_invalid(index, f"axis {axis!r} changed")
+
+    @contextmanager
+    def mutate_samples(self) -> Generator[Array[Any], None, None]:
+        """Provide writable sample access with conservative invalidation.
+
+        The context is intended for value updates that do not resize or
+        otherwise reconfigure the sample array. Use :meth:`set_samples` or
+        :meth:`append_samples` for shape changes so aligned metadata can be
+        maintained.
+
+        Yields:
+            Writable backing Zarr sample array.
+
+        Raises:
+            ValueError: If the mutation changes the sample array shape. The
+                original shape is restored. Values outside a shrunken extent
+                may be lost, and the sample hashes remain absent.
+        """
+        samples = self._samples_array
+        original_shape = tuple(int(size) for size in samples.shape)
+        try:
+            with self._mutation(metadata=True, samples=True):
+                yield samples
+        finally:
+            # Restore the shape even when the caller raises. The stored sample
+            # shape and aligned metadata describe the original length.
+            current_shape = tuple(int(size) for size in samples.shape)
+            if current_shape != original_shape:
+                samples.resize(original_shape)
+        if current_shape != original_shape:
+            raise ValueError(
+                "mutate_samples() cannot resize the sample array. Use "
+                "set_samples() or append_samples()"
+            )
+
+    @property
+    def sha512(self) -> str | None:
+        """Whole-recording standard SigMF dataset digest.
+
+        Returns:
+            Declared ``core:sha512`` value, or ``None`` when absent or not a
+            string.
+        """
+        value = self.global_metadata.get(SHA512_KEY)
+        return value if isinstance(value, str) else None
+
+    @property
+    def has_item_metadata(self) -> bool:
+        """Whether this batched recording has per-item metadata.
+
+        Returns:
+            True when the optional `item_metadata` array is present.
+        """
+        return "item_metadata" in self._raw_group.array_keys()
+
+    @property
+    def _item_metadata_array(self) -> Array[Any]:
+        """Writable item metadata array used by managed mutation paths.
+
+        Returns:
+            Backing item metadata array.
+
+        Raises:
+            KeyError: If no per-item metadata array is present.
+        """
+        if not self.has_item_metadata:
+            raise KeyError("item_metadata")
+        return cast(Array[Any], self._raw_group["item_metadata"])
+
+    @property
     def global_metadata(self) -> JSONObject:
         """SigMF-like global metadata object for the recording.
 
@@ -1459,3 +1899,719 @@ class SigMFRecording:
             Recording global metadata.
         """
         return cast(JSONObject, self._raw_group.attrs.get("global", {}))
+
+    def get_global_field(
+        self, key: str, default: JSONValue | None = None
+    ) -> JSONValue | None:
+        """Return one field from the recording's global metadata.
+
+        Args:
+            key: Metadata field key.
+            default: Value returned when the key is absent.
+
+        Returns:
+            Metadata field value or `default`.
+        """
+        return self.global_metadata.get(key, default)
+
+    def set_global_field(self, key: str, value: object) -> None:
+        """Set one field in the recording's global metadata.
+
+        Storage fields in the `sigmf-zarr` namespace describe the sample array
+        layout. The recording maintains them, so callers cannot set them here.
+        Changes to `core:extensions` retain the canonical SigMF-Zarr
+        declaration.
+
+        Args:
+            key: Metadata field key.
+            value: JSON-compatible value to store.
+
+        Raises:
+            ValueError: If the key is empty, contains a lone surrogate, or
+                names a managed `sigmf-zarr` storage field, or the value is not
+                finite JSON.
+        """
+        # Untyped callers can pass any value.
+        if not isinstance(key, str) or not key:  # type: ignore[redundant-expr]
+            raise ValueError("Global metadata keys must be non-empty strings")
+        # Opening the recording rejects a key with no UTF-8 encoding, so the
+        # key needs the same check as the value.
+        json_value(key, name="global metadata key")
+        if key.startswith(f"{self.ZARR_EXTENSION_NAMESPACE}:"):
+            raise ValueError(
+                f"Global metadata field {key!r} is managed by the recording "
+                "and cannot be set directly"
+            )
+        if key == "core:extensions":
+            normalized_value = cast(
+                JSONValue, type(self)._normalize_extension_declarations(value)
+            )
+        else:
+            normalized_value = json_value(
+                value, name=f"global metadata {key!r}"
+            )
+        self._invalidate_integrity(metadata=True)
+        metadata = dict(self.global_metadata)
+        if key in self._SHA512_ENCODING_FIELDS:
+            metadata.pop(SHA512_KEY, None)
+        metadata[key] = normalized_value
+        self._raw_group.attrs["global"] = metadata
+
+    def clear_sha512(self) -> None:
+        """Remove ``core:sha512`` after unmanaged sample data changes."""
+        metadata = dict(self.global_metadata)
+        if metadata.pop(SHA512_KEY, None) is not None:
+            self._invalidate_integrity(metadata=True)
+            self._raw_group.attrs["global"] = metadata
+
+    @property
+    def captures(self) -> list[JSONObject]:
+        """SigMF-like captures array for the recording.
+
+        Returns:
+            Capture metadata list.
+        """
+        return cast(
+            list[JSONObject], self._raw_group.attrs.get("captures", [])
+        )
+
+    @property
+    def annotations(self) -> list[JSONObject]:
+        """SigMF-like annotations array for the recording.
+
+        Returns:
+            Annotation metadata list.
+        """
+        return cast(
+            list[JSONObject], self._raw_group.attrs.get("annotations", [])
+        )
+
+    def metadata(self) -> dict[str, Any]:
+        """Return all recording attributes as a plain dictionary.
+
+        Returns:
+            Recording attributes copied into a dictionary.
+        """
+        return dict(self._raw_group.attrs)
+
+    @classmethod
+    def _normalize_item_metadata_entry(
+        cls,
+        value: JSONObject | None,
+        *,
+        name: str,
+    ) -> JSONObject:
+        """Validate and copy one per-item metadata bundle.
+
+        Args:
+            value: Metadata bundle or `None` for no item-specific metadata.
+            name: Human-readable value name for errors.
+
+        Returns:
+            Normalized metadata bundle.
+
+        Raises:
+            ValueError: If the bundle has unknown keys, malformed SigMF
+                sections, storage-level overrides, or non-JSON values.
+        """
+        if value is None:
+            return {}
+        entry = json_object(value, name=name)
+        allowed_keys = {"global", "captures", "annotations"}
+        unknown_keys = set(entry) - allowed_keys
+        if unknown_keys:
+            raise ValueError(
+                f"{name} has unsupported keys {sorted(unknown_keys)!r}"
+            )
+        _check_reserved_signal_fields(
+            entry,
+            namespace=cls.ZARR_EXTENSION_NAMESPACE,
+            name=name,
+        )
+
+        normalized: JSONObject = {}
+        if "global" in entry:
+            item_global = json_object(
+                entry["global"],
+                name=f"{name} global metadata",
+            )
+            forbidden = [
+                key
+                for key in item_global
+                if key == "core:extensions"
+                or key.startswith(f"{cls.ZARR_EXTENSION_NAMESPACE}:")
+            ]
+            if forbidden:
+                raise ValueError(
+                    f"{name} global metadata cannot override storage "
+                    f"fields {sorted(forbidden)!r}"
+                )
+            normalized["global"] = dict(item_global)
+        if "captures" in entry:
+            normalized["captures"] = cast(
+                JSONValue,
+                json_object_list(
+                    entry["captures"],
+                    name=f"{name} captures",
+                ),
+            )
+        if "annotations" in entry:
+            normalized["annotations"] = cast(
+                JSONValue,
+                json_object_list(
+                    entry["annotations"],
+                    name=f"{name} annotations",
+                ),
+            )
+        return normalized
+
+    @classmethod
+    def _encode_item_metadata(
+        cls,
+        values: Sequence[JSONObject | None],
+    ) -> list[str]:
+        """Encode per-item metadata bundles as canonical JSON strings.
+
+        Args:
+            values: Item metadata bundles.
+
+        Returns:
+            Compact JSON object strings in item order.
+        """
+        return [
+            cls._encode_item_metadata_entry(
+                value,
+                item_index=index,
+            )
+            for index, value in enumerate(values)
+        ]
+
+    @classmethod
+    def _encode_item_metadata_entry(
+        cls,
+        value: JSONObject | None,
+        *,
+        item_index: int,
+    ) -> str:
+        """Validate and encode one per-item metadata bundle.
+
+        Args:
+            value: Metadata bundle or `None` for an empty bundle.
+            item_index: Item-axis index used in validation errors.
+
+        Returns:
+            Canonical compact JSON object string.
+        """
+        # Canonical JSON prevents insignificant formatting differences from
+        # changing logical metadata hashes.
+        return json.dumps(
+            cls._normalize_item_metadata_entry(
+                value,
+                name=f"item_metadata[{item_index}]",
+            ),
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def _decode_item_metadata_entry(
+        cls,
+        raw: object,
+        *,
+        item_index: int,
+    ) -> JSONObject:
+        """Decode and validate one stored per-item metadata bundle.
+
+        Args:
+            raw: Encoded JSON value read from the Zarr array.
+            item_index: Item-axis index used in validation errors.
+
+        Returns:
+            Validated item metadata bundle.
+
+        Raises:
+            ValueError: If the stored value is not a valid metadata bundle.
+        """
+        name = f"stored item_metadata[{item_index}]"
+        try:
+            decoded = json.loads(str(raw))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name} is not valid JSON") from exc
+        except RecursionError as exc:
+            raise ValueError(f"{name} is nested too deeply") from exc
+        return cls._normalize_item_metadata_entry(
+            json_object(decoded, name=name),
+            name=name,
+        )
+
+    def _create_item_metadata_array(
+        self,
+        encoded: npt.NDArray[np.object_],
+        *,
+        overwrite: bool,
+    ) -> Array[Any]:
+        """Create the checksummed per-item metadata array.
+
+        Args:
+            encoded: Canonical JSON strings in item order.
+            overwrite: Whether an existing array may be replaced.
+
+        Returns:
+            Writable backing item metadata array.
+
+        Raises:
+            ValueError: If the array already exists and overwrite is false.
+        """
+        self._invalidate_integrity(metadata=True)
+        group = self._raw_group
+        if "item_metadata" in group:
+            if not overwrite:
+                raise ValueError(
+                    "Array 'item_metadata' already exists. Pass "
+                    "overwrite=True to replace it"
+                )
+            del group["item_metadata"]
+
+        # Appends grow this array, so its chunk length must not follow the
+        # first write. Matching the sample objects along the item axis keeps
+        # one-item appends from writing one object per item.
+        samples = self._samples_array
+        sample_items = int((samples.shards or samples.chunks)[0])
+        chunks = self._store.default_index_chunks(
+            max(len(encoded), sample_items)
+        )
+        # Both physical formats store the same logical UTF-8 JSON strings, but
+        # their serializer and codec APIs are intentionally different.
+        if self._store.zarr_format == 2:
+            array = group.create_array(
+                "item_metadata",
+                shape=encoded.shape,
+                dtype=cast(Any, VariableLengthUTF8()),
+                chunks=chunks,
+                compressor=NumcodecsZstd(),
+                filters=[NumcodecsVLenUTF8(), NumcodecsCRC32C()],
+            )
+        else:
+            array = group.create_array(
+                "item_metadata",
+                shape=encoded.shape,
+                dtype=cast(Any, VariableLengthUTF8()),
+                chunks=chunks,
+                serializer=VLenUTF8Codec(),
+                compressors=(ZstdCodec(), Crc32cCodec()),
+            )
+        array[:] = encoded
+        return array
+
+    def _item_position(self, item_index: object) -> int:
+        """Check and normalize one item-axis position before any access.
+
+        Args:
+            item_index: Requested position. Negative positions count from the
+                end.
+
+        Returns:
+            Nonnegative item position.
+
+        Raises:
+            TypeError: If the position is not an integer or is Boolean.
+            IndexError: If the position is out of range.
+        """
+        # A Boolean is an integer in Python, but it would silently select item
+        # 0 or 1.
+        if not is_integer_scalar(item_index):
+            raise TypeError("Item positions must be non-Boolean integers")
+        length = len(self)
+        if not -length <= item_index < length:
+            raise IndexError(item_index)
+        return int(item_index) % length
+
+    def get_item_metadata(
+        self, item_index: int | np.integer[Any]
+    ) -> JSONObject:
+        """Return one item-specific metadata bundle.
+
+        This operation raises `IndexError` if the item index is out of range.
+
+        This operation raises `TypeError` if the item index is not an integer
+        or is Boolean.
+
+        This operation raises `ValueError` if stored item metadata is
+        malformed.
+
+        Args:
+            item_index: Item-axis index. Negative indexes and NumPy integers
+                are supported.
+
+        Returns:
+            Decoded item-specific metadata. Returns an empty object when no
+            `item_metadata` array exists.
+        """
+        normalized_index = self._item_position(item_index)
+        if not self.has_item_metadata:
+            return {}
+        return type(self)._decode_item_metadata_entry(
+            self._item_metadata_array[normalized_index],
+            item_index=normalized_index,
+        )
+
+    def channel_metadata(
+        self, channel_index: int | np.integer[Any]
+    ) -> JSONObject:
+        """Return metadata for one explicit sample channel.
+
+        This operation raises `TypeError` if the channel index is Boolean or
+        not an integer.
+
+        This operation raises `ValueError` if the recording has no explicit
+        channel axis.
+
+        This operation raises `IndexError` if the channel index is out of
+        range.
+
+        Args:
+            channel_index: Zero-based channel index. NumPy integers are
+                accepted.
+
+        Returns:
+            Channel metadata object.
+        """
+        channel = self._channel_group(channel_index)
+        return cast(JSONObject, dict(channel.attrs))
+
+    def _channel_group(self, channel_index: int | np.integer[Any]) -> Group:
+        """Return the group of one explicit sample channel.
+
+        Args:
+            channel_index: Zero-based channel index. NumPy integers are
+                accepted.
+
+        Returns:
+            Backing channel group.
+
+        Raises:
+            TypeError: If the channel index is Boolean or not an integer.
+            ValueError: If the recording has no explicit channel axis.
+            IndexError: If the channel index is out of range.
+        """
+        # Untyped callers can pass any value. A Boolean or float would
+        # otherwise name a group such as "True" or "1.0".
+        if not is_integer_scalar(channel_index):
+            raise TypeError(
+                "Channel index must be an integer, got "
+                f"{type(channel_index).__name__}"
+            )
+        position = int(channel_index)
+        if "channel" not in self.sample_axes:
+            raise ValueError(
+                f"Recording {self.name!r} has no explicit channel axis"
+            )
+        if position < 0 or position >= self.num_channels:
+            raise IndexError(channel_index)
+        return cast(Group, self._channels_group[str(position)])
+
+    def _append_capture(
+        self,
+        capture: JSONObject | None,
+        *,
+        sample_start: int,
+    ) -> None:
+        """Append one optional capture metadata entry.
+
+        Args:
+            capture: Optional capture metadata to append.
+            sample_start: Default `core:sample_start` value.
+        """
+        if capture is None:
+            return
+        self._invalidate_integrity(metadata=True)
+        entry = dict(capture)
+        entry.setdefault("core:sample_start", sample_start)
+        self._raw_group.attrs["captures"] = [*self.captures, entry]
+
+    def _append_batched_samples(
+        self,
+        sample_array: npt.NDArray[Any],
+        *,
+        capture: JSONObject | None,
+        item_metadata: Sequence[JSONObject | None] | None,
+    ) -> None:
+        """Append one batch of samples to a batched recording.
+
+        Args:
+            sample_array: Batch of samples with shape `(N, *sample_shape)`.
+            capture: Optional capture metadata for the appended batch.
+            item_metadata: Optional metadata bundle for each appended item.
+
+        Raises:
+            ValueError: If rank differs from the sample array rank, the
+                per-item sample shape does not match, or `capture` is supplied
+                with zero items.
+        """
+        if sample_array.ndim != self.samples.ndim:
+            raise ValueError(
+                f"Expected samples with ndim {self.samples.ndim}, got "
+                f"{sample_array.ndim}"
+            )
+        tail_shape = tuple(int(dim) for dim in sample_array.shape[1:])
+        if tail_shape != self.sample_shape:
+            raise ValueError(
+                f"Expected sample shape {self.sample_shape}, got {tail_shape}"
+            )
+
+        append_count = int(sample_array.shape[0])
+        if item_metadata is not None and len(item_metadata) != append_count:
+            raise ValueError(
+                f"Expected metadata for {append_count} appended items, got "
+                f"{len(item_metadata)}"
+            )
+        encoded_item_metadata = (
+            None
+            if item_metadata is None
+            else type(self)._encode_item_metadata(item_metadata)
+        )
+        if append_count == 0:
+            if capture is not None:
+                raise ValueError(
+                    "A capture must describe at least one item, but the "
+                    "append has no items"
+                )
+            # Nothing changes, so every hash remains current.
+            return
+
+        start = len(self)
+        stop = start + append_count
+        if append_count:
+            # Existing item indexes no longer align after the axis grows.
+            self._invalidate_axis_indexes("item")
+        with self._mutation(metadata=True, samples=True):
+            samples = self._samples_array
+            samples.resize((stop, *self.sample_shape))
+            samples[start:stop] = sample_array
+
+        if self.has_item_metadata:
+            values = encoded_item_metadata or ["{}"] * append_count
+            self._item_metadata_array.resize((stop,))
+            self._item_metadata_array[start:stop] = np.asarray(
+                values,
+                dtype=object,
+            )
+        elif encoded_item_metadata is not None:
+            self._create_item_metadata_array(
+                np.asarray(
+                    ["{}"] * start + encoded_item_metadata, dtype=object
+                ),
+                overwrite=False,
+            )
+        self._append_capture(capture, sample_start=start)
+
+    def _append_unbatched_samples(
+        self,
+        sample_array: npt.NDArray[Any],
+        *,
+        capture: JSONObject | None,
+    ) -> None:
+        """Append samples along the explicit time axis.
+
+        Args:
+            sample_array: Samples to append along the `time` axis.
+            capture: Optional capture metadata for the appended time segment.
+
+        Raises:
+            ValueError: If rank differs from the sample array rank, any
+                non-time axis changes size, or `capture` is supplied with zero
+                samples.
+        """
+        if sample_array.ndim != self.samples.ndim:
+            raise ValueError(
+                f"Expected samples with ndim {self.samples.ndim}, got "
+                f"{sample_array.ndim}"
+            )
+
+        for axis_name in self.sample_axes:
+            if axis_name == "time":
+                continue
+            axis = self.axis_index(axis_name)
+            if sample_array.shape[axis] != self.samples.shape[axis]:
+                raise ValueError(
+                    f"Expected {axis_name!r} axis length "
+                    f"{self.samples.shape[axis]}, got "
+                    f"{sample_array.shape[axis]}"
+                )
+
+        time_axis = self.axis_index("time")
+        start = self.sample_count
+        capture_start = start
+        if capture is not None and "core:sample_start" not in capture:
+            offset = self.global_metadata.get("core:offset", 0)
+            if type(offset) is not int or offset < 0:
+                raise ValueError("core:offset must be a nonnegative integer")
+            capture_start += offset
+        stop = start + int(sample_array.shape[time_axis])
+        if stop == start:
+            if capture is not None:
+                raise ValueError(
+                    "A capture must describe at least one sample, but the "
+                    "append has no samples"
+                )
+            # Nothing changes, so every hash remains current.
+            return
+        shape = [int(dim) for dim in self._samples_array.shape]
+        shape[time_axis] = stop
+        if stop != start:
+            # A longer time axis invalidates every dense time-aligned index.
+            self._invalidate_axis_indexes("time")
+        with self._mutation(metadata=True, samples=True):
+            samples = self._samples_array
+            samples.resize(tuple(shape))
+
+            key: list[slice] = [slice(None)] * samples.ndim
+            key[time_axis] = slice(start, stop)
+            samples[tuple(key)] = sample_array
+
+        metadata = dict(self.global_metadata)
+        metadata[f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
+            int(dim) for dim in shape
+        ]
+        self._raw_group.attrs["global"] = metadata
+        self._append_capture(capture, sample_start=capture_start)
+
+    def append_samples(
+        self,
+        samples: npt.ArrayLike,
+        *,
+        capture: JSONObject | None = None,
+        item_metadata: Sequence[JSONObject | None] | None = None,
+    ) -> None:
+        """Append samples to a recording.
+
+        Batched recordings append along the leading `item` axis. Unbatched
+        recordings append along the explicit `time` axis.
+
+        Args:
+            samples: Samples to append.
+            capture: Optional capture metadata for the appended samples. When
+                provided, `core:sample_start` defaults to the old item index
+                for batched recordings or the old time sample count for
+                unbatched recordings.
+            item_metadata: Optional metadata bundle for each appended item.
+                Only valid for batched recordings.
+
+        Raises:
+            ValueError: If rank differs from the sample array rank or any fixed
+                axis changes size, the samples are not numeric or cannot be
+                stored in the sample dtype without changing a value, metadata
+                is invalid, or `capture` is supplied with zero items or
+                samples.
+        """
+        # Conversion and metadata validation must finish before any shape,
+        # index validity, or integrity state changes.
+        sample_array = _exact_samples(samples, self._samples_array.dtype)
+        if capture is not None:
+            capture = json_object(capture, name="capture metadata")
+        if self.batched:
+            self._append_batched_samples(
+                sample_array,
+                capture=capture,
+                item_metadata=item_metadata,
+            )
+            return
+        if item_metadata is not None:
+            raise ValueError(
+                "item_metadata is only supported for batched recordings"
+            )
+        self._append_unbatched_samples(sample_array, capture=capture)
+
+    def set_samples(self, samples: npt.ArrayLike) -> None:
+        """Set the full sample array for an unbatched recording.
+
+        Args:
+            samples: Full sample array to write.
+
+        Raises:
+            ValueError: If the recording is batched, rank differs from the
+                sample array rank, any non-time axis changes size, the time
+                axis is empty, or the samples are not numeric or cannot be
+                stored in the sample dtype without changing a value.
+        """
+        if self.batched:
+            raise ValueError(
+                "set_samples is only supported for unbatched recordings"
+            )
+        sample_array = np.asarray(samples)
+        if sample_array.ndim != self.samples.ndim:
+            raise ValueError(
+                f"Expected samples with ndim {self.samples.ndim}, got "
+                f"{sample_array.ndim}"
+            )
+
+        for axis_name in self.sample_axes:
+            if axis_name == "time":
+                continue
+            axis = self.axis_index(axis_name)
+            if sample_array.shape[axis] != self.samples.shape[axis]:
+                raise ValueError(
+                    f"Expected {axis_name!r} axis length "
+                    f"{self.samples.shape[axis]}, got "
+                    f"{sample_array.shape[axis]}"
+                )
+
+        sample_shape = tuple(int(dim) for dim in sample_array.shape)
+        old_time_length = int(
+            self._samples_array.shape[self.axis_index("time")]
+        )
+        new_time_length = int(sample_shape[self.axis_index("time")])
+        if new_time_length == 0:
+            raise ValueError("The time axis must contain at least one sample")
+        sample_array = _exact_samples(sample_array, self._samples_array.dtype)
+        if new_time_length != old_time_length:
+            self._invalidate_axis_indexes("time")
+        with self._mutation(metadata=True, samples=True):
+            samples_array = self._samples_array
+            samples_array.resize(sample_shape)
+            samples_array[:] = sample_array
+
+        metadata = dict(self.global_metadata)
+        metadata[f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
+            int(dim) for dim in sample_shape
+        ]
+        self._raw_group.attrs["global"] = metadata
+
+    def info(self) -> str:
+        """Return a human-readable summary of one recording.
+
+        Returns:
+            Multiline recording summary.
+        """
+        sample_shape = tuple(int(dim) for dim in self.samples.shape)
+        sample_chunks = tuple(int(dim) for dim in self.samples.chunks)
+        index_names = sorted(
+            name
+            for name, member in self.indexes.members(max_depth=None)
+            if isinstance(member, ReadOnlyArray)
+        )
+        lines = [
+            f"{type(self).__name__}(",
+            f"  name={self.name!r},",
+            f"  zarr_format={self.zarr_format!r},",
+            f"  item_count={len(self)},",
+            f"  sample_count={self.sample_count},",
+            f"  batched={self.batched!r},",
+            f"  samples_shape={sample_shape},",
+            f"  samples_chunks={sample_chunks},",
+            f"  sample_axes={self.sample_axes!r},",
+            f"  sample_dtype={self.sample_dtype!r},",
+            f"  sample_checksum={self.sample_checksum!r},",
+            f"  sha512={self.sha512!r},",
+            f"  sample_sha512={self.sample_sha512!r},",
+            f"  metadata_sha512={self.metadata_sha512!r},",
+            f"  num_channels={self.num_channels},",
+            f"  has_item_metadata={self.has_item_metadata!r},",
+            f"  global_keys={sorted(self.global_metadata.keys())},",
+            f"  num_captures={len(self.captures)},",
+            f"  num_annotations={len(self.annotations)},",
+            f"  indexes={index_names},",
+            ")",
+        ]
+        return "\n".join(lines)
