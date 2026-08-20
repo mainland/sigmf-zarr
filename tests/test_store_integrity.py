@@ -5,12 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import pytest
+from zarr.core.array import Array
 
+import sigmf_zarr.integrity as integrity
 from sigmf_zarr.integrity import INTEGRITY_ATTR, calculate_array_sha512
+from sigmf_zarr.json import json_object
+from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 
 RECORDING_SAMPLE_SHA512 = (
@@ -287,6 +292,119 @@ def test_store_hash_requires_current_child_digests(tmp_path: Path) -> None:
     store.collections["group"].update_integrity()
     store.update_metadata_integrity()
     assert store.verify_integrity()
+
+
+def test_store_hash_rejects_recordings_with_invalid_indexes(
+    tmp_path: Path,
+) -> None:
+    """An invalid recording index removes the digest the store would bind.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create(
+        "batch", batched=True, sample_shape=(4,)
+    )
+    recording.append_samples(np.ones((3, 4), dtype=np.float32))
+    recording.add_index(
+        "snr", np.zeros(3, dtype=np.int16), axis="item", field="test:snr"
+    )
+    store.update_integrity()
+    recording.append_samples(np.ones((1, 4), dtype=np.float32))
+    with pytest.raises(ValueError, match="no current integrity"):
+        store.update_metadata_integrity()
+    with pytest.raises(ValueError, match="invalid"):
+        store.update_integrity()
+
+
+def test_store_hash_does_not_reread_child_arrays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Store-wide hashing reads only store-wide arrays.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    store = example_store(tmp_path / "store.zarr")
+    store.update_integrity()
+    hashed: list[str] = []
+    original = integrity.calculate_array_sha512
+
+    def record(
+        array: Array[Any] | ReadOnlyArray | npt.NDArray[Any], **kwargs: int
+    ) -> str:
+        """Record each hashed array path.
+
+        Args:
+            array: Array being hashed.
+            **kwargs: Hash options.
+
+        Returns:
+            Original digest.
+        """
+        hashed.append(str(getattr(array, "path", "")))
+        return original(array, **kwargs)
+
+    monkeypatch.setattr(integrity, "calculate_array_sha512", record)
+    assert store.verify_metadata_integrity()
+    assert hashed == ["indexes/ids"]
+
+
+def test_tampered_child_digest_fails_store_verification(
+    tmp_path: Path,
+) -> None:
+    """The store-wide hash binds the digests each child declares.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = example_store(tmp_path / "store.zarr")
+    store.update_integrity()
+    group = store._recordings_group["rec"]
+    declared = json_object(group.attrs[INTEGRITY_ATTR], name="integrity")
+    declared["metadata_sha512"] = "0" * 128
+    group.attrs[INTEGRITY_ATTR] = declared
+    assert not store.verify_metadata_integrity()
+    assert not store.verify_integrity()
+
+
+def test_mutation_through_stale_handle_removes_store_hash(
+    tmp_path: Path,
+) -> None:
+    """Invalidation must observe a hash written through another handle.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    path = tmp_path / "store.zarr"
+    first = SigMFZarrStore.create(path)
+    SigMFZarrStore.open(path, mode="r+").update_integrity()
+    assert first.metadata_sha512 is not None
+    first.add_index("ids", np.arange(4))
+    assert SigMFZarrStore.open(path).metadata_sha512 is None
+
+
+def test_store_hash_updates_only_when_complete(tmp_path: Path) -> None:
+    """Conditional updates leave the store hash absent when incomplete.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """  # pydoclint noqa: DOC501, DOC503
+    store = example_store(tmp_path / "store.zarr")
+    store.update_integrity()
+    store.recordings.create("unhashed", sample_shape=(2,))
+    store._update_metadata_integrity_when_complete()
+    assert store.metadata_sha512 is None
+    store.update_integrity()
+    # An exception inside the mutation leaves the store index invalid.
+    with pytest.raises(RuntimeError), store.mutate_index("ids"):
+        raise RuntimeError
+    with pytest.raises(ValueError, match="invalid"):
+        store.update_metadata_integrity()
+    store._update_metadata_integrity_when_complete()
+    assert store.metadata_sha512 is None
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
