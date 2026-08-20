@@ -245,6 +245,100 @@ Common homogeneous batch layouts include:
 In batched layouts, `item` is a runtime axis derived from the `samples` array
 shape. It is not written into `sigmf-zarr:sample-axes`.
 
+## Per-item metadata
+
+A batched recording may contain an `item_metadata` array with shape `(N,)`,
+where `N` is the length of the runtime `item` axis. The array uses
+variable-length UTF-8 strings, and every element is a JSON object. An empty
+object means that the item uses only shared recording metadata.
+
+An item metadata object may contain these keys:
+
+`global`
+: Object whose fields shallowly override the shared recording `global` object.
+  It must not contain `core:extensions` or `sigmf-zarr:*` storage fields.
+
+`captures`
+: List of capture objects appended to the shared `captures` list for the item.
+
+`annotations`
+: List of annotation objects appended to the shared `annotations` list for the
+  item.
+
+No other top-level keys are permitted. The array is optional, and its presence
+is derived directly from the recording group rather than duplicated in global
+metadata. It is valid only for batched recordings and must always remain
+aligned with the item axis.
+
+Every `item_metadata` chunk is protected by CRC32C. In Zarr format 3, CRC32C
+is the final bytes-to-bytes codec after compression. In Zarr format 2, the
+filter pipeline is VLenUTF8 followed by CRC32C, followed by the array
+compressor. Readers must reject an `item_metadata` array without CRC32C.
+
+The fill value of the `item_metadata` array must be the empty string. Zarr
+reads a missing chunk as fill values, and the empty string is not a JSON
+object, so a missing chunk is invalid. Readers must reject any other fill
+value, including `null`, before reading entries. Otherwise a small store that
+declares a very long item axis could make a reader decode one chunk of valid
+fill values after another without bound.
+
+The fill-value rule bounds reads of missing chunks only. A stored chunk can
+compress many entries into a few bytes, so a reader that decodes every entry
+must bound its own work.
+
+Dense scalar fields such as modulation class or SNR should remain typed
+recording indexes. `item_metadata` is intended for irregular or nested
+per-example metadata.
+
+## Channel metadata
+
+The required `channels/` group is empty when no explicit `channel` axis is
+declared. When a channel axis exists, it contains exactly one numbered subgroup
+per channel:
+
+```text
+channels/
+|-- 0/
+|-- 1/
+`-- ...
+```
+
+Each subgroup's attributes form a free-form JSON metadata object for that
+channel.
+Applications should use namespaced fields for domain-specific values such as
+antenna position, polarization, receiver identity, and calibration. The group
+names must be the contiguous decimal indexes from `0` through
+`sigmf-zarr:num-channels - 1`.
+
+The `item` and `channel` axes are orthogonal. Items are independent examples.
+Channels are simultaneous receivers that share the same time axis.
+
+The implementation can infer default axes for common shapes:
+
+- Rank 1: `(time)`
+- Rank 2 with first dimension `2`: `(iq, time)`
+- Rank 2 with second dimension `2`: `(time, iq)`
+- Rank 2 otherwise: `(channel, time)`
+- Rank 3 with middle dimension `2`: `(channel, iq, time)`
+- Rank 3 with first dimension `2`: `(iq, channel, time)`
+- Rank 3 with last dimension `2`: `(time, channel, iq)`
+
+For other shapes, writers should provide `sample_axes` explicitly.
+
+## Logical integrity
+
+Sample chunks use CRC32C by default. In Zarr format 3, CRC32C is the final
+bytes-to-bytes codec for each logical chunk, after compression, so reads detect
+corruption before decompression. In Zarr format 2, CRC32C is a numcodecs filter
+applied before the single compressor and is verified after decompression. For
+sharded Zarr format 3 arrays, CRC32C is part of the inner logical-chunk codec
+pipeline. The shard index retains its own Zarr checksum independently. Zarr
+format 2 does not support sharding.
+
+Writers may disable sample checksums explicitly, in which case
+`sigmf-zarr:checksum` is `null`. Readers must verify that this metadata field
+agrees with the sample array codec pipeline.
+
 ## Collections
 
 Collections live at `collections/<collection_name>/`. A collection group has

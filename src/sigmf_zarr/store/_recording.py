@@ -62,6 +62,25 @@ if TYPE_CHECKING:
     from sigmf_zarr.store._container import SigMFZarrStore
 
 
+def _is_channel_group_name(name: str, count: int) -> bool:
+    """Return whether a name is the canonical decimal of a channel index.
+
+    Args:
+        name: Child group name below `channels/`.
+        count: Number of declared channels.
+
+    Returns:
+        True for a name such as `3` that names a channel below `count`.
+    """
+    return (
+        name.isascii()
+        and name.isdecimal()
+        and len(name) <= len(str(count))
+        and (name == "0" or not name.startswith("0"))
+        and int(name) < count
+    )
+
+
 class SigMFRecording:
     """Thin wrapper around one SigMF-Zarr recording stored in Zarr.
 
@@ -1601,6 +1620,26 @@ class SigMFRecording:
         value = self._raw_group.attrs.get(INTEGRITY_ATTR, {})
         return cast(JSONObject, value) if isinstance(value, dict) else {}
 
+    @property
+    def sample_sha512(self) -> str | None:
+        """Internal hash of the logical sample array.
+
+        Returns:
+            Declared sample SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_SAMPLE_FIELD)
+        return value if isinstance(value, str) else None
+
+    @property
+    def metadata_sha512(self) -> str | None:
+        """Internal hash of the recording's logical metadata.
+
+        Returns:
+            Declared metadata SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_METADATA_FIELD)
+        return value if isinstance(value, str) else None
+
     def _invalidate_integrity(
         self,
         *,
@@ -1638,6 +1677,17 @@ class SigMFRecording:
                 del self._raw_group.attrs[INTEGRITY_ATTR]
             return
         self._raw_group.attrs[INTEGRITY_ATTR] = integrity
+
+    @property
+    def sha512(self) -> str | None:
+        """Whole-recording standard SigMF dataset digest.
+
+        Returns:
+            Declared ``core:sha512`` value, or ``None`` when absent or not a
+            string.
+        """
+        value = self.global_metadata.get(SHA512_KEY)
+        return value if isinstance(value, str) else None
 
     @property
     def has_item_metadata(self) -> bool:
@@ -1861,3 +1911,153 @@ class SigMFRecording:
             json_object(decoded, name=name),
             name=name,
         )
+
+    def _item_position(self, item_index: object) -> int:
+        """Check and normalize one item-axis position before any access.
+
+        Args:
+            item_index: Requested position. Negative positions count from the
+                end.
+
+        Returns:
+            Nonnegative item position.
+
+        Raises:
+            TypeError: If the position is not an integer or is Boolean.
+            IndexError: If the position is out of range.
+        """
+        # A Boolean is an integer in Python, but it would silently select item
+        # 0 or 1.
+        if isinstance(item_index, bool | np.bool_) or not isinstance(
+            item_index, int | np.integer
+        ):
+            raise TypeError("Item positions must be non-Boolean integers")
+        length = len(self)
+        if not -length <= item_index < length:
+            raise IndexError(item_index)
+        return int(item_index) % length
+
+    def get_item_metadata(
+        self, item_index: int | np.integer[Any]
+    ) -> JSONObject:
+        """Return one item-specific metadata bundle.
+
+        This operation raises `IndexError` if the item index is out of range.
+
+        This operation raises `TypeError` if the item index is not an integer
+        or is Boolean.
+
+        This operation raises `ValueError` if stored item metadata is
+        malformed.
+
+        Args:
+            item_index: Item-axis index. Negative indexes and NumPy integers
+                are supported.
+
+        Returns:
+            Decoded item-specific metadata. Returns an empty object when no
+            `item_metadata` array exists.
+        """
+        normalized_index = self._item_position(item_index)
+        if not self.has_item_metadata:
+            return {}
+        return type(self)._decode_item_metadata_entry(
+            self._item_metadata_array[normalized_index],
+            item_index=normalized_index,
+        )
+
+    def channel_metadata(
+        self, channel_index: int | np.integer[Any]
+    ) -> JSONObject:
+        """Return metadata for one explicit sample channel.
+
+        This operation raises `TypeError` if the channel index is Boolean or
+        not an integer.
+
+        This operation raises `ValueError` if the recording has no explicit
+        channel axis.
+
+        This operation raises `IndexError` if the channel index is out of
+        range.
+
+        Args:
+            channel_index: Zero-based channel index. NumPy integers are
+                accepted.
+
+        Returns:
+            Channel metadata object.
+        """
+        channel = self._channel_group(channel_index)
+        return cast(JSONObject, dict(channel.attrs))
+
+    def _channel_group(self, channel_index: int | np.integer[Any]) -> Group:
+        """Return the group of one explicit sample channel.
+
+        Args:
+            channel_index: Zero-based channel index. NumPy integers are
+                accepted.
+
+        Returns:
+            Backing channel group.
+
+        Raises:
+            TypeError: If the channel index is Boolean or not an integer.
+            ValueError: If the recording has no explicit channel axis.
+            IndexError: If the channel index is out of range.
+        """
+        # Untyped callers can pass any value. A Boolean or float would
+        # otherwise name a group such as "True" or "1.0".
+        if isinstance(channel_index, bool | np.bool_) or not isinstance(
+            channel_index, int | np.integer
+        ):
+            raise TypeError(
+                "Channel index must be an integer, got "
+                f"{type(channel_index).__name__}"
+            )
+        position = int(channel_index)
+        if "channel" not in self.sample_axes:
+            raise ValueError(
+                f"Recording {self.name!r} has no explicit channel axis"
+            )
+        if position < 0 or position >= self.num_channels:
+            raise IndexError(channel_index)
+        return cast(Group, self._channels_group[str(position)])
+
+    def info(self) -> str:
+        """Return a human-readable summary of one recording.
+
+        Returns:
+            Multiline recording summary.
+        """
+        sample_shape = tuple(int(dim) for dim in self.samples.shape)
+        sample_chunks = tuple(int(dim) for dim in self.samples.chunks)
+        index_names = sorted(
+            name
+            for name, member in self.indexes.members(max_depth=None)
+            if isinstance(member, ReadOnlyArray)
+        )
+        lines = [
+            f"{type(self).__name__}(",
+            f"  name={self.name!r},",
+            f"  zarr_format={self.zarr_format!r},",
+            f"  item_count={len(self)},",
+            f"  sample_count={self.sample_count},",
+            f"  batched={self.batched!r},",
+            f"  samples_shape={sample_shape},",
+            f"  samples_chunks={sample_chunks},",
+            f"  sample_axes={self.sample_axes!r},",
+            f"  sample_dtype={self.sample_dtype!r},",
+            f"  sample_checksum={self.sample_checksum!r},",
+            f"  sha512={self.sha512!r},",
+            f"  sample_sha512={self.sample_sha512!r},",
+            f"  metadata_sha512={self.metadata_sha512!r},",
+            f"  num_channels={self.num_channels},",
+            f"  has_item_metadata={self.has_item_metadata!r},",
+            f"  global_keys={sorted(self.global_metadata.keys())},",
+            f"  num_captures={len(self.captures)},",
+            f"  num_annotations={len(self.annotations)},",
+            f"  extensions={sorted(self.extensions.group_keys())},",
+            f"  indexes={index_names},",
+            ")",
+        ]
+        return "\n".join(lines)
