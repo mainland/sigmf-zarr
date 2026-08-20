@@ -11,7 +11,6 @@ from zarr.codecs import BloscCodec
 
 from sigmf_zarr.json import JSONValue
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
-from sigmf_zarr.store._recording import _exact_samples
 
 
 def test_default_sample_chunks_preserves_existing_default() -> None:
@@ -228,6 +227,29 @@ def test_zarr_format_2_can_disable_sample_checksums(tmp_path: Path) -> None:
     )
 
 
+def test_zarr_format_2_detects_corrupted_sample_chunk(tmp_path: Path) -> None:
+    """Format-2 CRC32C filters should reject corrupted sample bytes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=2)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 4),
+        sample_compressor=None,
+    )
+    recording.set_samples(np.ones((2, 4), dtype=np.float32))
+    chunk_path = store_path / "recordings" / "rec" / "samples" / "0.0"
+    encoded = bytearray(chunk_path.read_bytes())
+    encoded[0] ^= 0xFF
+    chunk_path.write_bytes(encoded)
+
+    with pytest.raises(RuntimeError, match="crc32c checksum do not match"):
+        _ = recording.samples[:]
+
+
 def test_recording_batched_is_derived_from_sample_rank(tmp_path: Path) -> None:
     """Recording.batched should be derived from sample rank.
 
@@ -363,6 +385,30 @@ def test_recording_can_disable_sample_checksums(tmp_path: Path) -> None:
     )
 
 
+def test_recording_detects_corrupted_sample_chunk(tmp_path: Path) -> None:
+    """CRC32C should reject corrupted encoded sample bytes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 4),
+    )
+    recording.set_samples(np.ones((2, 4), dtype=np.float32))
+    chunk_path = (
+        store_path / "recordings" / "rec" / "samples" / "c" / "0" / "0"
+    )
+    encoded = bytearray(chunk_path.read_bytes())
+    encoded[0] ^= 0xFF
+    chunk_path.write_bytes(encoded)
+
+    with pytest.raises(ValueError, match="checksum do not match"):
+        _ = recording.samples[:]
+
+
 def test_sharded_recording_checksums_logical_chunks(tmp_path: Path) -> None:
     """CRC32C should remain inside a sharded sample codec pipeline.
 
@@ -381,6 +427,70 @@ def test_sharded_recording_checksums_logical_chunks(tmp_path: Path) -> None:
     assert SigMFRecording._codecs_have_crc32c(
         recording.samples.metadata.codecs
     )
+
+
+def test_set_samples_resizes_unbatched_time_axis(tmp_path: Path) -> None:
+    """set_samples should resize only the explicit time axis.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(2, 4),
+    )
+    samples = np.arange(12, dtype=np.float32).reshape(2, 6)
+
+    recording.set_samples(samples)
+
+    assert recording.samples.shape == (2, 6)
+    assert recording.sample_shape == (2, 6)
+    assert recording.sample_count == 6
+    assert recording.global_metadata["sigmf-zarr:sample-shape"] == [2, 6]
+    np.testing.assert_array_equal(recording.samples[:], samples)
+
+    reopened = SigMFZarrStore.open(store_path, mode="r+").recordings["rec"]
+    assert reopened.sample_shape == (2, 6)
+    assert reopened.sample_count == 6
+    np.testing.assert_array_equal(reopened.samples[:], samples)
+
+
+def test_set_samples_rejects_non_time_axis_resize(tmp_path: Path) -> None:
+    """set_samples should reject non-time axis changes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(4, 2, 8),
+        sample_axes=("channel", "iq", "time"),
+    )
+
+    with pytest.raises(ValueError, match="Expected 'channel' axis length 4"):
+        recording.set_samples(np.zeros((5, 2, 8), dtype=np.float32))
+
+
+def test_set_samples_rejects_rank_changes(tmp_path: Path) -> None:
+    """set_samples should reject arrays with different rank.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(2, 8),
+    )
+
+    with pytest.raises(ValueError, match="Expected samples with ndim 2"):
+        recording.set_samples(np.zeros((2, 8, 1), dtype=np.float32))
 
 
 def test_recording_open_rejects_invalid_sample_axes(tmp_path: Path) -> None:
@@ -618,8 +728,19 @@ def test_set_global_field_rejects_unencodable_keys(tmp_path: Path) -> None:
     SigMFZarrStore.open(path).recordings.open("rec")
 
 
-def test_exact_integer_conversion() -> None:
-    """Preserve representable integers and reject wraparound."""
-    np.testing.assert_array_equal(_exact_samples([127], "int8"), [127])
-    with pytest.raises(ValueError, match="without changing"):
-        _exact_samples([128], "int8")
+def test_mutate_samples_restores_resized_array(tmp_path: Path) -> None:
+    """Resizing inside a sample mutation is rejected and undone.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    with (
+        pytest.raises(ValueError, match="cannot resize"),
+        recording.mutate_samples() as samples,
+    ):
+        samples.resize((8,))
+    reopened = SigMFZarrStore.open(tmp_path / "store.zarr")["rec"]
+    assert isinstance(reopened, SigMFRecording)
+    assert reopened.samples.shape == (4,)

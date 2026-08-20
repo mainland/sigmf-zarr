@@ -57,6 +57,9 @@ recording = store.recordings.create(
         }
     ],
 )
+
+samples = np.zeros((1024,), dtype=np.float32)
+recording.set_samples(samples)
 ```
 
 `SigMFZarrStore.create` defaults to Zarr format 3. To create the same logical
@@ -127,6 +130,9 @@ recording = store.recordings.create(
     overwrite=True,
 )
 
+samples = np.zeros((4, 2, 2048), dtype=np.float32)
+recording.set_samples(samples)
+
 assert recording.sample_axes == ("channel", "iq", "time")
 assert recording.runtime_axes == ("channel", "iq", "time")
 assert recording.axis_index("time") == 2
@@ -169,6 +175,19 @@ recording = store.recordings.create(
     sample_checksum=None,
 )
 ```
+
+`set_samples()` automatically removes a stored `core:sha512` digest. Public
+sample views are read-only. Use a mutation context for same-shape value
+updates. It invalidates hashes before granting writable access:
+
+```python
+replacement = np.ones(100, dtype=np.float32)
+with recording.mutate_samples() as samples:
+    samples[100:200] = replacement
+```
+
+Use `set_samples()` for shape changes. `mutate_samples()` restores the original
+sample array shape if the caller resizes it, then raises `ValueError`.
 
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
