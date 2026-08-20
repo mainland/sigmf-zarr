@@ -14,6 +14,8 @@ from numcodecs import Blosc as NumcodecsBlosc
 from numcodecs import GZip as NumcodecsGZip
 from numcodecs import Zstd as NumcodecsZstd
 from numcodecs.abc import Codec as NumcodecsCodec
+from sigmf import SHA512_KEY
+from sigmf.sigmffile import SigMFAccessError, SigMFFile
 from zarr.abc.codec import BytesBytesCodec
 from zarr.codecs import (
     BloscCodec,
@@ -37,11 +39,15 @@ from sigmf_zarr._dtype import (
     is_numeric_sample_dtype,
     logical_sample_dtype,
 )
+from sigmf_zarr.integrity import (
+    INTEGRITY_ATTR,
+)
 from sigmf_zarr.json import (
     JSONObject,
     JSONValue,
     json_object,
     json_object_list,
+    json_value,
 )
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store._common import (
@@ -1272,6 +1278,53 @@ class SigMFRecording:
             f"sample_dtype={self.sample_dtype!r})"
         )
 
+    def __getattr__(self, name: str) -> object:
+        """Enable dynamic access to core global metadata fields.
+
+        For example, `recording.sample_rate` maps to the `core:sample_rate`
+        field in the recording's global metadata.
+
+        Args:
+            name: Attribute name to resolve.
+
+        Returns:
+            Metadata field value.
+
+        Raises:
+            SigMFAccessError: If the dynamic SigMF field is known but absent.
+            AttributeError: If the name is not a supported dynamic attribute.
+        """
+        for key in SigMFFile.VALID_GLOBAL_KEYS:
+            if key.startswith("core:") and key[5:] == name:
+                field_value = self.get_global_field(key)
+                if field_value is None:
+                    raise SigMFAccessError(
+                        f"Core field '{key}' does not exist in global metadata"
+                    )
+                return field_value
+
+        raise AttributeError(
+            f"'{type(self).__name__}' object has no attribute '{name}'"
+        )
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Enable dynamic setting of core global metadata fields.
+
+        Args:
+            name: Attribute name to set.
+            value: Attribute value.
+        """
+        if name.startswith("_") or hasattr(type(self), name):
+            super().__setattr__(name, value)
+            return
+
+        for key in SigMFFile.VALID_GLOBAL_KEYS:
+            if key.startswith("core:") and key[5:] == name:
+                self.set_global_field(key, value)
+                return
+
+        super().__setattr__(name, value)
+
     @property
     def name(self) -> str:
         """Recording identifier relative to the `recordings/` group.
@@ -1539,6 +1592,54 @@ class SigMFRecording:
         )
 
     @property
+    def integrity(self) -> JSONObject:
+        """SigMF-Zarr-native integrity metadata for this recording.
+
+        Returns:
+            Integrity object containing any current internal hashes.
+        """
+        value = self._raw_group.attrs.get(INTEGRITY_ATTR, {})
+        return cast(JSONObject, value) if isinstance(value, dict) else {}
+
+    def _invalidate_integrity(
+        self,
+        *,
+        metadata: bool = False,
+        samples: bool = False,
+    ) -> None:
+        """Remove internal hashes affected by a managed mutation.
+
+        Args:
+            metadata: Whether logical metadata changed.
+            samples: Whether logical sample values changed.
+        """
+        if metadata:
+            invalidate_store = getattr(
+                self._store,
+                "_invalidate_metadata_integrity",
+                None,
+            )
+            if callable(invalidate_store):
+                invalidate_store()
+        group = getattr(self, "group", None)
+        if group is None:
+            return
+        integrity = dict(self.integrity)
+        if metadata:
+            integrity.pop(self._INTEGRITY_METADATA_FIELD, None)
+        if samples:
+            integrity.pop(self._INTEGRITY_SAMPLE_FIELD, None)
+        hash_fields = {
+            self._INTEGRITY_METADATA_FIELD,
+            self._INTEGRITY_SAMPLE_FIELD,
+        }
+        if not hash_fields.intersection(integrity):
+            if INTEGRITY_ATTR in self._raw_group.attrs:
+                del self._raw_group.attrs[INTEGRITY_ATTR]
+            return
+        self._raw_group.attrs[INTEGRITY_ATTR] = integrity
+
+    @property
     def has_item_metadata(self) -> bool:
         """Whether this batched recording has per-item metadata.
 
@@ -1569,6 +1670,100 @@ class SigMFRecording:
             Recording global metadata.
         """
         return cast(JSONObject, self._raw_group.attrs.get("global", {}))
+
+    def get_global_field(
+        self, key: str, default: JSONValue | None = None
+    ) -> JSONValue | None:
+        """Return one field from the recording's global metadata.
+
+        Args:
+            key: Metadata field key.
+            default: Value returned when the key is absent.
+
+        Returns:
+            Metadata field value or `default`.
+        """
+        return self.global_metadata.get(key, default)
+
+    def set_global_field(self, key: str, value: object) -> None:
+        """Set one field in the recording's global metadata.
+
+        Storage fields in the `sigmf-zarr` namespace describe the sample array
+        layout. The recording maintains them, so callers cannot set them here.
+        Changes to `core:extensions` retain the canonical SigMF-Zarr
+        declaration.
+
+        Args:
+            key: Metadata field key.
+            value: JSON-compatible value to store.
+
+        Raises:
+            ValueError: If the key is empty, contains a lone surrogate, or
+                names a managed `sigmf-zarr` storage field, or the value is not
+                finite JSON.
+        """
+        # Untyped callers can pass any value.
+        if not isinstance(key, str) or not key:  # type: ignore[redundant-expr]
+            raise ValueError("Global metadata keys must be non-empty strings")
+        # Opening the recording rejects a key with no UTF-8 encoding, so the
+        # key needs the same check as the value.
+        json_value(key, name="global metadata key")
+        if key.startswith(f"{self.ZARR_EXTENSION_NAMESPACE}:"):
+            raise ValueError(
+                f"Global metadata field {key!r} is managed by the recording "
+                "and cannot be set directly"
+            )
+        if key == "core:extensions":
+            normalized_value = cast(
+                JSONValue, type(self)._normalize_extension_declarations(value)
+            )
+        else:
+            normalized_value = json_value(
+                value, name=f"global metadata {key!r}"
+            )
+        self._invalidate_integrity(metadata=True)
+        metadata = dict(self.global_metadata)
+        if key in self._SHA512_ENCODING_FIELDS:
+            metadata.pop(SHA512_KEY, None)
+        metadata[key] = normalized_value
+        self._raw_group.attrs["global"] = metadata
+
+    def clear_sha512(self) -> None:
+        """Remove ``core:sha512`` after unmanaged sample data changes."""
+        metadata = dict(self.global_metadata)
+        if metadata.pop(SHA512_KEY, None) is not None:
+            self._invalidate_integrity(metadata=True)
+            self._raw_group.attrs["global"] = metadata
+
+    @property
+    def captures(self) -> list[JSONObject]:
+        """SigMF-like captures array for the recording.
+
+        Returns:
+            Capture metadata list.
+        """
+        return cast(
+            list[JSONObject], self._raw_group.attrs.get("captures", [])
+        )
+
+    @property
+    def annotations(self) -> list[JSONObject]:
+        """SigMF-like annotations array for the recording.
+
+        Returns:
+            Annotation metadata list.
+        """
+        return cast(
+            list[JSONObject], self._raw_group.attrs.get("annotations", [])
+        )
+
+    def metadata(self) -> dict[str, Any]:
+        """Return all recording attributes as a plain dictionary.
+
+        Returns:
+            Recording attributes copied into a dictionary.
+        """
+        return dict(self._raw_group.attrs)
 
     @classmethod
     def _normalize_item_metadata_entry(

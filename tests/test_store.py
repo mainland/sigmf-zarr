@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from sigmf_zarr.json import JSONValue
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 
 
@@ -186,3 +187,136 @@ def test_recording_samples_use_crc32c_by_default(tmp_path: Path) -> None:
     assert SigMFRecording._codecs_have_crc32c(
         recording.samples.metadata.codecs
     )
+
+
+def test_recording_creation_replaces_supplied_zarr_metadata(
+    tmp_path: Path,
+) -> None:
+    """Creation should replace caller-supplied SigMF-Zarr metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(4,),
+        global_metadata={
+            "core:extensions": [
+                {
+                    "name": "sigmf-zarr",
+                    "version": "stale",
+                    "optional": False,
+                },
+                {
+                    "name": "other-extension",
+                    "version": "1.0.0",
+                    "optional": True,
+                },
+            ],
+            "sigmf-zarr:dtype": "<i2",
+            "sigmf-zarr:sample-shape": [999],
+            "sigmf-zarr:sample-axes": ["time"],
+        },
+    )
+
+    assert recording.batched is True
+    assert recording.global_metadata["sigmf-zarr:dtype"] == "<f4"
+    assert recording.global_metadata["sigmf-zarr:sample-shape"] == [4]
+    assert recording.global_metadata["sigmf-zarr:sample-axes"] == ["time"]
+    assert recording.global_metadata["core:extensions"] == [
+        {
+            "name": "other-extension",
+            "version": "1.0.0",
+            "optional": True,
+        },
+        {
+            "name": "sigmf-zarr",
+            "version": "0.1.0",
+            "optional": True,
+        },
+    ]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_extension_updates_preserve_the_managed_declaration(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Extension edits retain the storage declaration and other namespaces.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    own = SigMFRecording._zarr_extension_declaration()
+    other = {"name": "other", "version": "1.0.0", "optional": True}
+    stale = {"name": "sigmf-zarr", "version": "stale", "optional": False}
+    for declarations in ([], [other], [stale, other, stale]):
+        recording.set_global_field("core:extensions", declarations)
+        expected = [other, own] if other in declarations else [own]
+        assert recording.global_metadata["core:extensions"] == expected
+        assert (
+            store.recordings["rec"].global_metadata
+            == recording.global_metadata
+        )
+    with pytest.raises(ValueError, match="core:extensions"):
+        recording.set_global_field("core:extensions", ["invalid"])
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "declarations",
+    [
+        [],
+        [{"name": "sigmf-zarr", "version": "wrong", "optional": True}],
+        [{"name": "sigmf-zarr", "version": "0.1.0", "optional": False}],
+        [{"name": "sigmf-zarr", "version": "0.1.0", "optional": 1}],
+        [SigMFRecording._zarr_extension_declaration()] * 2,
+    ],
+)
+def test_open_rejects_invalid_storage_extension_declarations(
+    tmp_path: Path, zarr_format: ZarrFormat, declarations: list[JSONValue]
+) -> None:
+    """Opening rejects missing or contradictory storage declarations.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        declarations: Missing, contradictory, or duplicated declarations.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    metadata = dict(recording.global_metadata)
+    metadata["core:extensions"] = declarations
+    recording._raw_group.attrs["global"] = metadata
+    with pytest.raises(ValueError, match="core:extensions must declare"):
+        store.recordings.open("rec")
+
+
+def test_set_global_field_rejects_managed_storage_fields(
+    tmp_path: Path,
+) -> None:
+    """Storage fields must stay consistent with the sample array.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create("rec", sample_shape=(2, 8))
+    original = recording.global_metadata
+    for key, value in (
+        ("sigmf-zarr:sample-shape", [3]),
+        ("sigmf-zarr:sample-axes", ["time", "iq"]),
+        ("sigmf-zarr:dtype", "<i2"),
+    ):
+        with pytest.raises(ValueError, match="managed by the recording"):
+            recording.set_global_field(key, value)
+    assert recording.global_metadata == original
+    assert store.recordings["rec"].sample_shape == (2, 8)
