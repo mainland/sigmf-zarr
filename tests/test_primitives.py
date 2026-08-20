@@ -9,6 +9,9 @@ import pytest
 
 from sigmf_zarr.integrity import canonical_json_bytes
 from sigmf_zarr.json import json_object, json_object_list, json_value
+from sigmf_zarr.readonly import (
+    ReadOnlyAttributes,
+)
 
 
 def test_json_value_detaches_nested_containers() -> None:
@@ -122,3 +125,17 @@ def test_canonical_json_rejects_non_finite_numbers() -> None:
     """Non-finite numbers have no canonical encoding."""
     with pytest.raises(ValueError, match="not JSON compliant"):
         canonical_json_bytes([math.inf])
+
+
+def test_read_only_attributes_reject_deep_values() -> None:
+    """A value too deep to detach raises `ValueError`, not `RecursionError`.
+
+    Another tool can write attributes deeper than the writer accepts.
+    """
+    deep: object = "x"
+    for _ in range(900):
+        deep = [deep]
+    view = ReadOnlyAttributes({"labels": deep})
+
+    with pytest.raises(ValueError, match="'labels' is nested too deeply"):
+        view.get("labels")
