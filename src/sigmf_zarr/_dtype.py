@@ -44,6 +44,22 @@ def logical_sample_dtype(dtype: npt.DTypeLike) -> np.dtype[Any]:
     return np.dtype(dtype).newbyteorder("<")
 
 
+def is_logical_sample_dtype(dtype: npt.DTypeLike) -> bool:
+    """Return whether a sample dtype uses the logical byte order.
+
+    This operation raises `TypeError` if `dtype` does not describe a NumPy
+    dtype.
+
+    Args:
+        dtype: Declared or stored sample dtype.
+
+    Returns:
+        Whether `dtype` is little-endian or has no byte order.
+    """
+    resolved = np.dtype(dtype)
+    return resolved == resolved.newbyteorder("<")
+
+
 SAMPLE_DTYPE_KINDS = "biufc"
 """NumPy kinds of sample dtypes: Boolean, integer, floating point, complex."""
 

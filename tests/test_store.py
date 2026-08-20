@@ -8,6 +8,7 @@ import pytest
 from numcodecs import CRC32C, Blosc
 from zarr.codecs import BloscCodec
 
+from sigmf_zarr.json import JSONValue
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 
 
@@ -380,6 +381,71 @@ def test_sharded_recording_checksums_logical_chunks(tmp_path: Path) -> None:
     )
 
 
+def test_recording_open_rejects_invalid_sample_axes(tmp_path: Path) -> None:
+    """Opening should reject invalid sample-axis metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(2, 16),
+    )
+    metadata = dict(recording.global_metadata)
+    metadata["sigmf-zarr:sample-axes"] = ["item", "time"]
+    recording._raw_group.attrs["global"] = metadata
+
+    with pytest.raises(ValueError, match="reserved axis 'item'"):
+        store.recordings.open("rec")
+
+
+def test_recording_open_rejects_mismatched_channel_groups(
+    tmp_path: Path,
+) -> None:
+    """Opening should reject channel groups that do not match the axis.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 2, 4),
+        sample_axes=("channel", "iq", "time"),
+    )
+    del recording._channels_group["1"]
+
+    with pytest.raises(
+        ValueError, match=r"groups \['0'\] do not match channels '0' to '1'"
+    ):
+        store.recordings.open("rec")
+
+
+def test_recording_open_rejects_mismatched_checksum_metadata(
+    tmp_path: Path,
+) -> None:
+    """Opening should reject checksum declarations without matching codecs.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 4),
+    )
+    metadata = dict(recording.global_metadata)
+    metadata["sigmf-zarr:checksum"] = None
+    recording._raw_group.attrs["global"] = metadata
+
+    with pytest.raises(
+        ValueError, match="does not match sample codec checksum"
+    ):
+        store.recordings.open("rec")
+
+
 def test_recording_creation_replaces_supplied_zarr_metadata(
     tmp_path: Path,
 ) -> None:
@@ -428,3 +494,57 @@ def test_recording_creation_replaces_supplied_zarr_metadata(
             "optional": True,
         },
     ]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "declarations",
+    [
+        [],
+        [{"name": "sigmf-zarr", "version": "wrong", "optional": True}],
+        [{"name": "sigmf-zarr", "version": "0.1.0", "optional": False}],
+        [{"name": "sigmf-zarr", "version": "0.1.0", "optional": 1}],
+        [SigMFRecording._zarr_extension_declaration()] * 2,
+    ],
+)
+def test_open_rejects_invalid_storage_extension_declarations(
+    tmp_path: Path, zarr_format: ZarrFormat, declarations: list[JSONValue]
+) -> None:
+    """Opening rejects missing or contradictory storage declarations.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        declarations: Missing, contradictory, or duplicated declarations.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    metadata = dict(recording.global_metadata)
+    metadata["core:extensions"] = declarations
+    recording._raw_group.attrs["global"] = metadata
+    with pytest.raises(ValueError, match="core:extensions must declare"):
+        store.recordings.open("rec")
+
+
+def test_recording_open_rejects_invalid_sample_shape_rank(
+    tmp_path: Path,
+) -> None:
+    """Opening should reject sample shapes that disagree with axes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(16, 2),
+    )
+    metadata = dict(recording.global_metadata)
+    metadata["sigmf-zarr:sample-shape"] = [16, 2, 1]
+    recording._raw_group.attrs["global"] = metadata
+
+    with pytest.raises(ValueError, match="same length as sample_shape"):
+        store.recordings.open("rec")

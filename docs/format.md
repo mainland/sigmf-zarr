@@ -154,9 +154,11 @@ The extension defines these `global` fields. Every field is required:
   value must be the canonical NumPy dtype string, which is the `str` attribute
   of the NumPy dtype, such as `<f4`, `<c8`, or `|i1`. Other spellings of the
   same dtype, such as `float32`, `f4`, `=f4`, or `>i1`, are not permitted,
-  because they would change the metadata hash of identical content. Writers
-  convert big-endian sample values to little-endian byte order, so one source
-  records the same dtype and metadata hashes in both Zarr formats.
+  because they would change the metadata hash of identical content. In Zarr
+  format 2, where the array dtype carries a byte order, the `samples` array
+  dtype must equal this value. Writers convert big-endian sample values to
+  little-endian byte order, so one source records the same dtype and metadata
+  hashes in both Zarr formats.
 
 `sigmf-zarr:sample-shape`
 : Shape of one logical sample tensor. For an unbatched recording, this is the
@@ -216,6 +218,27 @@ shape. It is not written into `sigmf-zarr:sample-axes`.
 
 ## Channel metadata
 
+The required `channels/` group is empty when no explicit `channel` axis is
+declared. When a channel axis exists, it contains exactly one numbered subgroup
+per channel:
+
+```text
+channels/
+|-- 0/
+|-- 1/
+`-- ...
+```
+
+Each subgroup's attributes form a free-form JSON metadata object for that
+channel.
+Applications should use namespaced fields for domain-specific values such as
+antenna position, polarization, receiver identity, and calibration. The group
+names must be the contiguous decimal indexes from `0` through
+`sigmf-zarr:num-channels - 1`.
+
+The `item` and `channel` axes are orthogonal. Items are independent examples.
+Channels are simultaneous receivers that share the same time axis.
+
 The implementation can infer default axes for common shapes:
 
 - Rank 1: `(time)`
@@ -239,7 +262,8 @@ pipeline. The shard index retains its own Zarr checksum independently. Zarr
 format 2 does not support sharding.
 
 Writers may disable sample checksums explicitly, in which case
-`sigmf-zarr:checksum` is `null`.
+`sigmf-zarr:checksum` is `null`. Readers must verify that this metadata field
+agrees with the sample array codec pipeline.
 
 ## Collections
 

@@ -32,6 +32,7 @@ from sigmf_zarr._consolidated import without_consolidated_metadata
 from sigmf_zarr._dtype import (
     has_complex_iq_planes,
     is_integer_scalar,
+    is_logical_sample_dtype,
     is_numeric_sample_dtype,
     logical_sample_dtype,
 )
@@ -52,6 +53,43 @@ from sigmf_zarr.store._common import (
 
 if TYPE_CHECKING:
     from sigmf_zarr.store._container import SigMFZarrStore
+
+
+_NAME_PREVIEW_LENGTH = 8
+"""Greatest number of names that an error message lists."""
+
+
+def _name_preview(names: Sequence[str]) -> str:
+    """Format a list of names for an error message, truncating long lists.
+
+    Args:
+        names: Names in display order.
+
+    Returns:
+        Bracketed name list, followed by the number of omitted names.
+    """
+    shown = ", ".join(repr(name) for name in names[:_NAME_PREVIEW_LENGTH])
+    omitted = len(names) - _NAME_PREVIEW_LENGTH
+    return f"[{shown}]" + (f" and {omitted} more" if omitted > 0 else "")
+
+
+def _is_channel_group_name(name: str, count: int) -> bool:
+    """Return whether a name is the canonical decimal of a channel index.
+
+    Args:
+        name: Child group name below `channels/`.
+        count: Number of declared channels.
+
+    Returns:
+        True for a name such as `3` that names a channel below `count`.
+    """
+    return (
+        name.isascii()
+        and name.isdecimal()
+        and len(name) <= len(str(count))
+        and (name == "0" or not name.startswith("0"))
+        and int(name) < count
+    )
 
 
 class SigMFRecording:
@@ -183,6 +221,90 @@ class SigMFRecording:
             sample_shards=sample_shards,
             sample_compressor=sample_compressor,
             sample_checksum=sample_checksum,
+        )
+        self._validate_metadata_attrs()
+        self._validate_sample_array_shape()
+        self._validate_channel_metadata_groups()
+        self._validate_sample_checksum()
+
+    def _validate_metadata_attrs(self) -> None:
+        """Validate recording JSON attributes and stored dtype metadata.
+
+        Raises:
+            ValueError: If metadata is malformed, the declared dtype is not
+                numeric, is not the canonical NumPy dtype string, is
+                big-endian, or does not describe the samples array, or a
+                complex dtype is declared with an `iq` axis.
+        """
+        global_metadata = json_object(
+            self._raw_group.attrs.get("global", {}),
+            name=f"recording {self.name!r} global metadata",
+        )
+        declarations = json_object_list(
+            global_metadata.get("core:extensions", []), name="core:extensions"
+        )
+        managed = [
+            entry
+            for entry in declarations
+            if entry.get("name") == self.ZARR_EXTENSION_NAMESPACE
+        ]
+        if (
+            len(managed) != 1
+            or managed[0].get("version") != self.ZARR_EXTENSION_VERSION
+            or managed[0].get("optional") is not True
+        ):
+            raise ValueError(
+                f"Recording {self.name!r} core:extensions must declare "
+                f"one optional {self.ZARR_EXTENSION_NAMESPACE!r} extension "
+                f"with version {self.ZARR_EXTENSION_VERSION!r}"
+            )
+        json_object_list(
+            self._raw_group.attrs.get("captures", []),
+            name=f"recording {self.name!r} captures",
+        )
+        json_object_list(
+            self._raw_group.attrs.get("annotations", []),
+            name=f"recording {self.name!r} annotations",
+        )
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:dtype"
+        declared_dtype = global_metadata.get(field)
+        if not isinstance(declared_dtype, str):
+            raise ValueError(
+                f"Recording {self.name!r} is missing required {field!r} "
+                "metadata"
+            )
+        try:
+            normalized_dtype = np.dtype(declared_dtype).str
+        except TypeError as exc:
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r}: "
+                f"{declared_dtype!r}"
+            ) from exc
+        if not is_numeric_sample_dtype(declared_dtype):
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                "is not a Boolean, integer, floating-point, or complex dtype"
+            )
+        if not is_logical_sample_dtype(declared_dtype):
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                "must use little-endian byte order"
+            )
+        # Other spellings, such as `float32` or `=f4`, would change the
+        # metadata hash for identical content and need NumPy to interpret.
+        if normalized_dtype != declared_dtype:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                f"is not the canonical dtype string {normalized_dtype!r}"
+            )
+        actual_dtype = np.dtype(cast(Any, self._samples_array.dtype)).str
+        if normalized_dtype != actual_dtype:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                f"does not match samples dtype {actual_dtype!r}"
+            )
+        type(self)._check_complex_axes(
+            np.dtype(declared_dtype), self._stored_sample_axes()
         )
 
     @staticmethod
@@ -969,6 +1091,74 @@ class SigMFRecording:
             )
         return tuple(cast(list[str], value))
 
+    def _validate_sample_array_shape(self) -> None:
+        """Validate that sample rank agrees with stored sample shape.
+
+        Raises:
+            ValueError: If the sample array rank is inconsistent with
+                `sigmf-zarr:sample-shape` or `sigmf-zarr:sample-axes`.
+        """
+        sample_shape = self._stored_sample_shape()
+        _ = self.sample_axes
+        actual_shape = (
+            tuple(int(dim) for dim in self.samples.shape[1:])
+            if self.batched
+            else tuple(int(dim) for dim in self.samples.shape)
+        )
+        if actual_shape != sample_shape:
+            raise ValueError(
+                f"Recording {self.name!r} sample array shape {actual_shape!r} "
+                "is inconsistent with stored "
+                f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape "
+                f"{sample_shape!r}"
+            )
+
+    def _validate_channel_metadata_groups(self) -> None:
+        """Validate channel count metadata and channel subgroups.
+
+        Raises:
+            ValueError: If the stored channel count or subgroup names do not
+                match the declared sample axes.
+        """
+        if "channels" not in self._raw_group.group_keys():
+            raise ValueError(
+                f"Recording {self.name!r} is missing required 'channels' group"
+            )
+
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:num-channels"
+        declared = self.global_metadata.get(field)
+        if (
+            isinstance(declared, bool)
+            or not isinstance(declared, int)
+            or declared <= 0
+        ):
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r} metadata: "
+                f"{declared!r}"
+            )
+        if declared != self.num_channels:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared} does "
+                f"not match channel axis length {self.num_channels}"
+            )
+
+        # The declared count can be far larger than the store, so the names are
+        # compared without building the expected set.
+        expected = self.num_channels if "channel" in self.sample_axes else 0
+        actual_groups = sorted(self._channels_group.group_keys())
+        if len(actual_groups) != expected or not all(
+            _is_channel_group_name(name, expected) for name in actual_groups
+        ):
+            expected_text = (
+                f"channels '0' to {str(expected - 1)!r}"
+                if expected
+                else "no channel groups"
+            )
+            raise ValueError(
+                f"Recording {self.name!r} channel groups "
+                f"{_name_preview(actual_groups)} do not match {expected_text}"
+            )
+
     @classmethod
     def _codecs_have_crc32c(cls, codecs: Sequence[object]) -> bool:
         """Return whether a codec pipeline protects sample chunks with CRC32C.
@@ -989,6 +1179,41 @@ class SigMFRecording:
             ):
                 return True
         return False
+
+    def _validate_sample_checksum(self) -> None:
+        """Validate checksum metadata against the sample codec pipeline.
+
+        Raises:
+            ValueError: If checksum metadata is invalid or disagrees with the
+                sample array codecs.
+        """
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:checksum"
+        declared = self.global_metadata.get(field)
+        if declared is not None and declared != "crc32c":
+            raise ValueError(
+                f"Recording {self.name!r} has unsupported {field!r} "
+                f"metadata: {declared!r}"
+            )
+        if self._store.zarr_format == 2:
+            filters = cast(
+                Sequence[object],
+                getattr(self.samples.metadata, "filters", ()) or (),
+            )
+            has_crc32c = any(
+                isinstance(codec, NumcodecsCRC32C) for codec in filters
+            )
+        else:
+            codecs = cast(
+                Sequence[object],
+                getattr(self.samples.metadata, "codecs", ()),
+            )
+            has_crc32c = type(self)._codecs_have_crc32c(codecs)
+        actual: ChecksumName | None = "crc32c" if has_crc32c else None
+        if declared != actual:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared!r} "
+                f"does not match sample codec checksum {actual!r}"
+            )
 
     def __enter__(self) -> SigMFRecording:
         """Enter a recording context manager.
