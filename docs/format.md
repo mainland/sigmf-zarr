@@ -217,6 +217,40 @@ Common homogeneous batch layouts include:
 In batched layouts, `item` is a runtime axis derived from the `samples` array
 shape. It is not written into `sigmf-zarr:sample-axes`.
 
+## Per-item metadata
+
+A batched recording may contain an `item_metadata` array with shape `(N,)`,
+where `N` is the length of the runtime `item` axis. The array uses
+variable-length UTF-8 strings, and every element is a JSON object. An empty
+object means that the item uses only shared recording metadata.
+
+An item metadata object may contain these keys:
+
+`global`
+: Object whose fields shallowly override the shared recording `global` object.
+  It must not contain `core:extensions` or `sigmf-zarr:*` storage fields.
+
+`captures`
+: List of capture objects appended to the shared `captures` list for the item.
+
+`annotations`
+: List of annotation objects appended to the shared `annotations` list for the
+  item.
+
+No other top-level keys are permitted. The array is optional, and its presence
+is derived directly from the recording group rather than duplicated in global
+metadata. It is valid only for batched recordings and must always remain
+aligned with the item axis.
+
+Every `item_metadata` chunk is protected by CRC32C. In Zarr format 3, CRC32C
+is the final bytes-to-bytes codec after compression. In Zarr format 2, the
+filter pipeline is VLenUTF8 followed by CRC32C, followed by the array
+compressor. Readers must reject an `item_metadata` array without CRC32C.
+
+Dense scalar fields such as modulation class or SNR should remain typed
+recording indexes. `item_metadata` is intended for irregular or nested
+per-example metadata.
+
 ## Channel metadata
 
 The required `channels/` group is empty when no explicit `channel` axis is

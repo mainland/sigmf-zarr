@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -38,7 +39,9 @@ from sigmf_zarr._dtype import (
     is_numeric_sample_dtype,
     logical_sample_dtype,
 )
-from sigmf_zarr.integrity import INTEGRITY_ATTR
+from sigmf_zarr.integrity import (
+    INTEGRITY_ATTR,
+)
 from sigmf_zarr.json import (
     JSONObject,
     JSONValue,
@@ -61,6 +64,35 @@ if TYPE_CHECKING:
 
 _NAME_PREVIEW_LENGTH = 8
 """Greatest number of names that an error message lists."""
+
+
+def _check_reserved_signal_fields(
+    metadata: Mapping[str, object], *, namespace: str, name: str
+) -> None:
+    """Reject fields reserved by a namespace in captures and annotations.
+
+    Args:
+        metadata: SigMF document containing captures and annotations.
+        namespace: Namespace that defines no fields in those sections.
+        name: Context included in the failure message.
+
+    Raises:
+        ValueError: If a capture or annotation uses the namespace.
+    """
+    prefix = f"{namespace}:"
+    for section in ("captures", "annotations"):
+        entries = metadata.get(section)
+        if not isinstance(entries, list):
+            continue
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            reserved = sorted(key for key in entry if key.startswith(prefix))
+            if reserved:
+                raise ValueError(
+                    f"{name} does not accept reserved {prefix!r} fields in "
+                    f"{section} entry {index}: {reserved}"
+                )
 
 
 def _name_preview(names: Sequence[str]) -> str:
@@ -239,6 +271,7 @@ class SigMFRecording:
         )
         self._validate_metadata_attrs()
         self._validate_sample_array_shape()
+        self._validate_item_metadata_array()
         self._validate_channel_metadata_groups()
         self._validate_sample_checksum()
 
@@ -1128,6 +1161,57 @@ class SigMFRecording:
                 f"{sample_shape!r}"
             )
 
+    def _validate_item_metadata_array(self) -> None:
+        """Validate optional per-item metadata storage.
+
+        Raises:
+            ValueError: If the recording layout, array shape, checksum, or an
+                encoded metadata entry is invalid.
+        """
+        present = "item_metadata" in self._raw_group.array_keys()
+        if not present:
+            return
+        if not self.batched:
+            raise ValueError(
+                f"Recording {self.name!r} has item_metadata but is not batched"
+            )
+
+        item_metadata = self._item_metadata_array
+        expected_shape = (len(self),)
+        if item_metadata.shape != expected_shape:
+            raise ValueError(
+                f"Recording {self.name!r} item_metadata shape "
+                f"{item_metadata.shape!r} does not match item axis shape "
+                f"{expected_shape!r}"
+            )
+        array_metadata = cast(Any, item_metadata.metadata)
+        if self._store.zarr_format == 2:
+            filters = array_metadata.filters or ()
+            has_crc32c = any(
+                isinstance(codec, NumcodecsCRC32C) for codec in filters
+            )
+        else:
+            has_crc32c = type(self)._codecs_have_crc32c(array_metadata.codecs)
+        if not has_crc32c:
+            raise ValueError(
+                f"Recording {self.name!r} item_metadata chunks must use CRC32C"
+            )
+
+        # Validate by physical chunk to bound memory and avoid one read per
+        # item on remote stores.
+        chunk_length = max(int(item_metadata.chunks[0]), 1)
+        for start in range(0, len(self), chunk_length):
+            stop = min(start + chunk_length, len(self))
+            encoded_entries = np.asarray(
+                item_metadata[start:stop], dtype=object
+            )
+            for offset, raw in enumerate(encoded_entries):
+                item_index = start + offset
+                type(self)._decode_item_metadata_entry(
+                    raw,
+                    item_index=item_index,
+                )
+
     def _validate_channel_metadata_groups(self) -> None:
         """Validate channel count metadata and channel subgroups.
 
@@ -1366,6 +1450,47 @@ class SigMFRecording:
         return ReadOnlyArray(self._samples_array)
 
     @property
+    def _indexes_group(self) -> Group:
+        """Writable index group used by managed mutation paths.
+
+        This operation raises `ValueError` if `indexes` is not a group.
+
+        Returns:
+            Backing Zarr indexes group.
+        """
+        return self._required_child_group("indexes")
+
+    def _required_child_group(self, name: str) -> Group:
+        """Return a required child group of this recording.
+
+        This operation raises `KeyError` if the child is absent.
+
+        Args:
+            name: Child group name.
+
+        Returns:
+            Backing child group.
+
+        Raises:
+            ValueError: If the child is an array rather than a group.
+        """
+        member = self._raw_group[name]
+        if not isinstance(member, Group):
+            raise ValueError(
+                f"Recording {self.name!r} {name!r} must be a group"
+            )
+        return without_consolidated_metadata(member)
+
+    @property
+    def indexes(self) -> ReadOnlyGroup:
+        """Axis-aligned metadata indexes for this recording.
+
+        Returns:
+            Read-only recording indexes group.
+        """
+        return ReadOnlyGroup(self._indexes_group)
+
+    @property
     def _channels_group(self) -> Group:
         """Writable channel group used by managed implementation code.
 
@@ -1375,6 +1500,16 @@ class SigMFRecording:
         return without_consolidated_metadata(
             cast(Group, self._raw_group["channels"])
         )
+
+    @property
+    def channels(self) -> ReadOnlyGroup:
+        """Channel-specific metadata groups for this recording.
+
+        Returns:
+            Recording channels group. It is empty when no explicit channel axis
+            is declared.
+        """
+        return ReadOnlyGroup(self._channels_group)
 
     @property
     def sample_shape(self) -> tuple[int, ...]:
@@ -1523,6 +1658,26 @@ class SigMFRecording:
         value = self._raw_group.attrs.get(INTEGRITY_ATTR, {})
         return cast(JSONObject, value) if isinstance(value, dict) else {}
 
+    @property
+    def sample_sha512(self) -> str | None:
+        """Internal hash of the logical sample array.
+
+        Returns:
+            Declared sample SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_SAMPLE_FIELD)
+        return value if isinstance(value, str) else None
+
+    @property
+    def metadata_sha512(self) -> str | None:
+        """Internal hash of the recording's logical metadata.
+
+        Returns:
+            Declared metadata SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_METADATA_FIELD)
+        return value if isinstance(value, str) else None
+
     def _invalidate_integrity(
         self,
         *,
@@ -1556,6 +1711,40 @@ class SigMFRecording:
                 del self._raw_group.attrs[INTEGRITY_ATTR]
             return
         self._raw_group.attrs[INTEGRITY_ATTR] = integrity
+
+    @property
+    def sha512(self) -> str | None:
+        """Whole-recording standard SigMF dataset digest.
+
+        Returns:
+            Declared ``core:sha512`` value, or ``None`` when absent or not a
+            string.
+        """
+        value = self.global_metadata.get(SHA512_KEY)
+        return value if isinstance(value, str) else None
+
+    @property
+    def has_item_metadata(self) -> bool:
+        """Whether this batched recording has per-item metadata.
+
+        Returns:
+            True when the optional `item_metadata` array is present.
+        """
+        return "item_metadata" in self._raw_group.array_keys()
+
+    @property
+    def _item_metadata_array(self) -> Array[Any]:
+        """Writable item metadata array used by managed mutation paths.
+
+        Returns:
+            Backing item metadata array.
+
+        Raises:
+            KeyError: If no per-item metadata array is present.
+        """
+        if not self.has_item_metadata:
+            raise KeyError("item_metadata")
+        return cast(Array[Any], self._raw_group["item_metadata"])
 
     @property
     def global_metadata(self) -> JSONObject:
@@ -1652,3 +1841,250 @@ class SigMFRecording:
             Recording attributes copied into a dictionary.
         """
         return dict(self._raw_group.attrs)
+
+    @classmethod
+    def _normalize_item_metadata_entry(
+        cls,
+        value: JSONObject | None,
+        *,
+        name: str,
+    ) -> JSONObject:
+        """Validate and copy one per-item metadata bundle.
+
+        Args:
+            value: Metadata bundle or `None` for no item-specific metadata.
+            name: Human-readable value name for errors.
+
+        Returns:
+            Normalized metadata bundle.
+
+        Raises:
+            ValueError: If the bundle has unknown keys, malformed SigMF
+                sections, storage-level overrides, or non-JSON values.
+        """
+        if value is None:
+            return {}
+        entry = json_object(value, name=name)
+        allowed_keys = {"global", "captures", "annotations"}
+        unknown_keys = set(entry) - allowed_keys
+        if unknown_keys:
+            raise ValueError(
+                f"{name} has unsupported keys {sorted(unknown_keys)!r}"
+            )
+        _check_reserved_signal_fields(
+            entry,
+            namespace=cls.ZARR_EXTENSION_NAMESPACE,
+            name=name,
+        )
+
+        normalized: JSONObject = {}
+        if "global" in entry:
+            item_global = json_object(
+                entry["global"],
+                name=f"{name} global metadata",
+            )
+            forbidden = [
+                key
+                for key in item_global
+                if key == "core:extensions"
+                or key.startswith(f"{cls.ZARR_EXTENSION_NAMESPACE}:")
+            ]
+            if forbidden:
+                raise ValueError(
+                    f"{name} global metadata cannot override storage "
+                    f"fields {sorted(forbidden)!r}"
+                )
+            normalized["global"] = dict(item_global)
+        if "captures" in entry:
+            normalized["captures"] = cast(
+                JSONValue,
+                json_object_list(
+                    entry["captures"],
+                    name=f"{name} captures",
+                ),
+            )
+        if "annotations" in entry:
+            normalized["annotations"] = cast(
+                JSONValue,
+                json_object_list(
+                    entry["annotations"],
+                    name=f"{name} annotations",
+                ),
+            )
+        return normalized
+
+    @classmethod
+    def _decode_item_metadata_entry(
+        cls,
+        raw: object,
+        *,
+        item_index: int,
+    ) -> JSONObject:
+        """Decode and validate one stored per-item metadata bundle.
+
+        Args:
+            raw: Encoded JSON value read from the Zarr array.
+            item_index: Item-axis index used in validation errors.
+
+        Returns:
+            Validated item metadata bundle.
+
+        Raises:
+            ValueError: If the stored value is not a valid metadata bundle.
+        """
+        name = f"stored item_metadata[{item_index}]"
+        try:
+            decoded = json.loads(str(raw))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name} is not valid JSON") from exc
+        except RecursionError as exc:
+            raise ValueError(f"{name} is nested too deeply") from exc
+        return cls._normalize_item_metadata_entry(
+            json_object(decoded, name=name),
+            name=name,
+        )
+
+    def _item_position(self, item_index: object) -> int:
+        """Check and normalize one item-axis position before any access.
+
+        Args:
+            item_index: Requested position. Negative positions count from the
+                end.
+
+        Returns:
+            Nonnegative item position.
+
+        Raises:
+            TypeError: If the position is not an integer or is Boolean.
+            IndexError: If the position is out of range.
+        """
+        # A Boolean is an integer in Python, but it would silently select item
+        # 0 or 1.
+        if not is_integer_scalar(item_index):
+            raise TypeError("Item positions must be non-Boolean integers")
+        length = len(self)
+        if not -length <= item_index < length:
+            raise IndexError(item_index)
+        return int(item_index) % length
+
+    def get_item_metadata(
+        self, item_index: int | np.integer[Any]
+    ) -> JSONObject:
+        """Return one item-specific metadata bundle.
+
+        This operation raises `IndexError` if the item index is out of range.
+
+        This operation raises `TypeError` if the item index is not an integer
+        or is Boolean.
+
+        This operation raises `ValueError` if stored item metadata is
+        malformed.
+
+        Args:
+            item_index: Item-axis index. Negative indexes and NumPy integers
+                are supported.
+
+        Returns:
+            Decoded item-specific metadata. Returns an empty object when no
+            `item_metadata` array exists.
+        """
+        normalized_index = self._item_position(item_index)
+        if not self.has_item_metadata:
+            return {}
+        return type(self)._decode_item_metadata_entry(
+            self._item_metadata_array[normalized_index],
+            item_index=normalized_index,
+        )
+
+    def channel_metadata(
+        self, channel_index: int | np.integer[Any]
+    ) -> JSONObject:
+        """Return metadata for one explicit sample channel.
+
+        This operation raises `TypeError` if the channel index is Boolean or
+        not an integer.
+
+        This operation raises `ValueError` if the recording has no explicit
+        channel axis.
+
+        This operation raises `IndexError` if the channel index is out of
+        range.
+
+        Args:
+            channel_index: Zero-based channel index. NumPy integers are
+                accepted.
+
+        Returns:
+            Channel metadata object.
+        """
+        channel = self._channel_group(channel_index)
+        return cast(JSONObject, dict(channel.attrs))
+
+    def _channel_group(self, channel_index: int | np.integer[Any]) -> Group:
+        """Return the group of one explicit sample channel.
+
+        Args:
+            channel_index: Zero-based channel index. NumPy integers are
+                accepted.
+
+        Returns:
+            Backing channel group.
+
+        Raises:
+            TypeError: If the channel index is Boolean or not an integer.
+            ValueError: If the recording has no explicit channel axis.
+            IndexError: If the channel index is out of range.
+        """
+        # Untyped callers can pass any value. A Boolean or float would
+        # otherwise name a group such as "True" or "1.0".
+        if not is_integer_scalar(channel_index):
+            raise TypeError(
+                "Channel index must be an integer, got "
+                f"{type(channel_index).__name__}"
+            )
+        position = int(channel_index)
+        if "channel" not in self.sample_axes:
+            raise ValueError(
+                f"Recording {self.name!r} has no explicit channel axis"
+            )
+        if position < 0 or position >= self.num_channels:
+            raise IndexError(channel_index)
+        return cast(Group, self._channels_group[str(position)])
+
+    def info(self) -> str:
+        """Return a human-readable summary of one recording.
+
+        Returns:
+            Multiline recording summary.
+        """
+        sample_shape = tuple(int(dim) for dim in self.samples.shape)
+        sample_chunks = tuple(int(dim) for dim in self.samples.chunks)
+        index_names = sorted(
+            name
+            for name, member in self.indexes.members(max_depth=None)
+            if isinstance(member, ReadOnlyArray)
+        )
+        lines = [
+            f"{type(self).__name__}(",
+            f"  name={self.name!r},",
+            f"  zarr_format={self.zarr_format!r},",
+            f"  item_count={len(self)},",
+            f"  sample_count={self.sample_count},",
+            f"  batched={self.batched!r},",
+            f"  samples_shape={sample_shape},",
+            f"  samples_chunks={sample_chunks},",
+            f"  sample_axes={self.sample_axes!r},",
+            f"  sample_dtype={self.sample_dtype!r},",
+            f"  sample_checksum={self.sample_checksum!r},",
+            f"  sha512={self.sha512!r},",
+            f"  sample_sha512={self.sample_sha512!r},",
+            f"  metadata_sha512={self.metadata_sha512!r},",
+            f"  num_channels={self.num_channels},",
+            f"  has_item_metadata={self.has_item_metadata!r},",
+            f"  global_keys={sorted(self.global_metadata.keys())},",
+            f"  num_captures={len(self.captures)},",
+            f"  num_annotations={len(self.annotations)},",
+            f"  indexes={index_names},",
+            ")",
+        ]
+        return "\n".join(lines)
