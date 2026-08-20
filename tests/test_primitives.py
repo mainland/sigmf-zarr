@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import pytest
+import zarr
 
 from sigmf_zarr.integrity import canonical_json_bytes
 from sigmf_zarr.json import json_object, json_object_list, json_value
 from sigmf_zarr.readonly import (
+    ReadOnlyArray,
     ReadOnlyAttributes,
 )
 
@@ -125,6 +129,32 @@ def test_canonical_json_rejects_non_finite_numbers() -> None:
     """Non-finite numbers have no canonical encoding."""
     with pytest.raises(ValueError, match="not JSON compliant"):
         canonical_json_bytes([math.inf])
+
+
+def test_read_only_array_rejects_writes() -> None:
+    """Array views must reject writes and unreviewed members."""
+    array = zarr.create_array(
+        zarr.storage.MemoryStore(), data=np.arange(4), chunks=(2,)
+    )
+    array.attrs["nested"] = {"values": [1]}
+    view = ReadOnlyArray(array)
+    np.testing.assert_array_equal(view[:], np.arange(4))
+    write: Callable[[], None]
+    for write in (
+        lambda: view.__setitem__(0, 1),
+        lambda: view.oindex.__setitem__([0], 1),
+        lambda: view.vindex.__setitem__([0], 1),
+    ):
+        with pytest.raises(TypeError, match="read-only"):
+            write()
+    with pytest.raises(AttributeError, match="mutation context"):
+        view.resize((8,))  # type: ignore[operator]
+    detached = view.attrs["nested"]
+    detached["values"].append(2)
+    assert array.attrs["nested"] == {"values": [1]}
+    materialized = np.asarray(view)
+    materialized[0] = 99
+    assert array[0] == 0
 
 
 def test_read_only_attributes_reject_deep_values() -> None:
