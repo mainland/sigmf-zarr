@@ -31,6 +31,7 @@ from zarr.core.array import (
     Array,
     CompressorLike,
     CompressorsLike,
+    SerializerLike,
     ShardsLike,
 )
 from zarr.core.dtype import VariableLengthUTF8
@@ -60,6 +61,8 @@ from sigmf_zarr.store._common import (
     DEFAULT_SAMPLE_CHUNK_BYTES,
     ChecksumName,
     ZarrFormat,
+    _check_array_dtype,
+    _check_array_target,
     _python_dimensions,
     _validate_resource_name,
     mark_index_invalid,
@@ -305,7 +308,8 @@ class SigMFRecording:
             sample_shards: Optional shard shape for the sample array when
                 creating a new recording.
             sample_compressor: Optional compressor for the sample array when
-                creating a new recording.
+                creating a new recording. Accepted forms follow
+                :meth:`SigMFZarrStore.create_array`.
             sample_checksum: Optional chunk-level checksum for the sample
                 array. Defaults to `crc32c`.
 
@@ -1520,6 +1524,26 @@ class SigMFRecording:
         return ReadOnlyArray(self._samples_array)
 
     @property
+    def extensions(self) -> ReadOnlyGroup:
+        """Optional extension-specific groups for this recording.
+
+        Returns:
+            Read-only recording extensions group.
+        """
+        return ReadOnlyGroup(self._extensions_group)
+
+    @property
+    def _extensions_group(self) -> Group:
+        """Writable extension group used by managed mutation paths.
+
+        This operation raises `ValueError` if `extensions` is not a group.
+
+        Returns:
+            Backing extensions group.
+        """
+        return self._required_child_group("extensions")
+
+    @property
     def _indexes_group(self) -> Group:
         """Writable index group used by managed mutation paths.
 
@@ -1856,6 +1880,20 @@ class SigMFRecording:
                 "mutate_samples() cannot resize the sample array. Use "
                 "set_samples() or append_samples()"
             )
+
+    @contextmanager
+    def mutate_extensions(self) -> Generator[Group, None, None]:
+        """Provide writable access to extension-owned structured data.
+
+        Internal recording and store metadata hashes are invalidated before
+        access is granted. Extension code remains responsible for preserving
+        the schema of its own arrays and groups.
+
+        Yields:
+            Writable backing extensions group.
+        """
+        with self._mutation(metadata=True):
+            yield self._extensions_group
 
     @property
     def sha512(self) -> str | None:
@@ -2611,7 +2649,126 @@ class SigMFRecording:
             f"  global_keys={sorted(self.global_metadata.keys())},",
             f"  num_captures={len(self.captures)},",
             f"  num_annotations={len(self.annotations)},",
+            f"  extensions={sorted(self.extensions.group_keys())},",
             f"  indexes={index_names},",
             ")",
         ]
         return "\n".join(lines)
+
+    def _create_array(
+        self,
+        group: Group,
+        name: str,
+        data: npt.ArrayLike,
+        *,
+        overwrite: bool,
+        chunks: tuple[int, ...] | None = None,
+        shards: ShardsLike | None = None,
+        compressors: CompressorsLike = "auto",
+        compressor: CompressorLike = "auto",
+        serializer: SerializerLike = "auto",
+    ) -> Array[Any]:
+        """Create one managed array, optionally at a nested path.
+
+        This operation raises `ValueError` if `name` is malformed, `data` has a
+        structured or void dtype, the target exists and `overwrite` is false,
+        `overwrite` targets a group, or an encoding option is not available in
+        the store's format.
+
+        Args:
+            group: Parent group in which to create the array.
+            name: Array name or nested relative path under `group`.
+            data: Array-like values used to initialize the new array.
+            overwrite: Whether an existing array may be replaced.
+            chunks: Optional chunk shape.
+            shards: Optional shard shape passed through to Zarr.
+            compressors: Optional compressors configuration.
+            compressor: Optional single-compressor configuration.
+            serializer: Optional serializer configuration.
+
+        Returns:
+            Created Zarr array.
+        """
+        _check_array_target(group, name, kind="Array", overwrite=overwrite)
+        chunks = _python_dimensions(chunks)
+        shards = _python_dimensions(shards)
+        values = np.asarray(data)
+        # Reject the dtype and encoding options before invalidating any hash.
+        _check_array_dtype(values.dtype)
+        self._store._resolve_encoding(
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )
+        self._invalidate_integrity(metadata=True)
+        return self._store.create_array(
+            group,
+            name,
+            values,
+            overwrite=overwrite,
+            chunks=chunks,
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )
+
+    def add_extension_array(
+        self,
+        name: str,
+        data: npt.ArrayLike,
+        *,
+        overwrite: bool = False,
+        chunks: tuple[int, ...] | None = None,
+        shards: ShardsLike | None = None,
+        compressors: CompressorsLike = "auto",
+        compressor: CompressorLike = "auto",
+        serializer: SerializerLike = "auto",
+    ) -> ReadOnlyArray:
+        """Create an extension-owned array with integrity invalidation.
+
+        The array may have any rank, including zero. Compressors follow the
+        rules of :meth:`SigMFZarrStore.create_array`.
+
+        This operation raises `ValueError` if `name` is empty, starts or ends
+        with `/`, or has an empty, `.`, or `..` segment, `data` has a
+        structured or void dtype, the target exists and `overwrite` is false,
+        `overwrite` targets a group, or an encoding option is not available in
+        the store's format.
+
+        Args:
+            name: Array name or nested relative path under `extensions/`.
+            data: Array-like values used to initialize the new array.
+            overwrite: Whether an existing array may be replaced.
+            chunks: Optional chunk shape. When omitted, a one-dimensional array
+                uses chunks of at most 4096 values, and an array of any other
+                rank uses Zarr's automatic chunk shape.
+            shards: Optional Zarr format 3 shard shape.
+            compressors: Optional compressor or compressor pipeline. Zarr
+                format 2 accepts at most one compressor.
+            compressor: Optional single compressor. Specify at most one of
+                `compressors` and `compressor`.
+            serializer: Optional Zarr format 3 serializer.
+
+        Returns:
+            Read-only view of the created array.
+        """
+        _check_array_target(
+            self._extensions_group,
+            name,
+            kind="Extension array",
+            overwrite=overwrite,
+        )
+        array = self._create_array(
+            self._extensions_group,
+            name,
+            data,
+            overwrite=overwrite,
+            chunks=chunks,
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )
+        return ReadOnlyArray(array)

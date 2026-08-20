@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
 import pytest
-from numcodecs import CRC32C, Blosc
-from zarr.codecs import BloscCodec, VLenUTF8Codec
+from numcodecs import CRC32C, LZ4, Blosc, GZip, Zstd
+from zarr.codecs import (
+    BloscCodec,
+    Crc32cCodec,
+    GzipCodec,
+    VLenUTF8Codec,
+    ZstdCodec,
+)
+from zarr.core.array import Array
 
 from sigmf_zarr.json import JSONValue
+from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 
 
@@ -1000,6 +1009,39 @@ def test_recording_open_rejects_invalid_sample_shape_rank(
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("dtype", ["U", "O"])
+def test_recording_extensions_store_variable_length_utf8(
+    tmp_path: Path, zarr_format: ZarrFormat, dtype: str
+) -> None:
+    """Unicode and object strings must retain UTF-8 and variable lengths.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        dtype: NumPy Unicode or object input representation.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    values = np.array(["AM", "caf\u00e9"], dtype=dtype)  # codespell:ignore
+    recording.add_extension_array("labels", values)
+    labels = recording.extensions["labels"]
+    assert isinstance(labels, ReadOnlyArray)
+    np.testing.assert_array_equal(labels[:], values)
+    with recording.mutate_extensions() as group:
+        writable_labels = group["labels"]
+        assert isinstance(writable_labels, Array)
+        writable_labels[0] = "A much longer label"
+    updated_labels = recording.extensions["labels"]
+    assert isinstance(updated_labels, ReadOnlyArray)
+    np.testing.assert_array_equal(
+        updated_labels[:],
+        ["A much longer label", "caf\u00e9"],  # codespell:ignore
+    )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
 def test_store_string_index_uses_variable_length_utf8(
     tmp_path: Path, zarr_format: ZarrFormat
 ) -> None:
@@ -1039,6 +1081,120 @@ def test_decode_json_index_rejects_deep_entries(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="entry 0 is nested too deeply"):
         store.decode_json_index("deep")
+
+
+def test_extension_array_values(tmp_path: Path) -> None:
+    """Read extension values back through the managed view.
+
+    Args:
+        tmp_path: Temporary store directory.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store")
+    rec = store.recordings.create("rec", sample_shape=(4,))
+    array = rec.add_extension_array("gain", np.array([1.0, 0.5]))
+    np.testing.assert_array_equal(array[:], [1.0, 0.5])
+
+
+@pytest.mark.parametrize(
+    ("zarr_format", "compressor", "expected"),
+    [
+        (3, Blosc(cname="lz4", clevel=7, shuffle=Blosc.BITSHUFFLE), None),
+        (3, Zstd(level=4), None),
+        (3, GZip(level=3), None),
+        (2, GzipCodec(level=3), GZip(level=3)),
+        (2, ZstdCodec(level=4), Zstd(level=4)),
+    ],
+    ids=["v3-blosc", "v3-zstd", "v3-gzip", "v2-gzip", "v2-zstd"],
+)
+def test_compressors_translate_between_formats(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    compressor: object,
+    expected: object,
+) -> None:
+    """Equivalent compressors must work in both Zarr formats.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        compressor: Compressor in the other format's representation.
+        expected: Format-2 numcodecs codec, or None for Zarr format 3.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(4,),
+        sample_compressor=cast(Any, compressor),
+        sample_checksum=None,
+    )
+    recording.set_samples(np.arange(4, dtype=np.float32))
+    extension = recording.add_extension_array(
+        "values", np.arange(8), compressor=cast(Any, compressor)
+    )
+    piped = recording.add_extension_array(
+        "piped", np.arange(8), compressors=cast(Any, compressor)
+    )
+    for array in (recording.samples, extension, piped):
+        codecs = cast(tuple[Any, ...], array.compressors)
+        assert len(codecs) == 1
+        if expected is not None:
+            assert codecs[0] == expected
+            continue
+        if isinstance(compressor, Blosc):
+            blosc = codecs[0]
+            assert isinstance(blosc, BloscCodec)
+            # Some zarr releases store these settings as enums, others as
+            # strings.
+            cname = getattr(blosc.cname, "value", blosc.cname)
+            shuffle = getattr(blosc.shuffle, "value", blosc.shuffle)
+            assert (cname, blosc.clevel, shuffle) == ("lz4", 7, "bitshuffle")
+        elif isinstance(compressor, Zstd):
+            assert codecs[0] == ZstdCodec(level=4)
+        else:
+            assert codecs[0] == GzipCodec(level=3)
+    np.testing.assert_array_equal(recording.samples[:], np.arange(4))
+    np.testing.assert_array_equal(extension[:], np.arange(8))
+
+
+@pytest.mark.parametrize(
+    ("zarr_format", "compressor", "match"),
+    [
+        (3, LZ4(), "numcodecs Blosc, Zstd, or GZip"),
+        (3, "zstd", "Zarr format 3"),
+        (2, {"name": "zstd"}, "numcodecs codec"),
+        (2, Crc32cCodec(), "GzipCodec"),
+    ],
+    ids=["v3-lz4", "v3-string", "v2-mapping", "v2-crc32c"],
+)
+def test_unsupported_compressors_name_accepted_forms(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    compressor: object,
+    match: str,
+) -> None:
+    """A compressor without an equivalent must raise one clear error.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        compressor: Compressor with no equivalent in the format.
+        match: Expected part of the error message.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    with pytest.raises(ValueError, match=match):
+        store.recordings.create(
+            "rec", sample_shape=(4,), sample_compressor=cast(Any, compressor)
+        )
+    recording = store.recordings.create("other", sample_shape=(4,))
+    with pytest.raises(ValueError, match=match):
+        recording.add_extension_array(
+            "values", [1, 2], compressor=cast(Any, compressor)
+        )
+    assert "values" not in recording.extensions
 
 
 def test_set_global_field_rejects_unencodable_keys(tmp_path: Path) -> None:

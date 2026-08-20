@@ -100,6 +100,21 @@ dtype holds one I/Q pair, so recording creation also raises `ValueError` for a
 complex dtype with an `iq` axis. Pass `sample_axes` explicitly for a complex
 recording whose shape would infer an `iq` axis, such as `(2, 1024)`.
 
+`sample_compressor`, and the `compressor` and `compressors` arguments of
+`add_extension_array()` and `SigMFZarrStore.create_array()`, accept these
+forms in both Zarr formats:
+
+- `"auto"` for the default Zstandard compressor
+- `None` for no compression
+- A numcodecs `Blosc`, `Zstd`, or `GZip` instance
+- A `zarr.codecs` `BloscCodec`, `ZstdCodec`, or `GzipCodec` instance
+
+SigMF-Zarr translates each codec to the equivalent codec of the store's
+format. Zarr format 2 also accepts any other numcodecs codec. Zarr format 3
+also accepts any other bytes-to-bytes codec and its JSON mapping. Any other
+compressor raises `ValueError` before any write. `compressors` also accepts a
+sequence of codecs, applied in order. Zarr format 2 accepts at most one.
+
 The recording stores SigMF-like `global`, `captures`, and `annotations`
 metadata as Zarr group attributes. SigMF-Zarr adds storage metadata such as
 `sigmf-zarr:sample-shape` and `sigmf-zarr:sample-axes` to the recording

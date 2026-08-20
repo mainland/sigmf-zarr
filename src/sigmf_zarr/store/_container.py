@@ -200,7 +200,8 @@ class SigMFRecordings:
             channel_metadata: Optional metadata for each channel.
             sample_chunks: Optional sample chunk shape.
             sample_shards: Optional sample shard shape.
-            sample_compressor: Optional sample compressor.
+            sample_compressor: Optional sample compressor. Accepted forms
+                follow :meth:`SigMFZarrStore.create_array`.
             sample_checksum: Optional chunk-level sample checksum.
 
         Returns:
