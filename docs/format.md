@@ -394,8 +394,75 @@ Writers may disable sample checksums explicitly, in which case
 `sigmf-zarr:checksum` is `null`. Readers must verify that this metadata field
 agrees with the sample array codec pipeline.
 
+### Array hashes
+
+An array hash divides the logical array into slabs along one axis, the slab
+axis. A sample array uses its growth axis: `item` for a batched recording and
+`time` otherwise. Every other array uses its first axis. Each slab holds $L$
+consecutive slab-axis positions with the complete extent of every other axis.
+The final slab may be shorter. The slab length is
+
+$$
+L = \max\left(1, \left\lfloor \frac{2^{24}}{s P} \right\rfloor\right),
+$$
+
+where $s$ is the NumPy item size in bytes and $P$ is the product of the other
+dimensions, or 1 when that product is zero. Variable-length strings and objects
+use $s = 16$. A fixed-width Unicode string of width $n$ uses $s = 4n$.
+
+Each slab digest is SHA-512 over the slab's values in C order:
+
+- Boolean, integer, floating-point, complex, date-time, and time-delta values
+  use their little-endian bytes. A Boolean value is one byte, 0 or 1.
+- A fixed-width byte string uses its raw bytes, padded with NUL bytes to the
+  declared width.
+- Every other value is converted to a JSON value, encoded as canonical JSON,
+  and preceded by its encoded length as an 8-byte big-endian unsigned integer.
+  Each element of a variable-length or fixed-width Unicode string array is a
+  JSON string. For example, the string `bc` contributes the length
+  `00 00 00 00 00 00 00 04` followed by the four bytes `"bc"`. A fixed-width
+  Unicode value excludes trailing U+0000 code points, as NumPy reads it. Each
+  element of an object array is the JSON value that it holds.
+
+The array digest is SHA-512 over the ASCII bytes `sigmf-zarr-array-v1`, a NUL
+byte, the canonical JSON digest descriptor, a NUL byte, and the concatenated
+64-byte slab digests. The digest descriptor has these fields:
+
+- `dtype` identifies the logical element type as described below.
+- `shape` is the logical shape.
+- `slab_axis` is the slab axis, or `null` for a zero-dimensional array.
+- `slab_length` is $L$, or 1 for a zero-dimensional array.
+- `version` is the integrity version, 1.
+
+The `dtype` field of the digest descriptor depends only on the element type,
+not on the NumPy release, host byte order, or stored byte order:
+
+- Boolean, integer, floating-point, complex, date-time, and time-delta types
+  use the NumPy type string with little-endian byte order, such as `<i4`,
+  `<f8`, `<c8`, and `<M8[ns]`. One-byte types use `|`, as in `|b1`, `|i1`, and
+  `|u1`.
+- Fixed-width byte strings use `|S` followed by the width in bytes, such as
+  `|S3`.
+- Fixed-width Unicode strings use `<U` followed by the width in code points,
+  such as `<U2`, for either stored byte order.
+- Variable-length UTF-8 strings use `string`, the Zarr format 3 data type name.
+  This descriptor applies to Zarr format 3 `string` arrays, to Zarr format 2
+  arrays with dtype `|O` and the `vlen-utf8` filter, and to NumPy `StringDType`
+  arrays. It does not depend on how NumPy spells `StringDType`, which is `|T16`
+  in NumPy 2.0 and `StringDType()` in later releases.
+- Object arrays use `|O`. An object array that holds strings therefore hashes
+  differently from a variable-length string array with the same values.
+
 No array in a store may have a structured or void dtype, which is NumPy kind
-`V`. Writers reject such arrays.
+`V`. The `dtype` descriptor does not describe field names, field dtypes, or
+field offsets, so a hash could not detect a change to them. Writers reject such
+arrays.
+
+A zero-dimensional array has one slab containing its value with the array's
+declared dtype. For example, a zero-dimensional `|S3` array holding `ab`
+contributes the bytes `ab` and one NUL byte. An array without elements has no
+slabs. Slabs depend only on the logical dtype and shape, so a reader can hash
+one slab at a time and decode each physical chunk once, for any chunk layout.
 
 ## Store-wide indexes
 
