@@ -15,6 +15,7 @@ from sigmf_zarr.json import json_object, json_object_list, json_value
 from sigmf_zarr.readonly import (
     ReadOnlyArray,
     ReadOnlyAttributes,
+    ReadOnlyGroup,
 )
 
 
@@ -178,6 +179,35 @@ def test_read_only_array_rejects_writes() -> None:
     materialized = np.asarray(view)
     materialized[0] = 99
     assert array[0] == 0
+
+
+def test_read_only_group_wraps_descendants() -> None:
+    """Group views must reject changes and wrap every descendant."""
+    group = zarr.open_group(zarr.storage.MemoryStore(), mode="w")
+    child = group.create_group("child")
+    child.create_array("values", data=np.arange(3), chunks=(3,))
+    view = ReadOnlyGroup(group)
+    assert isinstance(view["child"], ReadOnlyGroup)
+    assert isinstance(view["child/values"], ReadOnlyArray)
+    assert all(
+        isinstance(member, ReadOnlyArray | ReadOnlyGroup)
+        for _, member in view.members(max_depth=None)
+    )
+    with pytest.raises(TypeError, match="read-only"):
+        view["new"] = np.arange(2)
+    with pytest.raises(TypeError, match="read-only"):
+        del view["child"]
+    with pytest.raises(AttributeError):
+        view.create_group("new")  # type: ignore[operator]
+
+
+def test_read_only_group_iterates_child_names() -> None:
+    """Iterating a group view yields its immediate child names."""
+    group = zarr.open_group(zarr.storage.MemoryStore(), mode="w")
+    group.create_group("child")
+    group.create_array("values", data=np.arange(3), chunks=(3,))
+
+    assert sorted(ReadOnlyGroup(group)) == ["child", "values"]
 
 
 def test_read_only_attributes_reject_deep_values() -> None:
