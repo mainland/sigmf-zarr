@@ -31,7 +31,9 @@ from sigmf_zarr._dtype import (
 )
 from sigmf_zarr.json import (
     JSONObject,
+    JSONValue,
     json_object,
+    json_object_list,
 )
 from sigmf_zarr.store._common import (
     DEFAULT_SAMPLE_CHUNK_BYTES,
@@ -416,6 +418,107 @@ class SigMFRecording:
                 )
             )
         return tuple(normalized)
+
+    @classmethod
+    def _zarr_extension_declaration(cls) -> JSONObject:
+        """Return the SigMF extension declaration for SigMF-Zarr.
+
+        Returns:
+            SigMF extension declaration object.
+        """
+        return {
+            "name": cls.ZARR_EXTENSION_NAMESPACE,
+            "version": cls.ZARR_EXTENSION_VERSION,
+            "optional": True,
+        }
+
+    @classmethod
+    def _normalize_extension_declarations(
+        cls, declarations: object
+    ) -> list[JSONObject]:
+        """Preserve other declarations and maintain the storage extension.
+
+        This operation raises `ValueError` if declarations are not a list of
+        finite JSON objects.
+
+        Args:
+            declarations: Caller-supplied extension declarations.
+
+        Returns:
+            Declarations with one canonical SigMF-Zarr entry.
+        """
+        extensions = json_object_list(declarations, name="core:extensions")
+        result = [
+            entry
+            for entry in extensions
+            if entry.get("name") != cls.ZARR_EXTENSION_NAMESPACE
+        ]
+        result.append(cls._zarr_extension_declaration())
+        return result
+
+    @classmethod
+    def _normalize_global_metadata(
+        cls,
+        global_metadata: JSONObject | None,
+        *,
+        sample_dtype: npt.DTypeLike,
+        sample_shape: tuple[int, ...],
+        sample_axes: tuple[str, ...] | None,
+        sample_checksum: ChecksumName | None,
+    ) -> JSONObject:
+        """Merge SigMF-Zarr extension metadata into `global`.
+
+        Args:
+            global_metadata: Optional source global metadata.
+            sample_dtype: Element dtype for the sample array.
+            sample_shape: Per-sample shape for the sample array.
+            sample_axes: Optional axis names for the sample array.
+            sample_checksum: Optional chunk-level sample checksum.
+
+        Returns:
+            Global metadata with SigMF-Zarr extension fields present.
+        """
+        normalized_axes = cls._normalize_sample_axes(
+            sample_shape,
+            sample_axes=sample_axes,
+        )
+        extension_field = "core:extensions"
+        zarr_prefix = f"{cls.ZARR_EXTENSION_NAMESPACE}:"
+        source_metadata = json_object(
+            global_metadata or {}, name="global metadata"
+        )
+        # Replace any prior SigMF-Zarr declaration and storage fields as one
+        # unit so caller-supplied values cannot contradict the array layout.
+        normalized = {
+            key: value
+            for key, value in source_metadata.items()
+            if key != extension_field and not key.startswith(zarr_prefix)
+        }
+        declared_extensions = cls._normalize_extension_declarations(
+            source_metadata.get(extension_field, [])
+        )
+        normalized[extension_field] = cast(JSONValue, declared_extensions)
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:dtype"] = np.dtype(
+            sample_dtype
+        ).str
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
+            int(dim) for dim in sample_shape
+        ]
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:sample-axes"] = list(
+            normalized_axes
+        )
+        num_channels = (
+            sample_shape[normalized_axes.index("channel")]
+            if "channel" in normalized_axes
+            else 1
+        )
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:num-channels"] = int(
+            num_channels
+        )
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:checksum"] = (
+            sample_checksum
+        )
+        return normalized
 
     @classmethod
     def _default_sample_axes(
