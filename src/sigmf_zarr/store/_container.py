@@ -179,13 +179,28 @@ class SigMFZarrStore:
     The container keeps the core SigMF concepts visible while adapting them to
     Zarr storage:
 
+    - The `recordings/<recording_name>/samples` array stores one homogeneous
+      sample tensor per recording.
+    - The `global`, `captures`, and `annotations` attributes on
+      `recordings/<recording_name>` mirror the standard SigMF metadata objects.
+    - The `recordings/<recording_name>.attrs["global"]` attribute also carries
+      SigMF-Zarr extension declarations and namespaced metadata.
+    - The `recordings/<recording_name>/extensions/` group stores structured
+      extension-owned arrays.
+    - The `recordings/<recording_name>/indexes/` group stores dense metadata
+      indexes aligned with sample axes.
+    - The `recordings/<recording_name>/channels/` group stores channel
+      metadata.
     - The `collections/<collection_name>` group stores relationships among
       recordings.
     - The `indexes/` group stores optional cross-recording indexes.
 
     This is intentionally a minimal SigMF-to-Zarr mapping rather than a
     byte-for-byte archive translation. Recordings remain the primary
-    organizational unit.
+    organizational unit. SigMF extension metadata lives in the recording
+    `global` object, while `extensions/` and top-level recording-level and
+    top-level `indexes/` provide the main escape hatches for ML-oriented and
+    application-specific query metadata.
     """
 
     SCHEMA_NAME: ClassVar[str] = "sigmf-zarr"
