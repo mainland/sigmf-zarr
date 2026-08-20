@@ -63,7 +63,10 @@ from sigmf_zarr.store._common import (
     ZarrFormat,
     _check_array_target,
     _python_dimensions,
+    _require_array,
     _validate_resource_name,
+    clear_index_markers,
+    index_marker_error,
     mark_index_invalid,
 )
 
@@ -1831,6 +1834,55 @@ class SigMFRecording:
                 continue
             mark_index_invalid(index, f"axis {axis!r} changed")
 
+    def _validate_mutated_index(
+        self, index_name: str, index: Array[Any]
+    ) -> None:
+        """Validate and mark one successfully mutated index as current.
+
+        Args:
+            index_name: Recording-level index name.
+            index: Mutated backing Zarr array.
+
+        Raises:
+            ValueError: If the array is not one-dimensional, its axis is
+                invalid, or its length does not match the indexed axis.
+        """
+        error = self._index_structure_error(index_name, index)
+        if error is not None:
+            raise ValueError(error)
+        clear_index_markers(index)
+
+    def _index_structure_error(
+        self,
+        index_name: str,
+        index: Array[Any],
+    ) -> str | None:
+        """Return a structural error for one recording index.
+
+        Args:
+            index_name: Recording-level index name.
+            index: Backing Zarr index array.
+
+        Returns:
+            Error message, or ``None`` when the index is structurally valid.
+        """
+        if index.ndim != 1:
+            return (
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {index.shape}"
+            )
+        axis = index.attrs.get("axis")
+        if not isinstance(axis, str) or axis not in self.runtime_axes:
+            return f"Index {index_name!r} has invalid axis {axis!r}"
+        axis_length = int(self._samples_array.shape[self.axis_index(axis)])
+        index_length = int(index.shape[0])
+        if index_length != axis_length:
+            return (
+                f"Index {index_name!r} length {index_length} does not match "
+                f"axis {axis!r} length {axis_length}"
+            )
+        return None
+
     @contextmanager
     def mutate_samples(self) -> Generator[Array[Any], None, None]:
         """Provide writable sample access with conservative invalidation.
@@ -1883,6 +1935,36 @@ class SigMFRecording:
         """
         with self._mutation(metadata=True):
             yield self._extensions_group
+
+    @contextmanager
+    def mutate_index(
+        self,
+        index_name: str,
+    ) -> Generator[Array[Any], None, None]:
+        """Provide writable access to one recording-level index.
+
+        The index is marked invalid before writable access is granted. A
+        successful context exit validates its shape and alignment and marks it
+        current again. If the body raises, the index remains invalid.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        This operation raises `ValueError` if `index_name` is malformed or the
+        mutated index is structurally invalid.
+
+        Args:
+            index_name: Recording-level index name.
+
+        Yields:
+            Writable backing Zarr index array.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        self._invalidate_integrity(metadata=True)
+        mark_index_invalid(index)
+        yield index
+        # Reaching this line means the caller exited normally. Validation
+        # removes the fail-safe invalid marker only after alignment is proven.
+        self._validate_mutated_index(index_name, index)
 
     @property
     def sha512(self) -> str | None:
@@ -2745,3 +2827,100 @@ class SigMFRecording:
             serializer=serializer,
         )
         return ReadOnlyArray(array)
+
+    def add_index(
+        self,
+        index_name: str,
+        values: npt.ArrayLike,
+        *,
+        axis: str,
+        field: str,
+        kind: str = "metadata",
+        unit: str | None = None,
+        labels: list[JSONValue] | tuple[JSONValue, ...] | None = None,
+        overwrite: bool = False,
+        chunks: tuple[int] | None = None,
+    ) -> ReadOnlyArray:
+        """Create or replace one recording-level metadata index.
+
+        Index arrays are dense one-dimensional metadata arrays aligned with one
+        runtime sample axis such as `item`, `time`, or `channel`.
+
+        Args:
+            index_name: Index array name.
+            values: One-dimensional index values.
+            axis: Runtime sample axis indexed by the values.
+            field: Metadata field represented by the index.
+            kind: Index kind. Defaults to `metadata`.
+            unit: Optional value unit.
+            labels: Optional labels or lookup values for integer indexes.
+            overwrite: Whether an existing index may be replaced.
+            chunks: Optional chunk shape.
+
+        Returns:
+            Created index array.
+
+        Raises:
+            ValueError: If values are not one-dimensional, the axis is not
+                present, or the index length does not match the axis length.
+        """
+        value_array = np.asarray(values)
+        if value_array.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {value_array.shape}"
+            )
+        axis_length = int(self.samples.shape[self.axis_index(axis)])
+        if len(value_array) != axis_length:
+            raise ValueError(
+                f"Index {index_name!r} length {len(value_array)} does not "
+                f"match axis {axis!r} length {axis_length}"
+            )
+
+        index = self._create_array(
+            self._indexes_group,
+            index_name,
+            value_array,
+            overwrite=overwrite,
+            chunks=(
+                chunks or self._store.default_index_chunks(len(value_array))
+            ),
+        )
+        attrs: JSONObject = {
+            "axis": axis,
+            "field": field,
+            "kind": kind,
+        }
+        if unit is not None:
+            attrs["unit"] = unit
+        if labels is not None:
+            attrs["labels"] = list(labels)
+        index.attrs.update(attrs)
+        return ReadOnlyArray(index)
+
+    def index(self, index_name: str) -> ReadOnlyArray:
+        """Return one recording-level metadata index.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Index array name.
+
+        Returns:
+            Read-only recording-level index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed, or the index is
+                structurally invalid or was invalidated by an axis mutation.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        marker_error = index_marker_error(index_name, index.attrs)
+        if marker_error is not None:
+            raise ValueError(
+                f"{marker_error}. Repair it with mutate_index() or replace "
+                "it with add_index()"
+            )
+        error = self._index_structure_error(index_name, index)
+        if error is not None:
+            raise ValueError(error)
+        return ReadOnlyArray(index)

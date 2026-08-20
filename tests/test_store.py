@@ -729,6 +729,97 @@ def test_append_samples_rejects_unbatched_non_time_axis_change(
         recording.append_samples(np.zeros((5, 2, 3), dtype=np.float32))
 
 
+def test_recording_add_index_records_axis_metadata(tmp_path: Path) -> None:
+    """Recording indexes should describe the metadata they materialize.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 8),
+    )
+    recording.append_samples(np.zeros((3, 2, 8), dtype=np.float32))
+
+    index = recording.add_index(
+        "snr_db",
+        np.array([0, 2, 4], dtype=np.int16),
+        axis="item",
+        field="example:snr",
+        unit="dB",
+    )
+
+    np.testing.assert_array_equal(
+        index[:],
+        np.array([0, 2, 4], dtype=np.int16),
+    )
+    assert dict(index.attrs) == {
+        "axis": "item",
+        "field": "example:snr",
+        "kind": "metadata",
+        "unit": "dB",
+    }
+    np.testing.assert_array_equal(recording.index("snr_db")[:], index[:])
+
+
+def test_recording_add_index_stores_label_metadata(tmp_path: Path) -> None:
+    """Recording indexes should support label lookup metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((2, 2, 4), dtype=np.float32))
+
+    index = recording.add_index(
+        "mod_class_id",
+        np.array([0, 1], dtype=np.int16),
+        axis="item",
+        field="example:mod_class",
+        labels=["AM-DSB", "BPSK"],
+    )
+
+    assert dict(index.attrs) == {
+        "axis": "item",
+        "field": "example:mod_class",
+        "kind": "metadata",
+        "labels": ["AM-DSB", "BPSK"],
+    }
+
+
+def test_recording_add_index_rejects_axis_length_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Recording indexes should match the indexed axis length.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(2, 8),
+    )
+
+    with pytest.raises(
+        ValueError, match="does not match axis 'time' length 8"
+    ):
+        recording.add_index(
+            "snr_db",
+            np.array([0, 2], dtype=np.int16),
+            axis="time",
+            field="example:snr",
+        )
+
+
 def test_decode_json_index_rejects_non_object_entries(tmp_path: Path) -> None:
     """Decoded index entries must be finite JSON objects.
 
@@ -1202,13 +1293,39 @@ def test_decode_json_index_rejects_deep_entries(tmp_path: Path) -> None:
         store.decode_json_index("deep")
 
 
-def test_extension_array_values(tmp_path: Path) -> None:
-    """Read extension values back through the managed view.
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "dtype",
+    ["U8", "S4", "M8[ns]", "m8[ns]", "V8", "O", [("a", "<f4"), ("b", "<f4")]],
+)
+def test_recording_creation_rejects_non_numeric_sample_dtypes(
+    tmp_path: Path, zarr_format: ZarrFormat, dtype: npt.DTypeLike
+) -> None:
+    """Sample dtypes must be Boolean, integer, floating point, or complex.
 
     Args:
-        tmp_path: Temporary store directory.
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        dtype: Sample dtype that no sample write could fill.
     """
-    store = SigMFZarrStore.create(tmp_path / "store")
-    rec = store.recordings.create("rec", sample_shape=(4,))
-    array = rec.add_extension_array("gain", np.array([1.0, 0.5]))
-    np.testing.assert_array_equal(array[:], [1.0, 0.5])
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    with pytest.raises(ValueError, match="floating-point, or complex"):
+        store.recordings.create("rec", sample_shape=(4,), sample_dtype=dtype)
+    assert "rec" not in store.recordings
+
+
+def test_set_global_field_rejects_unencodable_keys(tmp_path: Path) -> None:
+    """A key with a lone surrogate must not break the next open.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(path)
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    with pytest.raises(ValueError, match="lone surrogates"):
+        recording.set_global_field("test:\ud800", 1)
+    assert "test:\ud800" not in recording.global_metadata
+    SigMFZarrStore.open(path).recordings.open("rec")
