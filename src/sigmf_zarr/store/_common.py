@@ -11,6 +11,9 @@ import numpy as np
 
 from sigmf_zarr._dtype import is_integer_scalar
 
+type ChecksumName = Literal["crc32c"]
+"""Supported chunk-level sample checksum names."""
+
 type ZarrFormat = Literal[2, 3]
 """Supported physical Zarr storage formats."""
 
@@ -199,4 +202,4 @@ def _validate_resource_name(name: str, *, kind: str) -> None:
         )
 
 
-__all__ = ["ZarrFormat"]
+__all__ = ["ChecksumName", "ZarrFormat"]

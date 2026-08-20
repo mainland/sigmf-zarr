@@ -76,6 +76,19 @@ compatibility does not require or support the older zarr-python 2.x runtime.
 The logical groups, arrays, attributes, and SigMF-Zarr metadata fields are the
 same in both formats.
 
+## Logical integrity
+
+Sample chunks use CRC32C by default. In Zarr format 3, CRC32C is the final
+bytes-to-bytes codec for each logical chunk, after compression, so reads detect
+corruption before decompression. In Zarr format 2, CRC32C is a numcodecs filter
+applied before the single compressor and is verified after decompression. For
+sharded Zarr format 3 arrays, CRC32C is part of the inner logical-chunk codec
+pipeline. The shard index retains its own Zarr checksum independently. Zarr
+format 2 does not support sharding.
+
+Writers may disable sample checksums explicitly, in which case
+`sigmf-zarr:checksum` is `null`.
+
 ## Collections
 
 Collections live at `collections/<collection_name>/`. A collection group has
