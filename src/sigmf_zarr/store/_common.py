@@ -5,16 +5,22 @@ import unicodedata
 from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
+from zarr.core.array import Array
+from zarr.core.group import Group
 
 from sigmf_zarr._dtype import is_integer_scalar
 
 type ChecksumName = Literal["crc32c"]
+"""Supported chunk-level sample checksum names."""
 
 type ZarrFormat = Literal[2, 3]
+"""Supported physical Zarr storage formats."""
 
+DEFAULT_SAMPLE_CHUNK_BYTES = 1024 * 1024
+"""Target logical chunk size for recordings created without explicit chunks."""
 
 ZARR_METADATA_KEYS = frozenset(
     {".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"}
@@ -91,6 +97,42 @@ def has_invalid_name_character(name: str) -> bool:
         unicodedata.category(character) in _INVALID_NAME_CATEGORIES
         for character in name
     )
+
+
+INDEX_VALID_FIELD = "sigmf-zarr:valid"
+"""Index attribute that marks an index as invalid when false."""
+
+INDEX_INVALID_REASON_FIELD = "sigmf-zarr:invalid-reason"
+"""Index attribute that explains why an index is invalid."""
+
+
+def index_marker_error(name: str, attrs: Mapping[str, object]) -> str | None:
+    """Describe why the mutation markers of an index prevent its use.
+
+    Args:
+        name: Index name used in the message.
+        attrs: Index array attributes.
+
+    Returns:
+        Error message for a malformed marker or an index marked invalid, or
+        ``None`` when the index is not marked invalid.
+    """
+    valid = attrs.get(INDEX_VALID_FIELD, True)
+    # A JSON number or string is not a Boolean, even when it is truthy.
+    if not isinstance(valid, bool):
+        return (
+            f"Index {name!r} attribute {INDEX_VALID_FIELD!r} must be a "
+            f"Boolean, got {valid!r}"
+        )
+    reason = attrs.get(INDEX_INVALID_REASON_FIELD, "unknown reason")
+    if not isinstance(reason, str):
+        return (
+            f"Index {name!r} attribute {INDEX_INVALID_REASON_FIELD!r} must "
+            f"be a string, got {reason!r}"
+        )
+    if not valid:
+        return f"Index {name!r} is invalid: {reason}"
+    return None
 
 
 def _python_dimensions[T](dimensions: T) -> T:
@@ -198,6 +240,97 @@ def _validate_array_name(name: str, *, kind: str) -> None:
         raise ValueError(
             f"{kind} name {name!r} must not contain control characters or "
             "lone surrogates"
+        )
+
+
+def _check_array_dtype(dtype: np.dtype[Any]) -> None:
+    """Reject an array dtype that a store must not contain.
+
+    Array hashes do not cover the field names, offsets, or field dtypes of a
+    structured dtype, so the format forbids structured and void dtypes.
+
+    Args:
+        dtype: Dtype of the values to store.
+
+    Raises:
+        ValueError: If `dtype` is a structured or void dtype.
+    """
+    if dtype.kind == "V":
+        raise ValueError(
+            f"Structured and void dtypes are not supported, got {dtype.str!r}."
+            " Store each field as a separate array"
+        )
+
+
+def _require_array(group: Group, name: str, *, kind: str) -> Array[Any]:
+    """Return the array that a name identifies below a group.
+
+    This operation raises `ValueError` if the name is malformed.
+
+    Args:
+        group: Parent group.
+        name: Array name relative to `group`.
+        kind: Name kind used in error messages.
+
+    Returns:
+        Existing array.
+
+    Raises:
+        KeyError: If no array has this name. A group is not an array.
+    """
+    _validate_array_name(name, kind=kind)
+    if name not in group:
+        raise KeyError(name)
+    member = group[name]
+    if not isinstance(member, Array):
+        raise KeyError(f"{kind} {name!r} names a group, not an array")
+    return member
+
+
+def _check_array_target(
+    group: Group, name: str, *, kind: str, overwrite: bool
+) -> None:
+    """Reject a name that cannot be created or replaced as one array.
+
+    Callers check before any write, including hash invalidation, because
+    replacing a group would delete every array nested under it, and a rejected
+    call must leave every hash intact.
+
+    A name below an existing array is rejected. Zarr stores the chunks of an
+    array under the array's own prefix, as in `ids/c/0` for array `ids` in Zarr
+    format 3, so such a name addresses that array's chunks.
+
+    Args:
+        group: Parent group.
+        name: Array name relative to `group`.
+        kind: Name kind used in error messages.
+        overwrite: Whether the caller may replace an existing array.
+
+    Raises:
+        ValueError: If the name is malformed, an ancestor of the name is an
+            existing array, the target exists and `overwrite` is false, or an
+            overwrite targets an existing group.
+    """
+    _validate_array_name(name, kind=kind)
+    segments = name.split("/")
+    for depth in range(1, len(segments)):
+        ancestor = "/".join(segments[:depth])
+        if ancestor in group and isinstance(group[ancestor], Array):
+            raise ValueError(
+                f"{kind} {name!r} is below the existing array "
+                f"{ancestor!r}. An array cannot contain other nodes"
+            )
+    if name not in group:
+        return
+    if not overwrite:
+        raise ValueError(
+            f"{kind} {name!r} already exists. Pass overwrite=True to "
+            "replace it"
+        )
+    if not isinstance(group[name], Array):
+        raise ValueError(
+            f"{kind} {name!r} names an existing group. Overwrite replaces "
+            "only an array"
         )
 
 
