@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
 import pytest
-from numcodecs import CRC32C, Blosc
-from zarr.codecs import BloscCodec
+from numcodecs import CRC32C, LZ4, Blosc, GZip, VLenUTF8, Zstd
+from zarr.codecs import (
+    BloscCodec,
+    Crc32cCodec,
+    GzipCodec,
+    VLenUTF8Codec,
+    ZstdCodec,
+)
+from zarr.core.array import Array
+from zarr.core.group import Group
 
-from sigmf_zarr.json import JSONValue
+from sigmf_zarr.json import JSONValue, json_object
+from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 
 
@@ -160,6 +170,67 @@ def test_create_defaults_to_zarr_format_3(tmp_path: Path) -> None:
 
     assert store.zarr_format == 3
     assert (store_path / "zarr.json").is_file()
+
+
+def test_zarr_format_2_round_trip(tmp_path: Path) -> None:
+    """Format-2 stores should preserve the full logical schema.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=2)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+        sample_axes=("iq", "time"),
+    )
+    samples = np.arange(24, dtype=np.float32).reshape(3, 2, 4)
+    recording.append_samples(samples)
+    recording.add_index(
+        "label",
+        ["BPSK", "QPSK", "OOK"],
+        axis="item",
+        field="example:label",
+    )
+    recording.set_item_metadata(
+        [
+            {"global": {"example:item": 0}},
+            None,
+            {"global": {"example:item": 2}},
+        ]
+    )
+
+    assert store.zarr_format == 2
+    assert (store_path / ".zgroup").is_file()
+    assert isinstance(recording.samples.metadata.compressor, Zstd)
+    assert any(
+        isinstance(codec, CRC32C)
+        for codec in recording.samples.metadata.filters or ()
+    )
+    assert any(
+        isinstance(codec, VLenUTF8)
+        for codec in recording.index("label").metadata.filters or ()
+    )
+    assert any(
+        isinstance(codec, VLenUTF8)
+        for codec in recording.item_metadata_array.metadata.filters or ()
+    )
+    assert any(
+        isinstance(codec, CRC32C)
+        for codec in recording.item_metadata_array.metadata.filters or ()
+    )
+
+    reopened = SigMFZarrStore.open(store_path)
+    reopened_recording = reopened.recordings["rec"]
+    assert reopened.zarr_format == 2
+    assert reopened_recording.sample_checksum == "crc32c"
+    np.testing.assert_array_equal(reopened_recording.samples[:], samples)
+    reopened_global = json_object(
+        reopened_recording.resolved_item_metadata(2)["global"], name="global"
+    )
+    assert reopened_global["example:item"] == 2
 
 
 def test_zarr_format_2_rejects_sharding(tmp_path: Path) -> None:
@@ -329,6 +400,111 @@ def test_recording_can_use_channel_iq_time_axes(tmp_path: Path) -> None:
     assert recording.axis_index("iq") == 2
     assert recording.axis_index("time") == 3
     assert recording.sample_count == 128
+
+
+def test_recording_stores_channel_metadata(tmp_path: Path) -> None:
+    """Channel metadata should align with the explicit channel axis.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, overwrite=True)
+    recording = store.recordings.create(
+        "array",
+        batched=True,
+        sample_shape=(2, 2, 8),
+        sample_axes=("channel", "iq", "time"),
+        channel_metadata=[
+            {"antenna:element": 0, "antenna:polarization": "H"},
+            {"antenna:element": 1, "antenna:polarization": "V"},
+        ],
+    )
+
+    assert recording.num_channels == 2
+    assert recording.global_metadata["sigmf-zarr:num-channels"] == 2
+    assert recording.channel_metadata(0) == {
+        "antenna:element": 0,
+        "antenna:polarization": "H",
+    }
+    recording.set_channel_metadata(
+        1,
+        {"antenna:element": 1, "antenna:gain": 12.5},
+    )
+
+    reopened = SigMFZarrStore.open(store_path).recordings.open("array")
+    assert reopened.channel_metadata(1) == {
+        "antenna:element": 1,
+        "antenna:gain": 12.5,
+    }
+
+
+@pytest.mark.parametrize(
+    "channel_index",
+    [
+        True,
+        np.True_,
+        1.0,
+        "1",
+        None,
+        np.timedelta64(1, "ns"),
+        np.timedelta64(1, "D"),
+    ],
+)
+def test_channel_metadata_rejects_noninteger_indexes(
+    tmp_path: Path, channel_index: object
+) -> None:
+    """Channel indexes must be integers, not values that format as names.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        channel_index: Invalid channel index.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create(
+        "rec", sample_shape=(2, 8), sample_axes=("channel", "time")
+    )
+    with pytest.raises(TypeError, match="integer"):
+        recording.channel_metadata(cast(int, channel_index))
+    with pytest.raises(TypeError, match="integer"):
+        recording.set_channel_metadata(cast(int, channel_index), {})
+    recording.set_channel_metadata(np.int64(1), {"test:value": 1})
+    assert recording.channel_metadata(np.int32(1)) == {"test:value": 1}
+
+
+def test_failed_channel_metadata_write_keeps_old_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacement must write all channel attributes at once.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 8),
+        sample_axes=("channel", "time"),
+        channel_metadata=[{"test:value": 0}, {"test:value": 1}],
+    )
+    update_attributes = Group.update_attributes
+
+    def fail_new_attributes(
+        group: Group, new_attributes: dict[str, Any]
+    ) -> Group:
+        if "test:gain" in new_attributes:
+            raise OSError("injected write failure")
+        return update_attributes(group, new_attributes)
+
+    monkeypatch.setattr(Group, "update_attributes", fail_new_attributes)
+    with pytest.raises(OSError, match="injected"):
+        recording.set_channel_metadata(1, {"test:gain": 2.0})
+    monkeypatch.undo()
+    reopened = SigMFZarrStore.open(tmp_path / "store.zarr").recordings.open(
+        "rec"
+    )
+    assert reopened.channel_metadata(1) == {"test:value": 1}
 
 
 def test_recording_rejects_mismatched_channel_metadata(tmp_path: Path) -> None:
@@ -615,6 +791,115 @@ def test_append_samples_adds_batched_capture(tmp_path: Path) -> None:
     ]
 
 
+def test_recording_stores_and_resolves_item_metadata(tmp_path: Path) -> None:
+    """Per-item bundles should supplement shared recording metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+        global_metadata={"core:sample_rate": 1_000_000.0},
+        captures=[{"core:sample_start": 0}],
+    )
+    recording.append_samples(np.zeros((2, 2, 4), dtype=np.float32))
+    recording.set_item_metadata(
+        [
+            None,
+            {
+                "global": {"core:frequency": 915_000_000.0},
+                "captures": [{"core:datetime": "2026-08-19T00:00:00Z"}],
+                "annotations": [{"core:label": "example"}],
+            },
+        ]
+    )
+
+    assert recording.has_item_metadata is True
+    assert "sigmf-zarr:has-item-metadata" not in recording.global_metadata
+    assert recording.get_item_metadata(0) == {}
+    assert recording.get_item_metadata(-1) == {
+        "global": {"core:frequency": 915_000_000.0},
+        "captures": [{"core:datetime": "2026-08-19T00:00:00Z"}],
+        "annotations": [{"core:label": "example"}],
+    }
+    resolved = recording.resolved_item_metadata(1)
+    resolved_global = json_object(resolved["global"], name="global")
+    assert resolved_global["core:sample_rate"] == 1_000_000.0
+    assert resolved_global["core:frequency"] == 915_000_000.0
+    assert resolved["captures"] == [
+        {"core:sample_start": 0},
+        {"core:datetime": "2026-08-19T00:00:00Z"},
+    ]
+    assert resolved["annotations"] == [{"core:label": "example"}]
+
+    reopened = SigMFZarrStore.open(store_path).recordings.open("rec")
+    assert reopened.get_item_metadata(1) == recording.get_item_metadata(1)
+    assert SigMFRecording._codecs_have_crc32c(
+        reopened.item_metadata_array.metadata.codecs
+    )
+
+
+def test_item_metadata_entry_and_slice_setters(tmp_path: Path) -> None:
+    """Validated setters should update only the selected item bundles.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((4, 2, 4), dtype=np.float32))
+
+    recording.set_item_metadata_entry(
+        1,
+        {"global": {"example:value": 1}},
+    )
+    recording.set_item_metadata_slice(
+        slice(2, 4),
+        [
+            {"global": {"example:value": 2}},
+            {"global": {"example:value": 3}},
+        ],
+    )
+
+    assert recording.get_item_metadata(0) == {}
+    assert recording.get_item_metadata(1) == {"global": {"example:value": 1}}
+    assert recording.get_item_metadata(2) == {"global": {"example:value": 2}}
+    assert recording.get_item_metadata(-1) == {"global": {"example:value": 3}}
+
+
+def test_item_metadata_slice_setter_validates_selection(
+    tmp_path: Path,
+) -> None:
+    """Slice updates should require contiguous, correctly sized values.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((4, 2, 4), dtype=np.float32))
+
+    with pytest.raises(ValueError, match="step of 1"):
+        recording.set_item_metadata_slice(slice(None, None, 2), [{}, {}])
+
+    with pytest.raises(
+        ValueError, match="Expected metadata for 2 selected items"
+    ):
+        recording.set_item_metadata_slice(slice(1, 3), [{}])
+
+
 def test_item_metadata_validation_reads_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -651,6 +936,107 @@ def test_item_metadata_validation_reads_chunks(
     recording._validate_item_metadata_array()
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_one_item_appends_do_not_fix_item_metadata_chunks(
+    tmp_path: Path, zarr_format: int
+) -> None:
+    """The first append must not choose a one-item metadata chunk.
+
+    The chunk length is fixed when the array is created, so a few appends stand
+    in for the long one-item append loop of `docs/usage.md`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec", batched=True, sample_shape=(2, 128)
+    )
+    for _ in range(5):
+        recording.append_samples(
+            np.zeros((1, 2, 128), dtype=np.float32), item_metadata=[None]
+        )
+    assert recording.samples.chunks == (1024, 2, 128)
+    assert recording.item_metadata_array.chunks == (1024,)
+    assert recording._item_metadata_array.nchunks_initialized == 1
+
+
+def test_append_samples_keeps_item_metadata_aligned(tmp_path: Path) -> None:
+    """Batched appends should extend item metadata with explicit defaults.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((1, 2, 4), dtype=np.float32))
+    recording.append_samples(
+        np.ones((2, 2, 4), dtype=np.float32),
+        item_metadata=[
+            {"global": {"core:frequency": 100.0}},
+            None,
+        ],
+    )
+    recording.append_samples(np.ones((1, 2, 4), dtype=np.float32))
+
+    assert recording.item_metadata_array.shape == (4,)
+    assert recording.get_item_metadata(0) == {}
+    assert recording.get_item_metadata(1) == {
+        "global": {"core:frequency": 100.0}
+    }
+    assert recording.get_item_metadata(2) == {}
+    assert recording.get_item_metadata(3) == {}
+
+
+def test_item_metadata_rejects_storage_overrides(tmp_path: Path) -> None:
+    """Item metadata should not override SigMF-Zarr storage fields.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((1, 2, 4), dtype=np.float32))
+
+    with pytest.raises(ValueError, match="cannot override storage fields"):
+        recording.set_item_metadata([{"global": {"sigmf-zarr:dtype": "<i2"}}])
+
+
+def test_clear_item_metadata_removes_array(tmp_path: Path) -> None:
+    """Clearing item metadata should restore the absent-array state.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(
+        np.zeros((1, 2, 4), dtype=np.float32),
+        item_metadata=[None],
+    )
+
+    recording.clear_item_metadata()
+
+    assert recording.has_item_metadata is False
+    assert "sigmf-zarr:has-item-metadata" not in recording.global_metadata
+    assert recording.get_item_metadata(0) == {}
+
+
 def test_item_metadata_detects_corrupted_zarr_format_3_chunk(
     tmp_path: Path,
 ) -> None:
@@ -678,6 +1064,37 @@ def test_item_metadata_detects_corrupted_zarr_format_3_chunk(
     chunk_path.write_bytes(encoded)
 
     with pytest.raises(ValueError, match="checksum do not match"):
+        recording.get_item_metadata(0)
+
+
+def test_item_metadata_detects_corrupted_zarr_format_2_chunk(
+    tmp_path: Path,
+) -> None:
+    """CRC32C should reject corrupted format-2 item metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=2)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(
+        np.zeros((1, 2, 4), dtype=np.float32),
+        item_metadata=[{"global": {"example:value": 1}}],
+    )
+    item_metadata = recording.item_metadata_array
+    compressor = item_metadata.metadata.compressor
+    assert compressor is not None
+    chunk_path = store_path / "recordings" / "rec" / "item_metadata" / "0"
+    decoded = bytearray(compressor.decode(chunk_path.read_bytes()))
+    decoded[0] ^= 0xFF
+    chunk_path.write_bytes(bytes(compressor.encode(decoded)))
+
+    with pytest.raises(RuntimeError, match="crc32c checksum do not match"):
         recording.get_item_metadata(0)
 
 
@@ -738,6 +1155,116 @@ def test_append_samples_rejects_unbatched_non_time_axis_change(
 
     with pytest.raises(ValueError, match="Expected 'channel' axis length 4"):
         recording.append_samples(np.zeros((5, 2, 3), dtype=np.float32))
+
+
+def test_recording_add_index_records_axis_metadata(tmp_path: Path) -> None:
+    """Recording indexes should describe the metadata they materialize.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 8),
+    )
+    recording.append_samples(np.zeros((3, 2, 8), dtype=np.float32))
+
+    index = recording.add_index(
+        "snr_db",
+        np.array([0, 2, 4], dtype=np.int16),
+        axis="item",
+        field="example:snr",
+        unit="dB",
+    )
+
+    np.testing.assert_array_equal(
+        index[:],
+        np.array([0, 2, 4], dtype=np.int16),
+    )
+    assert dict(index.attrs) == {
+        "axis": "item",
+        "field": "example:snr",
+        "kind": "metadata",
+        "unit": "dB",
+    }
+    np.testing.assert_array_equal(recording.index("snr_db")[:], index[:])
+
+
+def test_recording_add_index_stores_label_metadata(tmp_path: Path) -> None:
+    """Recording indexes should support label lookup metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(np.zeros((2, 2, 4), dtype=np.float32))
+
+    index = recording.add_index(
+        "mod_class_id",
+        np.array([0, 1], dtype=np.int16),
+        axis="item",
+        field="example:mod_class",
+        labels=["AM-DSB", "BPSK"],
+    )
+
+    assert dict(index.attrs) == {
+        "axis": "item",
+        "field": "example:mod_class",
+        "kind": "metadata",
+        "labels": ["AM-DSB", "BPSK"],
+    }
+
+
+def test_recording_add_index_rejects_axis_length_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Recording indexes should match the indexed axis length.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=(2, 8),
+    )
+
+    with pytest.raises(
+        ValueError, match="does not match axis 'time' length 8"
+    ):
+        recording.add_index(
+            "snr_db",
+            np.array([0, 2], dtype=np.int16),
+            axis="time",
+            field="example:snr",
+        )
+
+
+def test_decode_json_index_rejects_non_object_entries(tmp_path: Path) -> None:
+    """Decoded index entries must be finite JSON objects.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    store.add_index("good", np.array(['{"a": 1}', "{}"]))
+    assert store.decode_json_index("good") == [{"a": 1}, {}]
+    for name, entries in (
+        ("list", ['{"a": 1}', "[1, 2]"]),
+        ("nan", ['{"a": NaN}']),
+        ("text", ["not json"]),
+    ):
+        store.add_index(name, np.array(entries))
+        with pytest.raises(ValueError, match=f"index '{name}' entry"):
+            store.decode_json_index(name)
 
 
 def test_recording_open_rejects_invalid_sample_axes(tmp_path: Path) -> None:
@@ -958,6 +1485,28 @@ def test_set_global_field_rejects_managed_storage_fields(
     assert store.recordings["rec"].sample_shape == (2, 8)
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_object_strings_keep_trailing_nul_characters(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Object string values must be stored exactly.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    values = np.array(["a\x00", "b\x00\x00", "c"], dtype=object)
+    store.add_index("names", values)
+    recording = store.recordings.create("rec", batched=True, sample_shape=(2,))
+    recording.append_samples(np.zeros((3, 2), np.float32))
+    recording.add_index("labels", values, axis="item", field="test:label")
+    assert list(store.index("names")[:]) == list(values)
+    assert list(recording.index("labels")[:]) == list(values)
+
+
 def test_recording_open_rejects_invalid_sample_shape_rank(
     tmp_path: Path,
 ) -> None:
@@ -978,6 +1527,206 @@ def test_recording_open_rejects_invalid_sample_shape_rank(
 
     with pytest.raises(ValueError, match="same length as sample_shape"):
         store.recordings.open("rec")
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("dtype", ["U", "O"])
+def test_recording_extensions_store_variable_length_utf8(
+    tmp_path: Path, zarr_format: ZarrFormat, dtype: str
+) -> None:
+    """Unicode and object strings must retain UTF-8 and variable lengths.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        dtype: NumPy Unicode or object input representation.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    values = np.array(["AM", "caf\u00e9"], dtype=dtype)  # codespell:ignore
+    recording.add_extension_array("labels", values)
+    labels = recording.extensions["labels"]
+    assert isinstance(labels, ReadOnlyArray)
+    np.testing.assert_array_equal(labels[:], values)
+    with recording.mutate_extensions() as group:
+        writable_labels = group["labels"]
+        assert isinstance(writable_labels, Array)
+        writable_labels[0] = "A much longer label"
+    updated_labels = recording.extensions["labels"]
+    assert isinstance(updated_labels, ReadOnlyArray)
+    np.testing.assert_array_equal(
+        updated_labels[:],
+        ["A much longer label", "caf\u00e9"],  # codespell:ignore
+    )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_store_string_index_uses_variable_length_utf8(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Store-wide string indexes should use variable-length UTF-8 storage.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+
+    index = store.add_index("labels", np.array(["AM-DSB", "BPSK"]))
+
+    assert index.shape == (2,)
+    assert index.chunks == (2,)
+    assert list(index[:]) == ["AM-DSB", "BPSK"]
+    if zarr_format == 3:
+        assert isinstance(index.serializer, VLenUTF8Codec)
+    else:
+        assert any(
+            codec.codec_id == "vlen-utf8"
+            for codec in index.metadata.filters or ()
+        )
+
+
+def test_decode_json_index_rejects_deep_entries(tmp_path: Path) -> None:
+    """An entry too deep for the JSON decoder raises `ValueError`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    depth = 100_000
+    store.add_index("deep", np.array(["[" * depth + "]" * depth, "{}"]))
+
+    with pytest.raises(ValueError, match="entry 0 is nested too deeply"):
+        store.decode_json_index("deep")
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "dtype",
+    ["U8", "S4", "M8[ns]", "m8[ns]", "V8", "O", [("a", "<f4"), ("b", "<f4")]],
+)
+def test_recording_creation_rejects_non_numeric_sample_dtypes(
+    tmp_path: Path, zarr_format: ZarrFormat, dtype: npt.DTypeLike
+) -> None:
+    """Sample dtypes must be Boolean, integer, floating point, or complex.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        dtype: Sample dtype that no sample write could fill.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    with pytest.raises(ValueError, match="floating-point, or complex"):
+        store.recordings.create("rec", sample_shape=(4,), sample_dtype=dtype)
+    assert "rec" not in store.recordings
+
+
+@pytest.mark.parametrize(
+    ("zarr_format", "compressor", "expected"),
+    [
+        (3, Blosc(cname="lz4", clevel=7, shuffle=Blosc.BITSHUFFLE), None),
+        (3, Zstd(level=4), None),
+        (3, GZip(level=3), None),
+        (2, GzipCodec(level=3), GZip(level=3)),
+        (2, ZstdCodec(level=4), Zstd(level=4)),
+    ],
+    ids=["v3-blosc", "v3-zstd", "v3-gzip", "v2-gzip", "v2-zstd"],
+)
+def test_compressors_translate_between_formats(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    compressor: object,
+    expected: object,
+) -> None:
+    """Equivalent compressors must work in both Zarr formats.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        compressor: Compressor in the other format's representation.
+        expected: Format-2 numcodecs codec, or None for Zarr format 3.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(4,),
+        sample_compressor=cast(Any, compressor),
+        sample_checksum=None,
+    )
+    recording.set_samples(np.arange(4, dtype=np.float32))
+    extension = recording.add_extension_array(
+        "values", np.arange(8), compressor=cast(Any, compressor)
+    )
+    piped = recording.add_extension_array(
+        "piped", np.arange(8), compressors=cast(Any, compressor)
+    )
+    for array in (recording.samples, extension, piped):
+        codecs = cast(tuple[Any, ...], array.compressors)
+        assert len(codecs) == 1
+        if expected is not None:
+            assert codecs[0] == expected
+            continue
+        if isinstance(compressor, Blosc):
+            blosc = codecs[0]
+            assert isinstance(blosc, BloscCodec)
+            # Some zarr releases store these settings as enums, others as
+            # strings.
+            cname = getattr(blosc.cname, "value", blosc.cname)
+            shuffle = getattr(blosc.shuffle, "value", blosc.shuffle)
+            assert (cname, blosc.clevel, shuffle) == ("lz4", 7, "bitshuffle")
+        elif isinstance(compressor, Zstd):
+            assert codecs[0] == ZstdCodec(level=4)
+        else:
+            assert codecs[0] == GzipCodec(level=3)
+    np.testing.assert_array_equal(recording.samples[:], np.arange(4))
+    np.testing.assert_array_equal(extension[:], np.arange(8))
+
+
+@pytest.mark.parametrize(
+    ("zarr_format", "compressor", "match"),
+    [
+        (3, LZ4(), "numcodecs Blosc, Zstd, or GZip"),
+        (3, "zstd", "Zarr format 3"),
+        (2, {"name": "zstd"}, "numcodecs codec"),
+        (2, Crc32cCodec(), "GzipCodec"),
+    ],
+    ids=["v3-lz4", "v3-string", "v2-mapping", "v2-crc32c"],
+)
+def test_unsupported_compressors_name_accepted_forms(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    compressor: object,
+    match: str,
+) -> None:
+    """A compressor without an equivalent must raise one clear error.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        compressor: Compressor with no equivalent in the format.
+        match: Expected part of the error message.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    with pytest.raises(ValueError, match=match):
+        store.recordings.create(
+            "rec", sample_shape=(4,), sample_compressor=cast(Any, compressor)
+        )
+    recording = store.recordings.create("other", sample_shape=(4,))
+    with pytest.raises(ValueError, match=match):
+        recording.add_extension_array(
+            "values", [1, 2], compressor=cast(Any, compressor)
+        )
+    assert "values" not in recording.extensions
 
 
 def test_set_global_field_rejects_unencodable_keys(tmp_path: Path) -> None:

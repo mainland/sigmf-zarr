@@ -100,6 +100,26 @@ dtype holds one I/Q pair, so recording creation also raises `ValueError` for a
 complex dtype with an `iq` axis. Pass `sample_axes` explicitly for a complex
 recording whose shape would infer an `iq` axis, such as `(2, 1024)`.
 
+Extension arrays, indexes, and store-wide arrays must not use a structured or
+void dtype. Array hashes do not cover structured field names, so
+`add_extension_array()`, `add_index()`, and `SigMFZarrStore.create_array()`
+raise `ValueError` for such values. Store each field as a separate array.
+
+`sample_compressor`, and the `compressor` and `compressors` arguments of
+`add_extension_array()` and `SigMFZarrStore.create_array()`, accept these
+forms in both Zarr formats:
+
+- `"auto"` for the default Zstandard compressor
+- `None` for no compression
+- A numcodecs `Blosc`, `Zstd`, or `GZip` instance
+- A `zarr.codecs` `BloscCodec`, `ZstdCodec`, or `GzipCodec` instance
+
+SigMF-Zarr translates each codec to the equivalent codec of the store's
+format. Zarr format 2 also accepts any other numcodecs codec. Zarr format 3
+also accepts any other bytes-to-bytes codec and its JSON mapping. Any other
+compressor raises `ValueError` before any write. `compressors` also accepts a
+sequence of codecs, applied in order. Zarr format 2 accepts at most one.
+
 The recording stores SigMF-like `global`, `captures`, and `annotations`
 metadata as Zarr group attributes. SigMF-Zarr adds storage metadata such as
 `sigmf-zarr:sample-shape` and `sigmf-zarr:sample-axes` to the recording
@@ -190,9 +210,135 @@ with `core:offset`, or zero when `core:offset` is absent, plus the old time
 sample count. For batched recordings, appends extend the
 leading `item` axis and `core:sample_start` defaults to the old item count.
 
+## Metadata indexes
+
+Indexes are dense one-dimensional arrays aligned with a runtime sample axis.
+They are useful for labels, SNR values, quality scores, frequency bins, or
+other metadata that belongs to each item, channel, or time sample.
+
+```python
+recording = store.recordings.open("snippets")
+
+recording.add_index(
+    "snr_db",
+    np.array([0, 2, 4, 6] * 4, dtype=np.int16),
+    axis="item",
+    field="example:snr",
+    unit="dB",
+    overwrite=True,
+)
+
+recording.add_index(
+    "mod_class_id",
+    np.zeros((16,), dtype=np.int16),
+    axis="item",
+    field="example:mod_class",
+    labels=["BPSK"],
+    overwrite=True,
+)
+```
+
+Index length must match the selected runtime axis. For example, an `item`
+index on a batched recording with `16` items must have length `16`.
+
+## Per-item metadata
+
+Use per-item metadata for irregular or nested metadata that cannot be
+represented efficiently as a typed index. Each entry can supplement shared
+`global`, `captures`, and `annotations` metadata:
+
+```python
+recording = store.recordings.create(
+    "irregular",
+    batched=True,
+    sample_dtype=np.float32,
+    sample_shape=(2, 128),
+    sample_axes=("iq", "time"),
+    overwrite=True,
+)
+item_batch = np.zeros((2, 2, 128), dtype=np.float32)
+
+recording.append_samples(
+    item_batch,
+    item_metadata=[
+        None,
+        {
+            "global": {"core:frequency": 915_000_000.0},
+            "captures": [
+                {
+                    "core:sample_start": 0,
+                    "core:datetime": "2026-08-19T12:00:00Z",
+                }
+            ],
+        },
+    ],
+)
+
+metadata = recording.get_item_metadata(1)
+resolved = recording.resolved_item_metadata(1)
+```
+
+For individual or contiguous updates, use the validated setters. They encode
+and validate only the supplied entries:
+
+```python
+recording.set_item_metadata_entry(
+    1,
+    {"global": {"core:frequency": 433_920_000.0}},
+)
+recording.set_item_metadata_slice(
+    slice(0, 2),
+    [
+        {"global": {"example:fold": "validation"}},
+        None,
+    ],
+)
+```
+
+The low-level `mutate_item_metadata()` context remains available for bulk
+encoded-array changes. On exit it reads and validates complete Zarr chunks,
+not individual scalar entries. Like `mutate_samples()`, it cannot resize the
+array. If the body changes the shape, the context restores the original shape,
+even when the body raises. It then raises `ValueError`, unless the body raised
+its own exception. Entries outside a shrunken extent are lost and become empty
+metadata objects. Values written inside the context remain, and the metadata
+hashes remain absent. `SigMFCollection.mutate()` restores the original
+collection attributes if the body raises or the result is invalid. All
+`item_metadata` chunks use CRC32C so normal reads detect physical corruption
+before JSON is accepted.
+
 The metadata list must contain one entry per appended item. If a recording
 already has item metadata, appending without `item_metadata` adds empty objects
-to keep the array aligned.
+to keep the array aligned. Prefer typed indexes for dense scalar values such as
+class IDs and SNRs.
+
+## Channel metadata
+
+Supply one metadata object for each explicit sample channel when creating a
+recording:
+
+```python
+recording = store.recordings.create(
+    "dual-polarized",
+    batched=False,
+    sample_shape=(2, 2, 2048),
+    sample_axes=("channel", "iq", "time"),
+    channel_metadata=[
+        {"antenna:element": 0, "antenna:polarization": "H"},
+        {"antenna:element": 1, "antenna:polarization": "V"},
+    ],
+)
+
+print(recording.channel_metadata(0))
+recording.set_channel_metadata(
+    1,
+    {"antenna:element": 1, "antenna:gain": 12.5},
+)
+```
+
+Channel metadata is stored in numbered groups under `channels/`. A recording
+without an explicit channel axis has one implicit channel and an empty
+`channels/` group.
 
 ## Integrity
 
@@ -226,25 +372,51 @@ Use `set_samples()` or `append_samples()` for shape changes.
 `mutate_samples()` restores the original sample array shape if the
 caller resizes it, then raises `ValueError`.
 
+Recording-level and store-wide indexes are read-only and have explicit
+writable contexts:
+
+```python
+snippets = store.recordings.open("snippets")
+with snippets.mutate_index("snr_db") as index:
+    index[:4] = np.full(4, 10, dtype=np.int16)
+
+store.add_index("fold", np.zeros(4, dtype=np.int8), overwrite=True)
+with store.mutate_index("fold") as index:
+    index[:] = np.array([0, 1, 0, 1], dtype=np.int8)
+```
+
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
 components, or a NUL character.
 
-Recording and collection names must not contain control characters or lone
-surrogates, which are the Unicode categories `Cc` and `Cs`. Such a name could
-forge terminal output or fail to encode as UTF-8. The API raises `ValueError`
-for such a name.
+Recording, collection, index, and extension-array names must not contain
+control characters or lone surrogates, which are the Unicode categories `Cc`
+and `Cs`. Such a name could forge terminal output or fail to encode as UTF-8.
+The API raises `ValueError` for such a name.
+
+Index and extension-array names must identify one array below their group. A
+name may contain nested groups separated by `/`. It must not start or end with
+`/`, contain an empty, `.`, or `..` segment, or contain a NUL character. A name
+that identifies a group is not an index. Lookups and `mutate_index()` raise
+`KeyError` for it, and `overwrite=True` does not replace the group. A name
+below an existing array is rejected with `ValueError` before any write. For
+example, with index `ids` present, `ids/c` is rejected, because Zarr format 3
+stores the chunks of `ids` under that prefix.
 
 The Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`,
 and `zarr.json` are reserved in both Zarr formats. A recording or collection
-name must not be a reserved name. The API raises `ValueError` for a reserved
-name before any write.
+name must not be a reserved name, and no segment of an index or extension-array
+name may be one. The API raises `ValueError` for a reserved name before any
+write.
 
 Collection creation and `set_recording_ids()` reject identifiers that do not
 name an existing recording or that appear more than once.
 `store.recordings.remove()` rejects a recording that a collection references.
-Update the collection first. `SigMFCollection.mutate()` restores the original
-collection attributes if the body raises or the result is invalid.
+Update the collection first.
+
+An index is marked invalid before the context body runs and restored to valid
+only after successful structural validation. Resizing a sample axis similarly
+invalidates indexes aligned with that axis until they are repaired or replaced.
 
 Serialize all writes to a store, including integrity updates. The Python API
 does not coordinate concurrent writers. Readers must not assume a consistent
@@ -257,4 +429,5 @@ Overflow, rounding, NaN or infinity stored as an integer, and a nonzero
 imaginary part stored as a real value are rejected. Rejected inputs preserve
 the recording. Writable mutation contexts invalidate affected hashes before
 exposing an array or group. These contexts do not roll back partial writes
-after a storage I/O failure.
+after a storage I/O failure. Index mutation contexts leave incomplete indexes
+marked invalid until repaired.

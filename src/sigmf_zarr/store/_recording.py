@@ -31,6 +31,7 @@ from zarr.core.array import (
     Array,
     CompressorLike,
     CompressorsLike,
+    SerializerLike,
     ShardsLike,
 )
 from zarr.core.dtype import VariableLengthUTF8
@@ -60,8 +61,13 @@ from sigmf_zarr.store._common import (
     DEFAULT_SAMPLE_CHUNK_BYTES,
     ChecksumName,
     ZarrFormat,
+    _check_array_dtype,
+    _check_array_target,
     _python_dimensions,
+    _require_array,
     _validate_resource_name,
+    clear_index_markers,
+    index_marker_error,
     mark_index_invalid,
 )
 
@@ -305,7 +311,8 @@ class SigMFRecording:
             sample_shards: Optional shard shape for the sample array when
                 creating a new recording.
             sample_compressor: Optional compressor for the sample array when
-                creating a new recording.
+                creating a new recording. Accepted forms follow
+                :meth:`SigMFZarrStore.create_array`.
             sample_checksum: Optional chunk-level checksum for the sample
                 array. Defaults to `crc32c`.
 
@@ -1520,6 +1527,26 @@ class SigMFRecording:
         return ReadOnlyArray(self._samples_array)
 
     @property
+    def extensions(self) -> ReadOnlyGroup:
+        """Optional extension-specific groups for this recording.
+
+        Returns:
+            Read-only recording extensions group.
+        """
+        return ReadOnlyGroup(self._extensions_group)
+
+    @property
+    def _extensions_group(self) -> Group:
+        """Writable extension group used by managed mutation paths.
+
+        This operation raises `ValueError` if `extensions` is not a group.
+
+        Returns:
+            Backing extensions group.
+        """
+        return self._required_child_group("extensions")
+
+    @property
     def _indexes_group(self) -> Group:
         """Writable index group used by managed mutation paths.
 
@@ -1823,6 +1850,55 @@ class SigMFRecording:
                 continue
             mark_index_invalid(index, f"axis {axis!r} changed")
 
+    def _validate_mutated_index(
+        self, index_name: str, index: Array[Any]
+    ) -> None:
+        """Validate and mark one successfully mutated index as current.
+
+        Args:
+            index_name: Recording-level index name.
+            index: Mutated backing Zarr array.
+
+        Raises:
+            ValueError: If the array is not one-dimensional, its axis is
+                invalid, or its length does not match the indexed axis.
+        """
+        error = self._index_structure_error(index_name, index)
+        if error is not None:
+            raise ValueError(error)
+        clear_index_markers(index)
+
+    def _index_structure_error(
+        self,
+        index_name: str,
+        index: Array[Any],
+    ) -> str | None:
+        """Return a structural error for one recording index.
+
+        Args:
+            index_name: Recording-level index name.
+            index: Backing Zarr index array.
+
+        Returns:
+            Error message, or ``None`` when the index is structurally valid.
+        """
+        if index.ndim != 1:
+            return (
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {index.shape}"
+            )
+        axis = index.attrs.get("axis")
+        if not isinstance(axis, str) or axis not in self.runtime_axes:
+            return f"Index {index_name!r} has invalid axis {axis!r}"
+        axis_length = int(self._samples_array.shape[self.axis_index(axis)])
+        index_length = int(index.shape[0])
+        if index_length != axis_length:
+            return (
+                f"Index {index_name!r} length {index_length} does not match "
+                f"axis {axis!r} length {axis_length}"
+            )
+        return None
+
     @contextmanager
     def mutate_samples(self) -> Generator[Array[Any], None, None]:
         """Provide writable sample access with conservative invalidation.
@@ -1857,6 +1933,50 @@ class SigMFRecording:
                 "set_samples() or append_samples()"
             )
 
+    @contextmanager
+    def mutate_extensions(self) -> Generator[Group, None, None]:
+        """Provide writable access to extension-owned structured data.
+
+        Internal recording and store metadata hashes are invalidated before
+        access is granted. Extension code remains responsible for preserving
+        the schema of its own arrays and groups.
+
+        Yields:
+            Writable backing extensions group.
+        """
+        with self._mutation(metadata=True):
+            yield self._extensions_group
+
+    @contextmanager
+    def mutate_index(
+        self,
+        index_name: str,
+    ) -> Generator[Array[Any], None, None]:
+        """Provide writable access to one recording-level index.
+
+        The index is marked invalid before writable access is granted. A
+        successful context exit validates its shape and alignment and marks it
+        current again. If the body raises, the index remains invalid.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        This operation raises `ValueError` if `index_name` is malformed or the
+        mutated index is structurally invalid.
+
+        Args:
+            index_name: Recording-level index name.
+
+        Yields:
+            Writable backing Zarr index array.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        self._invalidate_integrity(metadata=True)
+        mark_index_invalid(index)
+        yield index
+        # Reaching this line means the caller exited normally. Validation
+        # removes the fail-safe invalid marker only after alignment is proven.
+        self._validate_mutated_index(index_name, index)
+
     @property
     def sha512(self) -> str | None:
         """Whole-recording standard SigMF dataset digest.
@@ -1890,6 +2010,64 @@ class SigMFRecording:
         if not self.has_item_metadata:
             raise KeyError("item_metadata")
         return cast(Array[Any], self._raw_group["item_metadata"])
+
+    @property
+    def item_metadata_array(self) -> ReadOnlyArray:
+        """Encoded per-item metadata array.
+
+        This operation raises `KeyError` if no per-item metadata array is
+        present.
+
+        Returns:
+            One-dimensional variable-length UTF-8 JSON string array.
+        """
+        return ReadOnlyArray(self._item_metadata_array)
+
+    @contextmanager
+    def mutate_item_metadata(self) -> Generator[Array[Any], None, None]:
+        """Provide validated writable access to per-item metadata.
+
+        The context is intended for value updates that do not resize the array.
+        Use :meth:`set_item_metadata` or :meth:`append_samples` for length
+        changes so the item axis stays aligned.
+
+        This operation raises `KeyError` if the recording has no item metadata
+        array.
+
+        Yields:
+            Writable backing item metadata array.
+
+        Raises:
+            ValueError: If the mutation changes the array shape, or the
+                resulting entries are malformed. After a shape change, the
+                original shape is restored. Entries outside a shrunken extent
+                are lost and become empty metadata objects, and the metadata
+                hashes remain absent.
+        """
+        array = self._item_metadata_array
+        original_shape = tuple(int(size) for size in array.shape)
+        try:
+            with self._mutation(metadata=True):
+                yield array
+        finally:
+            # Restore the shape even when the caller raises. The item axis
+            # length and aligned indexes describe the original length.
+            current_shape = tuple(int(size) for size in array.shape)
+            if current_shape != original_shape:
+                array.resize(original_shape)
+                kept = min(current_shape[0], original_shape[0])
+                if kept < original_shape[0]:
+                    # Zarr may delete chunks outside the shrunken extent, and
+                    # the fill value is not JSON. Store empty bundles instead.
+                    array[kept:] = np.full(
+                        original_shape[0] - kept, "{}", dtype=object
+                    )
+        if current_shape != original_shape:
+            raise ValueError(
+                "mutate_item_metadata() cannot resize the item metadata "
+                "array. Use set_item_metadata() or append_samples()"
+            )
+        self._validate_item_metadata_array()
 
     @property
     def global_metadata(self) -> JSONObject:
@@ -2204,6 +2382,151 @@ class SigMFRecording:
         array[:] = encoded
         return array
 
+    def set_item_metadata(
+        self,
+        values: Sequence[JSONObject | None],
+        *,
+        overwrite: bool = False,
+    ) -> ReadOnlyArray:
+        """Create or replace metadata bundles aligned with the item axis.
+
+        Args:
+            values: One metadata bundle per batch item. `None` represents no
+                item-specific overrides.
+            overwrite: Whether to replace an existing metadata array.
+
+        Returns:
+            Encoded `item_metadata` Zarr array.
+
+        Raises:
+            ValueError: If the recording is unbatched, the value count does not
+                match the item count, or a bundle is invalid.
+        """
+        if not self.batched:
+            raise ValueError(
+                "item_metadata is only supported for batched recordings"
+            )
+        if len(values) != len(self):
+            raise ValueError(
+                f"Expected metadata for {len(self)} items, got {len(values)}"
+            )
+        encoded = np.asarray(
+            type(self)._encode_item_metadata(values),
+            dtype=object,
+        )
+        array = self._create_item_metadata_array(
+            encoded,
+            overwrite=overwrite,
+        )
+        return ReadOnlyArray(array)
+
+    def set_item_metadata_entry(
+        self,
+        item_index: int | np.integer[Any],
+        value: JSONObject | None,
+    ) -> None:
+        """Set one validated per-item metadata bundle.
+
+        An absent metadata array is created with empty bundles for every other
+        item.
+
+        This operation raises `IndexError` if the item index is out of range.
+
+        This operation raises `TypeError` if the item index is not an integer
+        or is Boolean.
+
+        Args:
+            item_index: Item-axis index. Negative indexes and NumPy integers
+                are supported.
+            value: Metadata bundle or `None` for an empty bundle.
+
+        Raises:
+            ValueError: If the recording is unbatched or the bundle is invalid.
+        """
+        if not self.batched:
+            raise ValueError(
+                "item_metadata is only supported for batched recordings"
+            )
+        normalized_index = self._item_position(item_index)
+        encoded = type(self)._encode_item_metadata_entry(
+            value,
+            item_index=normalized_index,
+        )
+        if not self.has_item_metadata:
+            entries = np.full(len(self), "{}", dtype=object)
+            entries[normalized_index] = encoded
+            self._create_item_metadata_array(entries, overwrite=False)
+            return
+        self._invalidate_integrity(metadata=True)
+        self._item_metadata_array[normalized_index] = encoded
+
+    def set_item_metadata_slice(
+        self,
+        selection: slice,
+        values: Sequence[JSONObject | None],
+    ) -> None:
+        """Set a contiguous slice of validated item metadata bundles.
+
+        An absent metadata array is created with empty bundles outside the
+        selected range.
+
+        Args:
+            selection: Contiguous item-axis slice with step 1.
+            values: One metadata bundle for each selected item.
+
+        Raises:
+            TypeError: If the selection is not a slice or has non-integer
+                bounds.
+            ValueError: If the recording is unbatched, the slice is not
+                contiguous, the value count is wrong, or a bundle is invalid.
+        """
+        if not self.batched:
+            raise ValueError(
+                "item_metadata is only supported for batched recordings"
+            )
+        # Untyped callers can pass any value.
+        if not isinstance(selection, slice):
+            raise TypeError("Item metadata selection must be a slice")
+        start, stop, step = selection.indices(len(self))
+        if step != 1:
+            raise ValueError("item metadata slices must use a step of 1")
+        item_indexes = range(start, stop)
+        if len(values) != len(item_indexes):
+            raise ValueError(
+                f"Expected metadata for {len(item_indexes)} selected items, "
+                f"got {len(values)}"
+            )
+        encoded = np.asarray(
+            [
+                type(self)._encode_item_metadata_entry(
+                    value,
+                    item_index=item_index,
+                )
+                for item_index, value in zip(
+                    item_indexes,
+                    values,
+                    strict=True,
+                )
+            ],
+            dtype=object,
+        )
+        if not len(encoded):
+            return
+        normalized_selection = slice(start, stop)
+        if not self.has_item_metadata:
+            entries = np.full(len(self), "{}", dtype=object)
+            entries[normalized_selection] = encoded
+            self._create_item_metadata_array(entries, overwrite=False)
+            return
+        self._invalidate_integrity(metadata=True)
+        self._item_metadata_array[normalized_selection] = encoded
+
+    def clear_item_metadata(self) -> None:
+        """Remove optional per-item metadata from this recording."""
+        self._invalidate_integrity(metadata=True)
+        if self.has_item_metadata:
+            del self._raw_group["item_metadata"]
+
     def _item_position(self, item_index: object) -> int:
         """Check and normalize one item-axis position before any access.
 
@@ -2255,6 +2578,28 @@ class SigMFRecording:
             self._item_metadata_array[normalized_index],
             item_index=normalized_index,
         )
+
+    def resolved_item_metadata(self, item_index: int) -> JSONObject:
+        """Resolve shared recording metadata for one batch item.
+
+        Item `global` fields shallowly override shared global fields. Item
+        captures and annotations are appended to their shared counterparts.
+
+        Args:
+            item_index: Item-axis index.
+
+        Returns:
+            Object containing resolved `global`, `captures`, and `annotations`.
+        """
+        entry = self.get_item_metadata(item_index)
+        item_global = cast(JSONObject, entry.get("global", {}))
+        item_captures = cast(list[JSONObject], entry.get("captures", []))
+        item_annotations = cast(list[JSONObject], entry.get("annotations", []))
+        return {
+            "global": {**self.global_metadata, **item_global},
+            "captures": [*self.captures, *item_captures],
+            "annotations": [*self.annotations, *item_annotations],
+        }
 
     def channel_metadata(
         self, channel_index: int | np.integer[Any]
@@ -2310,6 +2655,36 @@ class SigMFRecording:
         if position < 0 or position >= self.num_channels:
             raise IndexError(channel_index)
         return cast(Group, self._channels_group[str(position)])
+
+    def set_channel_metadata(
+        self,
+        channel_index: int | np.integer[Any],
+        metadata: JSONObject,
+    ) -> None:
+        """Replace metadata for one explicit sample channel.
+
+        This operation raises `TypeError` if the channel index is Boolean or
+        not an integer.
+
+        This operation raises `ValueError` if the recording has no channel axis
+        or metadata is not JSON serializable.
+
+        This operation raises `IndexError` if the channel index is out of
+        range.
+
+        Args:
+            channel_index: Zero-based channel index.
+            metadata: JSON-compatible channel metadata object.
+        """
+        channel = self._channel_group(channel_index)
+        copied = json_object(
+            dict(metadata),
+            name=f"channel {channel_index} metadata",
+        )
+        self._invalidate_integrity(metadata=True)
+        # One write replaces every attribute, so a failure cannot leave the
+        # channel with only some of its old or new attributes.
+        channel.attrs.put(cast(dict[str, Any], copied))
 
     def _append_capture(
         self,
@@ -2611,7 +2986,223 @@ class SigMFRecording:
             f"  global_keys={sorted(self.global_metadata.keys())},",
             f"  num_captures={len(self.captures)},",
             f"  num_annotations={len(self.annotations)},",
+            f"  extensions={sorted(self.extensions.group_keys())},",
             f"  indexes={index_names},",
             ")",
         ]
         return "\n".join(lines)
+
+    def _create_array(
+        self,
+        group: Group,
+        name: str,
+        data: npt.ArrayLike,
+        *,
+        overwrite: bool,
+        chunks: tuple[int, ...] | None = None,
+        shards: ShardsLike | None = None,
+        compressors: CompressorsLike = "auto",
+        compressor: CompressorLike = "auto",
+        serializer: SerializerLike = "auto",
+    ) -> Array[Any]:
+        """Create one managed array, optionally at a nested path.
+
+        This operation raises `ValueError` if `name` is malformed, `data` has a
+        structured or void dtype, the target exists and `overwrite` is false,
+        `overwrite` targets a group, or an encoding option is not available in
+        the store's format.
+
+        Args:
+            group: Parent group in which to create the array.
+            name: Array name or nested relative path under `group`.
+            data: Array-like values used to initialize the new array.
+            overwrite: Whether an existing array may be replaced.
+            chunks: Optional chunk shape.
+            shards: Optional shard shape passed through to Zarr.
+            compressors: Optional compressors configuration.
+            compressor: Optional single-compressor configuration.
+            serializer: Optional serializer configuration.
+
+        Returns:
+            Created Zarr array.
+        """
+        _check_array_target(group, name, kind="Array", overwrite=overwrite)
+        chunks = _python_dimensions(chunks)
+        shards = _python_dimensions(shards)
+        values = np.asarray(data)
+        # Reject the dtype and encoding options before invalidating any hash.
+        _check_array_dtype(values.dtype)
+        self._store._resolve_encoding(
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )
+        self._invalidate_integrity(metadata=True)
+        return self._store.create_array(
+            group,
+            name,
+            values,
+            overwrite=overwrite,
+            chunks=chunks,
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )
+
+    def add_extension_array(
+        self,
+        name: str,
+        data: npt.ArrayLike,
+        *,
+        overwrite: bool = False,
+        chunks: tuple[int, ...] | None = None,
+        shards: ShardsLike | None = None,
+        compressors: CompressorsLike = "auto",
+        compressor: CompressorLike = "auto",
+        serializer: SerializerLike = "auto",
+    ) -> ReadOnlyArray:
+        """Create an extension-owned array with integrity invalidation.
+
+        The array may have any rank, including zero. Compressors follow the
+        rules of :meth:`SigMFZarrStore.create_array`.
+
+        This operation raises `ValueError` if `name` is empty, starts or ends
+        with `/`, or has an empty, `.`, or `..` segment, `data` has a
+        structured or void dtype, the target exists and `overwrite` is false,
+        `overwrite` targets a group, or an encoding option is not available in
+        the store's format.
+
+        Args:
+            name: Array name or nested relative path under `extensions/`.
+            data: Array-like values used to initialize the new array.
+            overwrite: Whether an existing array may be replaced.
+            chunks: Optional chunk shape. When omitted, a one-dimensional array
+                uses chunks of at most 4096 values, and an array of any other
+                rank uses Zarr's automatic chunk shape.
+            shards: Optional Zarr format 3 shard shape.
+            compressors: Optional compressor or compressor pipeline. Zarr
+                format 2 accepts at most one compressor.
+            compressor: Optional single compressor. Specify at most one of
+                `compressors` and `compressor`.
+            serializer: Optional Zarr format 3 serializer.
+
+        Returns:
+            Read-only view of the created array.
+        """
+        _check_array_target(
+            self._extensions_group,
+            name,
+            kind="Extension array",
+            overwrite=overwrite,
+        )
+        array = self._create_array(
+            self._extensions_group,
+            name,
+            data,
+            overwrite=overwrite,
+            chunks=chunks,
+            shards=shards,
+            compressors=compressors,
+            compressor=compressor,
+            serializer=serializer,
+        )
+        return ReadOnlyArray(array)
+
+    def add_index(
+        self,
+        index_name: str,
+        values: npt.ArrayLike,
+        *,
+        axis: str,
+        field: str,
+        kind: str = "metadata",
+        unit: str | None = None,
+        labels: list[JSONValue] | tuple[JSONValue, ...] | None = None,
+        overwrite: bool = False,
+        chunks: tuple[int] | None = None,
+    ) -> ReadOnlyArray:
+        """Create or replace one recording-level metadata index.
+
+        Index arrays are dense one-dimensional metadata arrays aligned with one
+        runtime sample axis such as `item`, `time`, or `channel`.
+
+        Args:
+            index_name: Index array name.
+            values: One-dimensional index values.
+            axis: Runtime sample axis indexed by the values.
+            field: Metadata field represented by the index.
+            kind: Index kind. Defaults to `metadata`.
+            unit: Optional value unit.
+            labels: Optional labels or lookup values for integer indexes.
+            overwrite: Whether an existing index may be replaced.
+            chunks: Optional chunk shape.
+
+        Returns:
+            Created index array.
+
+        Raises:
+            ValueError: If values are not one-dimensional, the axis is not
+                present, or the index length does not match the axis length.
+        """
+        value_array = np.asarray(values)
+        if value_array.ndim != 1:
+            raise ValueError(
+                f"Index {index_name!r} must be one-dimensional, got "
+                f"shape {value_array.shape}"
+            )
+        axis_length = int(self.samples.shape[self.axis_index(axis)])
+        if len(value_array) != axis_length:
+            raise ValueError(
+                f"Index {index_name!r} length {len(value_array)} does not "
+                f"match axis {axis!r} length {axis_length}"
+            )
+
+        index = self._create_array(
+            self._indexes_group,
+            index_name,
+            value_array,
+            overwrite=overwrite,
+            chunks=(
+                chunks or self._store.default_index_chunks(len(value_array))
+            ),
+        )
+        attrs: JSONObject = {
+            "axis": axis,
+            "field": field,
+            "kind": kind,
+        }
+        if unit is not None:
+            attrs["unit"] = unit
+        if labels is not None:
+            attrs["labels"] = list(labels)
+        index.attrs.update(attrs)
+        return ReadOnlyArray(index)
+
+    def index(self, index_name: str) -> ReadOnlyArray:
+        """Return one recording-level metadata index.
+
+        This operation raises `KeyError` if no index array has this name.
+
+        Args:
+            index_name: Index array name.
+
+        Returns:
+            Read-only recording-level index array.
+
+        Raises:
+            ValueError: If `index_name` is malformed, or the index is
+                structurally invalid or was invalidated by an axis mutation.
+        """
+        index = _require_array(self._indexes_group, index_name, kind="Index")
+        marker_error = index_marker_error(index_name, index.attrs)
+        if marker_error is not None:
+            raise ValueError(
+                f"{marker_error}. Repair it with mutate_index() or replace "
+                "it with add_index()"
+            )
+        error = self._index_structure_error(index_name, index)
+        if error is not None:
+            raise ValueError(error)
+        return ReadOnlyArray(index)
