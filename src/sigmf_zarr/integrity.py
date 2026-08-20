@@ -31,6 +31,9 @@ VARIABLE_LENGTH_ITEMSIZE = 16
 STRING_DTYPE = "string"
 """Hash descriptor for arrays of variable-length UTF-8 strings."""
 
+METADATA_DOMAIN = b"sigmf-zarr-metadata-v1\0"
+"""Domain separator for recording and collection metadata hashes."""
+
 
 def canonical_json_bytes(value: object) -> bytes:
     """Encode a JSON-compatible value in the format's canonical form.
@@ -321,47 +324,13 @@ def calculate_array_sha512(
     return digest.hexdigest()
 
 
-def calculate_group_metadata_sha512(group: Group) -> str:
-    """Hash the canonical logical metadata represented by a Zarr group.
-
-    Array descriptors, attributes, and array values are included.
-
-    Args:
-        group: Zarr group to hash.
-
-    Returns:
-        Lowercase SHA-512 hexadecimal digest.
-    """
-    payload = _group_metadata_payload(group)
-    digest = hashlib.sha512()
-    digest.update(b"sigmf-zarr-metadata-v1\0")
-    digest.update(canonical_json_bytes(payload))
-    return digest.hexdigest()
-
-
-__all__ = [
-    "ARRAY_SLAB_BYTES",
-    "INTEGRITY_ATTR",
-    "INTEGRITY_VERSION",
-    "STRING_DTYPE",
-    "VARIABLE_LENGTH_ITEMSIZE",
-    "array_slab_length",
-    "calculate_array_sha512",
-    "calculate_group_metadata_sha512",
-    "canonical_json_bytes",
-]
-
-
-def _group_metadata_payload(
+def group_metadata_payload(
     group: Group,
-    *,
-    prefix: str = "",
 ) -> dict[str, object]:
     """Build a canonical logical metadata payload for a Zarr group.
 
     Args:
         group: Group to describe.
-        prefix: Relative path used during recursion.
 
     Returns:
         JSON-compatible metadata payload.
@@ -388,13 +357,56 @@ def _group_metadata_payload(
     for name in sorted(group.group_keys()):
         child = group[name]
         assert isinstance(child, Group)
-        child_prefix = f"{prefix}/{name}" if prefix else name
-        groups[name] = _group_metadata_payload(
-            child,
-            prefix=child_prefix,
-        )
+        groups[name] = group_metadata_payload(child)
     return {
         "arrays": arrays,
         "attrs": attrs,
         "groups": groups,
     }
+
+
+def calculate_group_metadata_sha512(group: Group) -> str:
+    """Hash the canonical logical metadata represented by a Zarr group.
+
+    Array descriptors, attributes, and array values are included.
+
+    Args:
+        group: Zarr group to hash.
+
+    Returns:
+        Lowercase SHA-512 hexadecimal digest.
+    """
+    payload = group_metadata_payload(group)
+    return calculate_payload_sha512(payload, domain=METADATA_DOMAIN)
+
+
+def calculate_payload_sha512(payload: object, *, domain: bytes) -> str:
+    """Hash a canonical JSON payload under a domain separator.
+
+    Args:
+        payload: JSON-compatible payload.
+        domain: Prefix identifying the payload kind.
+
+    Returns:
+        Lowercase SHA-512 hexadecimal digest.
+    """
+    digest = hashlib.sha512()
+    digest.update(domain)
+    digest.update(canonical_json_bytes(payload))
+    return digest.hexdigest()
+
+
+__all__ = [
+    "ARRAY_SLAB_BYTES",
+    "INTEGRITY_ATTR",
+    "INTEGRITY_VERSION",
+    "METADATA_DOMAIN",
+    "STRING_DTYPE",
+    "VARIABLE_LENGTH_ITEMSIZE",
+    "array_slab_length",
+    "calculate_array_sha512",
+    "calculate_group_metadata_sha512",
+    "calculate_payload_sha512",
+    "canonical_json_bytes",
+    "group_metadata_payload",
+]
