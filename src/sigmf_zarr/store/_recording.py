@@ -1,0 +1,1461 @@
+"""Zarr-backed SigMF-Zarr recording implementation."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+
+import numpy as np
+import numpy.typing as npt
+from numcodecs import CRC32C as NumcodecsCRC32C
+from numcodecs import Blosc as NumcodecsBlosc
+from numcodecs import GZip as NumcodecsGZip
+from numcodecs import Zstd as NumcodecsZstd
+from numcodecs.abc import Codec as NumcodecsCodec
+from zarr.abc.codec import BytesBytesCodec
+from zarr.codecs import (
+    BloscCodec,
+    Crc32cCodec,
+    GzipCodec,
+    ZstdCodec,
+)
+from zarr.core.array import (
+    Array,
+    CompressorLike,
+    CompressorsLike,
+    ShardsLike,
+)
+from zarr.core.group import Group
+
+from sigmf_zarr._consolidated import without_consolidated_metadata
+from sigmf_zarr._dtype import (
+    has_complex_iq_planes,
+    is_integer_scalar,
+    is_logical_sample_dtype,
+    is_numeric_sample_dtype,
+    logical_sample_dtype,
+)
+from sigmf_zarr.json import (
+    JSONObject,
+    JSONValue,
+    json_object,
+    json_object_list,
+)
+from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
+from sigmf_zarr.store._common import (
+    DEFAULT_SAMPLE_CHUNK_BYTES,
+    ChecksumName,
+    ZarrFormat,
+    _python_dimensions,
+    _validate_resource_name,
+)
+
+if TYPE_CHECKING:
+    from sigmf_zarr.store._container import SigMFZarrStore
+
+
+_NAME_PREVIEW_LENGTH = 8
+"""Greatest number of names that an error message lists."""
+
+
+def _name_preview(names: Sequence[str]) -> str:
+    """Format a list of names for an error message, truncating long lists.
+
+    Args:
+        names: Names in display order.
+
+    Returns:
+        Bracketed name list, followed by the number of omitted names.
+    """
+    shown = ", ".join(repr(name) for name in names[:_NAME_PREVIEW_LENGTH])
+    omitted = len(names) - _NAME_PREVIEW_LENGTH
+    return f"[{shown}]" + (f" and {omitted} more" if omitted > 0 else "")
+
+
+def _is_channel_group_name(name: str, count: int) -> bool:
+    """Return whether a name is the canonical decimal of a channel index.
+
+    Args:
+        name: Child group name below `channels/`.
+        count: Number of declared channels.
+
+    Returns:
+        True for a name such as `3` that names a channel below `count`.
+    """
+    return (
+        name.isascii()
+        and name.isdecimal()
+        and len(name) <= len(str(count))
+        and (name == "0" or not name.startswith("0"))
+        and int(name) < count
+    )
+
+
+class SigMFRecording:
+    """Thin wrapper around one SigMF-Zarr recording stored in Zarr.
+
+    This class models the per-recording part of the container. The core SigMF
+    mapping is kept on the recording group itself:
+
+    - The `samples` array stores the recording's sample tensor.
+    - The `channels/` group stores metadata for each explicit sample channel.
+    - The optional `item_metadata` array stores JSON bundles aligned with batch
+      items.
+    - The recording attributes `global`, `captures`, and `annotations` mirror
+      the standard SigMF metadata objects.
+
+    SigMF extension declarations and namespaced extension metadata live in the
+    recording's `global` metadata object. Dense metadata arrays aligned with
+    runtime sample axes live under `indexes/`, while extension-owned Zarr
+    arrays may still live under `extensions/` when an extension needs
+    structured data outside the generic index model. Sample chunks use CRC32C
+    integrity checks by default.
+
+    In this schema, a recording may store either one unbatched sample array or
+    a homogeneous batch of equal-shaped samples with shared recording metadata.
+    That is close to SigMF's recording concept, but adapted for Zarr-backed
+    tensor storage and contiguous loading.
+    """
+
+    _store: SigMFZarrStore
+    """Parent SigMF-Zarr store containing this recording."""
+
+    _recording_name: str
+    """Recording identifier relative to the store's `recordings/` group."""
+
+    ZARR_EXTENSION_NAMESPACE: ClassVar[str] = "sigmf-zarr"
+    """Namespace used for SigMF-Zarr metadata extension fields."""
+
+    ZARR_EXTENSION_VERSION: ClassVar[str] = "0.1.0"
+    """Version of the SigMF-Zarr metadata extension schema."""
+
+    def __init__(
+        self,
+        store: SigMFZarrStore,
+        recording_name: str,
+        *,
+        create: bool = False,
+        overwrite: bool = False,
+        batched: bool = False,
+        sample_dtype: npt.DTypeLike = np.float32,
+        sample_shape: tuple[int, ...] | None = None,
+        sample_axes: tuple[str, ...] | None = None,
+        global_metadata: JSONObject | None = None,
+        captures: list[JSONObject] | None = None,
+        annotations: list[JSONObject] | None = None,
+        channel_metadata: Sequence[JSONObject] | None = None,
+        sample_chunks: tuple[int, ...] | None = None,
+        sample_shards: ShardsLike | None = None,
+        sample_compressor: CompressorLike = "auto",
+        sample_checksum: ChecksumName | None = "crc32c",
+    ) -> None:
+        """Open an existing recording or create a new one.
+
+        Use :meth:`SigMFRecordings.open` and :meth:`SigMFRecordings.create`
+        rather than calling the constructor directly. Without `create`, the
+        recording must exist and the creation arguments are ignored.
+
+        This operation raises `KeyError` if `create` is false and the recording
+        does not exist.
+
+        Args:
+            store: Parent SigMF-Zarr store containing the recording.
+            recording_name: Recording identifier under `recordings/`.
+            create: Whether to create the recording instead of opening it.
+            overwrite: Whether creation may replace an existing recording.
+            batched: Whether the `samples` array includes a leading batch axis
+                of homogeneous samples.
+            sample_dtype: Element dtype for the sample array when creating a
+                new recording: a Boolean, integer, floating-point, or complex
+                dtype. A big-endian dtype is stored and recorded in
+                little-endian byte order.
+            sample_shape: Per-sample tensor shape when creating a new
+                recording. When `batched` is true, this excludes the leading
+                batch axis. Otherwise, it is the full sample array shape.
+            sample_axes: Optional axis names for `sample_shape`. When omitted,
+                axes are inferred from the shape.
+            global_metadata: SigMF-like global metadata to store on a newly
+                created recording.
+            captures: SigMF-like captures metadata to store on a newly created
+                recording.
+            annotations: SigMF-like annotations metadata to store on a newly
+                created recording.
+            channel_metadata: Optional metadata object for each declared
+                channel in a newly created recording.
+            sample_chunks: Optional chunk shape for the sample array when
+                creating a new recording.
+            sample_shards: Optional shard shape for the sample array when
+                creating a new recording.
+            sample_compressor: Optional compressor for the sample array when
+                creating a new recording.
+            sample_checksum: Optional chunk-level checksum for the sample
+                array. Defaults to `crc32c`.
+
+        Raises:
+            ValueError: If `overwrite` is requested without `create`, the
+                recording exists and `overwrite` is false, or creation lacks a
+                valid `sample_shape`.
+        """
+        if overwrite and not create:
+            raise ValueError("overwrite requires create=True")
+        _validate_resource_name(recording_name, kind="Recording")
+        self._store = store
+        self._recording_name = recording_name
+        if create:
+            sample_shape = _python_dimensions(sample_shape)
+            sample_chunks = _python_dimensions(sample_chunks)
+            sample_shards = _python_dimensions(sample_shards)
+        self._ensure_exists(
+            create=create,
+            overwrite=overwrite,
+            batched=batched,
+            sample_dtype=sample_dtype,
+            sample_shape=sample_shape,
+            sample_axes=sample_axes,
+            global_metadata=global_metadata,
+            captures=captures,
+            annotations=annotations,
+            channel_metadata=channel_metadata,
+            sample_chunks=sample_chunks,
+            sample_shards=sample_shards,
+            sample_compressor=sample_compressor,
+            sample_checksum=sample_checksum,
+        )
+        self._validate_metadata_attrs()
+        self._validate_sample_array_shape()
+        self._validate_channel_metadata_groups()
+        self._validate_sample_checksum()
+
+    def _validate_metadata_attrs(self) -> None:
+        """Validate recording JSON attributes and stored dtype metadata.
+
+        Raises:
+            ValueError: If metadata is malformed, the declared dtype is not
+                numeric, is not the canonical NumPy dtype string, is
+                big-endian, or does not describe the samples array, or a
+                complex dtype is declared with an `iq` axis.
+        """
+        global_metadata = json_object(
+            self._raw_group.attrs.get("global", {}),
+            name=f"recording {self.name!r} global metadata",
+        )
+        declarations = json_object_list(
+            global_metadata.get("core:extensions", []), name="core:extensions"
+        )
+        managed = [
+            entry
+            for entry in declarations
+            if entry.get("name") == self.ZARR_EXTENSION_NAMESPACE
+        ]
+        if (
+            len(managed) != 1
+            or managed[0].get("version") != self.ZARR_EXTENSION_VERSION
+            or managed[0].get("optional") is not True
+        ):
+            raise ValueError(
+                f"Recording {self.name!r} core:extensions must declare "
+                f"one optional {self.ZARR_EXTENSION_NAMESPACE!r} extension "
+                f"with version {self.ZARR_EXTENSION_VERSION!r}"
+            )
+        json_object_list(
+            self._raw_group.attrs.get("captures", []),
+            name=f"recording {self.name!r} captures",
+        )
+        json_object_list(
+            self._raw_group.attrs.get("annotations", []),
+            name=f"recording {self.name!r} annotations",
+        )
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:dtype"
+        declared_dtype = global_metadata.get(field)
+        if not isinstance(declared_dtype, str):
+            raise ValueError(
+                f"Recording {self.name!r} is missing required {field!r} "
+                "metadata"
+            )
+        try:
+            normalized_dtype = np.dtype(declared_dtype).str
+        except TypeError as exc:
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r}: "
+                f"{declared_dtype!r}"
+            ) from exc
+        if not is_numeric_sample_dtype(declared_dtype):
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                "is not a Boolean, integer, floating-point, or complex dtype"
+            )
+        if not is_logical_sample_dtype(declared_dtype):
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                "must use little-endian byte order"
+            )
+        # Other spellings, such as `float32` or `=f4`, would change the
+        # metadata hash for identical content and need NumPy to interpret.
+        if normalized_dtype != declared_dtype:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                f"is not the canonical dtype string {normalized_dtype!r}"
+            )
+        actual_dtype = np.dtype(cast(Any, self._samples_array.dtype)).str
+        if normalized_dtype != actual_dtype:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared_dtype!r} "
+                f"does not match samples dtype {actual_dtype!r}"
+            )
+        type(self)._check_complex_axes(
+            np.dtype(declared_dtype), self._stored_sample_axes()
+        )
+
+    @staticmethod
+    def _check_complex_axes(
+        sample_dtype: np.dtype[Any], sample_axes: Sequence[str]
+    ) -> None:
+        """Reject a complex sample dtype combined with an `iq` axis.
+
+        Each element of a complex dtype holds one I/Q pair, so an `iq` axis
+        would give a second, contradictory place for the components.
+
+        Args:
+            sample_dtype: Sample element dtype.
+            sample_axes: Sample axis names.
+
+        Raises:
+            ValueError: If `sample_dtype` is complex and `sample_axes` contains
+                `iq`.
+        """
+        if has_complex_iq_planes(sample_dtype, sample_axes):
+            raise ValueError(
+                f"A complex sample dtype {sample_dtype.str!r} holds I and Q "
+                "in each element, so the sample axes must not contain an "
+                f"'iq' axis, got {tuple(sample_axes)!r}"
+            )
+
+    def _ensure_exists(
+        self,
+        *,
+        create: bool,
+        overwrite: bool,
+        batched: bool,
+        sample_dtype: npt.DTypeLike,
+        sample_shape: tuple[int, ...] | None,
+        sample_axes: tuple[str, ...] | None,
+        global_metadata: JSONObject | None,
+        captures: list[JSONObject] | None,
+        annotations: list[JSONObject] | None,
+        channel_metadata: Sequence[JSONObject] | None,
+        sample_chunks: tuple[int, ...] | None,
+        sample_shards: ShardsLike | None,
+        sample_compressor: CompressorLike,
+        sample_checksum: ChecksumName | None,
+    ) -> None:
+        """Create the backing recording group or require that it exists.
+
+        Args:
+            create: Whether to create the recording instead of opening it.
+            overwrite: Whether creation may replace an existing recording.
+            batched: Whether the sample array includes a batch axis.
+            sample_dtype: Element dtype for a new sample array.
+            sample_shape: Per-sample shape for a new sample array.
+            sample_axes: Optional axis names for a new sample array.
+            global_metadata: SigMF-like global metadata for a new recording.
+            captures: Capture metadata for a new recording.
+            annotations: Annotation metadata for a new recording.
+            channel_metadata: Optional metadata for each channel.
+            sample_chunks: Optional sample chunk shape.
+            sample_shards: Optional sample shard shape.
+            sample_compressor: Optional sample compressor.
+            sample_checksum: Optional chunk-level sample checksum.
+
+        Raises:
+            KeyError: If `create` is false and the recording does not exist.
+            ValueError: If the recording exists and `overwrite` is false, or
+                creation lacks a valid `sample_shape`.
+        """
+        exists = self.name in self._store._recordings_group
+        if not create:
+            if not exists:
+                raise KeyError(self.name)
+            return
+        if exists and not overwrite:
+            raise ValueError(
+                f"Recording {self.name!r} already exists. Pass "
+                "overwrite=True to replace it"
+            )
+        self._store._invalidate_metadata_integrity()
+        if exists:
+            del self._store._recordings_group[self.name]
+        self._create_group(
+            batched=batched,
+            sample_dtype=sample_dtype,
+            sample_shape=sample_shape,
+            sample_axes=sample_axes,
+            global_metadata=global_metadata,
+            captures=captures,
+            annotations=annotations,
+            channel_metadata=channel_metadata,
+            sample_chunks=sample_chunks,
+            sample_shards=sample_shards,
+            sample_compressor=sample_compressor,
+            sample_checksum=sample_checksum,
+        )
+
+    def _create_group(
+        self,
+        *,
+        batched: bool,
+        sample_dtype: npt.DTypeLike,
+        sample_shape: tuple[int, ...] | None,
+        sample_axes: tuple[str, ...] | None,
+        global_metadata: JSONObject | None,
+        captures: list[JSONObject] | None,
+        annotations: list[JSONObject] | None,
+        channel_metadata: Sequence[JSONObject] | None,
+        sample_chunks: tuple[int, ...] | None,
+        sample_shards: ShardsLike | None,
+        sample_compressor: CompressorLike,
+        sample_checksum: ChecksumName | None,
+    ) -> None:
+        """Create the Zarr group and arrays for a new recording.
+
+        Args:
+            batched: Whether the sample array includes a batch axis.
+            sample_dtype: Element dtype for the sample array.
+            sample_shape: Per-sample shape for the sample array.
+            sample_axes: Optional axis names for the sample array.
+            global_metadata: SigMF-like global metadata.
+            captures: Capture metadata.
+            annotations: Annotation metadata.
+            channel_metadata: Optional metadata for each channel.
+            sample_chunks: Optional sample chunk shape.
+            sample_shards: Optional sample shard shape.
+            sample_compressor: Optional sample compressor.
+            sample_checksum: Optional chunk-level sample checksum.
+
+        Raises:
+            ValueError: If `sample_shape` is empty or contains non-positive
+                dimensions, `sample_dtype` is not a Boolean, integer,
+                floating-point, or complex dtype, or a complex `sample_dtype`
+                is combined with an `iq` axis.
+        """
+        if not sample_shape:
+            raise ValueError("sample_shape must not be empty when creating")
+        # Both Zarr formats store and record the same little-endian dtype, so
+        # recording metadata does not depend on the source byte order.
+        sample_dtype = logical_sample_dtype(sample_dtype)
+        if not is_numeric_sample_dtype(sample_dtype):
+            raise ValueError(
+                "sample_dtype must be a Boolean, integer, floating-point, or "
+                f"complex dtype, got {sample_dtype.str!r}"
+            )
+        if any(dim <= 0 for dim in sample_shape):
+            raise ValueError(
+                f"sample_shape dimensions must be positive, got {sample_shape}"
+            )
+        if sample_checksum not in {None, "crc32c"}:
+            raise ValueError(
+                f"Unsupported sample checksum {sample_checksum!r}"
+            )
+        if self._store.zarr_format == 2 and sample_shards is not None:
+            raise ValueError(
+                "Sample sharding requires Zarr format 3. Omit sample_shards "
+                "or create a Zarr format 3 store"
+            )
+        sample_compressor_v2 = (
+            type(self)._sample_compressor_v2(sample_compressor)
+            if self._store.zarr_format == 2
+            else None
+        )
+        sample_compressors_v3 = (
+            type(self)._sample_compressors(
+                sample_compressor,
+                sample_checksum=sample_checksum,
+            )
+            if self._store.zarr_format == 3
+            else None
+        )
+
+        normalized_axes = type(self)._normalize_sample_axes(
+            sample_shape,
+            sample_axes=sample_axes,
+        )
+        type(self)._check_complex_axes(sample_dtype, normalized_axes)
+        normalized_channels = type(self)._normalize_channel_metadata(
+            sample_shape,
+            sample_axes=normalized_axes,
+            channel_metadata=channel_metadata,
+        )
+        group = self._store._recordings_group.create_group(self.name)
+        chunk_shape = sample_chunks or type(self)._default_creation_chunks(
+            sample_dtype,
+            sample_shape,
+            sample_axes=normalized_axes,
+            batched=batched,
+            sample_shards=sample_shards,
+        )
+        array_shape = (0, *sample_shape) if batched else sample_shape
+        if self._store.zarr_format == 2:
+            group.create_array(
+                "samples",
+                shape=array_shape,
+                dtype=sample_dtype,
+                chunks=chunk_shape,
+                compressor=sample_compressor_v2,
+                filters=(
+                    [NumcodecsCRC32C()]
+                    if sample_checksum == "crc32c"
+                    else None
+                ),
+            )
+        else:
+            group.create_array(
+                "samples",
+                shape=array_shape,
+                dtype=sample_dtype,
+                chunks=chunk_shape,
+                shards=sample_shards,
+                compressors=sample_compressors_v3,
+            )
+        group.create_group("extensions")
+        group.create_group("indexes")
+        channels = group.create_group("channels")
+        for channel_index, metadata in enumerate(normalized_channels):
+            channel = channels.create_group(str(channel_index))
+            channel.attrs.update(metadata)
+        recording_global = self._normalize_global_metadata(
+            global_metadata,
+            sample_dtype=cast(Array[Any], group["samples"]).dtype,
+            sample_shape=sample_shape,
+            sample_axes=normalized_axes,
+            sample_checksum=sample_checksum,
+        )
+        group.attrs.update(
+            {
+                "global": recording_global,
+                "captures": json_object_list(captures or [], name="captures"),
+                "annotations": json_object_list(
+                    annotations or [], name="annotations"
+                ),
+            }
+        )
+
+    @staticmethod
+    def _largest_divisor_at_most(value: int, limit: int) -> int:
+        """Return the largest divisor of a positive integer within a limit.
+
+        Args:
+            value: Positive integer to divide.
+            limit: Positive upper bound.
+
+        Returns:
+            Largest `d <= limit` such that `value % d == 0`.
+        """
+        # The requested chunk length bounds the useful divisors. A search to
+        # the square root of an arbitrary shard extent can take unbounded time
+        # before Zarr validates the proposed layout.
+        root = math.isqrt(value)
+        if limit <= root:
+            for divisor in range(limit, 0, -1):
+                if value % divisor == 0:
+                    return divisor
+        best = 1
+        for small in range(1, root + 1):
+            if value % small == 0:
+                for divisor in (small, value // small):
+                    if best < divisor <= limit:
+                        best = divisor
+        return best
+
+    @classmethod
+    def _default_creation_chunks(
+        cls,
+        sample_dtype: npt.DTypeLike,
+        sample_shape: tuple[int, ...],
+        *,
+        sample_axes: tuple[str, ...],
+        batched: bool,
+        sample_shards: ShardsLike | None,
+    ) -> tuple[int, ...]:
+        """Choose chunks for a new recording whose final length is unknown.
+
+        Chunks keep complete items, or complete I/Q and channel planes, and
+        span about `DEFAULT_SAMPLE_CHUNK_BYTES` along the growth axis. Unlike
+        import chunks, they are not limited by the initial length, because
+        appends extend that axis. With an explicit shard shape, the chunk
+        length is the largest divisor of the shard length within that size, so
+        every shard holds whole chunks.
+
+        Args:
+            sample_dtype: Sample array dtype.
+            sample_shape: Per-item shape, or the complete unbatched shape.
+            sample_axes: Validated axis names for `sample_shape`.
+            batched: Whether the sample array has a leading item axis.
+            sample_shards: Optional sample shard shape.
+
+        Returns:
+            Logical chunk shape for the complete sample array.
+        """
+        itemsize = np.dtype(sample_dtype).itemsize
+        if batched:
+            growth_axis = 0
+            chunks = [1, *sample_shape]
+            position_elements = math.prod(sample_shape)
+        else:
+            growth_axis = sample_axes.index("time")
+            chunks = list(sample_shape)
+            position_elements = math.prod(
+                size
+                for axis, size in enumerate(sample_shape)
+                if axis != growth_axis
+            )
+        length = max(
+            1, DEFAULT_SAMPLE_CHUNK_BYTES // (itemsize * position_elements)
+        )
+        # Zarr accepts a shard shape as a sequence or as the "shape" entry of a
+        # mapping. Each regular form gets the same divisor rule.
+        shard_shape: object = (
+            sample_shards.get("shape")
+            if isinstance(sample_shards, Mapping)
+            else sample_shards
+        )
+        if (
+            isinstance(shard_shape, Sequence)
+            and not isinstance(shard_shape, str)
+            and len(shard_shape) == len(chunks)
+            and all(
+                is_integer_scalar(size) and size > 0 for size in shard_shape
+            )
+        ):
+            length = cls._largest_divisor_at_most(
+                int(shard_shape[growth_axis]), length
+            )
+        chunks[growth_axis] = length
+        return tuple(chunks)
+
+    @classmethod
+    def _sample_compressors(
+        cls,
+        sample_compressor: CompressorLike,
+        *,
+        sample_checksum: ChecksumName | None,
+    ) -> CompressorsLike:
+        """Build the sample array byte-to-byte codec pipeline.
+
+        Args:
+            sample_compressor: Requested sample compressor.
+            sample_checksum: Requested chunk-level checksum.
+
+        Returns:
+            Zarr compressors configuration with the checksum last.
+
+        Raises:
+            ValueError: If the checksum name is unsupported or the compressor
+                cannot be represented in Zarr format 3.
+        """
+        if sample_checksum not in {None, "crc32c"}:
+            raise ValueError(
+                f"Unsupported sample checksum {sample_checksum!r}"
+            )
+
+        if sample_compressor == "auto":
+            if sample_checksum is None:
+                return "auto"
+            codecs: list[object] = [ZstdCodec()]
+        elif sample_compressor is None:
+            codecs = []
+        else:
+            codecs = [cls._compressor_v3(sample_compressor)]
+
+        if sample_checksum == "crc32c":
+            # Checksums protect compressed bytes and therefore terminate the
+            # format-3 byte-to-byte codec pipeline.
+            codecs.append(Crc32cCodec())
+        return cast(CompressorsLike, tuple(codecs))
+
+    @staticmethod
+    def _sample_compressor_v2(
+        sample_compressor: CompressorLike,
+    ) -> NumcodecsCodec | None | Literal["auto"]:
+        """Translate a sample compressor to a Zarr format 2 codec.
+
+        Args:
+            sample_compressor: Requested sample compressor.
+
+        Returns:
+            Equivalent numcodecs compressor for Zarr format 2.
+
+        Raises:
+            ValueError: If the compressor cannot be represented in Zarr format
+                2.
+            TypeError: If the codec rejects the supplied options.
+        """
+        if sample_compressor == "auto":
+            return NumcodecsZstd()
+        if sample_compressor is None or isinstance(
+            sample_compressor, NumcodecsCodec
+        ):
+            return sample_compressor
+        if isinstance(sample_compressor, ZstdCodec):
+            return NumcodecsZstd(
+                level=sample_compressor.level,
+                checksum=sample_compressor.checksum,
+            )
+        if isinstance(sample_compressor, GzipCodec):
+            return NumcodecsGZip(level=sample_compressor.level)
+        if isinstance(sample_compressor, BloscCodec):
+            shuffle_name = getattr(
+                sample_compressor.shuffle,
+                "value",
+                sample_compressor.shuffle,
+            )
+            shuffle = {
+                "noshuffle": NumcodecsBlosc.NOSHUFFLE,
+                "shuffle": NumcodecsBlosc.SHUFFLE,
+                "bitshuffle": NumcodecsBlosc.BITSHUFFLE,
+            }.get(str(shuffle_name))
+            if shuffle is None:
+                raise ValueError(
+                    "Unsupported Blosc shuffle setting for Zarr format 2: "
+                    f"{shuffle_name!r}"
+                )
+            cname = getattr(
+                sample_compressor.cname,
+                "value",
+                sample_compressor.cname,
+            )
+            blosc_options: dict[str, Any] = {
+                "cname": str(cname),
+                "clevel": sample_compressor.clevel,
+                "shuffle": shuffle,
+                "blocksize": sample_compressor.blocksize,
+            }
+            if sample_compressor.typesize is not None:
+                blosc_options["typesize"] = sample_compressor.typesize
+            try:
+                return NumcodecsBlosc(**blosc_options)
+            except TypeError as exc:
+                # Older numcodecs releases do not accept the Zarr 3 typesize
+                # setting. Retry only for that compatibility failure.
+                if "typesize" not in blosc_options or "typesize" not in str(
+                    exc
+                ):
+                    raise
+                del blosc_options["typesize"]
+                return NumcodecsBlosc(**blosc_options)
+        raise ValueError(
+            "Compressor cannot be represented in Zarr format 2: "
+            f"{sample_compressor!r}. Use 'auto', None, a numcodecs codec, "
+            "or a zarr.codecs BloscCodec, ZstdCodec, or GzipCodec"
+        )
+
+    @staticmethod
+    def _compressor_v3(compressor: object) -> object:
+        """Translate one compressor to a Zarr format 3 codec.
+
+        Args:
+            compressor: Requested compressor other than `"auto"` or `None`.
+
+        Returns:
+            Zarr format 3 bytes-to-bytes codec or codec mapping.
+
+        Raises:
+            ValueError: If the compressor cannot be represented in Zarr format
+                3.
+        """
+        if isinstance(compressor, BytesBytesCodec | Mapping):
+            # Zarr validates codec mappings when it creates the array.
+            return compressor
+        if isinstance(compressor, NumcodecsBlosc):
+            config = compressor.get_config()
+            shuffles: dict[int, str | None] = {
+                NumcodecsBlosc.NOSHUFFLE: "noshuffle",
+                NumcodecsBlosc.SHUFFLE: "shuffle",
+                NumcodecsBlosc.BITSHUFFLE: "bitshuffle",
+                # Zarr format 3 chooses the shuffle from the array dtype when
+                # it is unset, as numcodecs does for automatic shuffle.
+                NumcodecsBlosc.AUTOSHUFFLE: None,
+            }
+            if config["shuffle"] not in shuffles:
+                raise ValueError(
+                    "Unsupported Blosc shuffle setting for Zarr format 3: "
+                    f"{config['shuffle']!r}"
+                )
+            return BloscCodec(
+                cname=config["cname"],
+                clevel=config["clevel"],
+                shuffle=cast(Any, shuffles[config["shuffle"]]),
+                blocksize=config["blocksize"],
+            )
+        if isinstance(compressor, NumcodecsZstd):
+            config = compressor.get_config()
+            return ZstdCodec(
+                level=config["level"],
+                checksum=bool(config.get("checksum", False)),
+            )
+        if isinstance(compressor, NumcodecsGZip):
+            return GzipCodec(level=compressor.get_config()["level"])
+        raise ValueError(
+            "Compressor cannot be represented in Zarr format 3: "
+            f"{compressor!r}. Use 'auto', None, a Zarr format 3 "
+            "bytes-to-bytes codec or codec mapping, or a numcodecs Blosc, "
+            "Zstd, or GZip codec"
+        )
+
+    @classmethod
+    def _normalize_channel_metadata(
+        cls,
+        sample_shape: tuple[int, ...],
+        *,
+        sample_axes: tuple[str, ...],
+        channel_metadata: Sequence[JSONObject] | None,
+    ) -> tuple[JSONObject, ...]:
+        """Validate metadata supplied for an explicit channel axis.
+
+        Args:
+            sample_shape: Logical sample tensor shape.
+            sample_axes: Validated logical sample axes.
+            channel_metadata: Optional metadata object for each channel.
+
+        Returns:
+            One copied metadata object per explicit channel.
+
+        Raises:
+            ValueError: If metadata is supplied without a channel axis, has the
+                wrong length, or is not JSON serializable.
+        """
+        if "channel" not in sample_axes:
+            if channel_metadata is not None:
+                raise ValueError(
+                    "channel_metadata requires a declared 'channel' axis"
+                )
+            return ()
+
+        num_channels = sample_shape[sample_axes.index("channel")]
+        if channel_metadata is None:
+            return tuple({} for _ in range(num_channels))
+        if len(channel_metadata) != num_channels:
+            raise ValueError(
+                f"Expected metadata for {num_channels} channels, got "
+                f"{len(channel_metadata)}"
+            )
+
+        normalized: list[JSONObject] = []
+        for channel_index, metadata in enumerate(channel_metadata):
+            normalized.append(
+                json_object(
+                    dict(metadata),
+                    name=f"channel {channel_index} metadata",
+                )
+            )
+        return tuple(normalized)
+
+    @classmethod
+    def _zarr_extension_declaration(cls) -> JSONObject:
+        """Return the SigMF extension declaration for SigMF-Zarr.
+
+        Returns:
+            SigMF extension declaration object.
+        """
+        return {
+            "name": cls.ZARR_EXTENSION_NAMESPACE,
+            "version": cls.ZARR_EXTENSION_VERSION,
+            "optional": True,
+        }
+
+    @classmethod
+    def _normalize_extension_declarations(
+        cls, declarations: object
+    ) -> list[JSONObject]:
+        """Preserve other declarations and maintain the storage extension.
+
+        This operation raises `ValueError` if declarations are not a list of
+        finite JSON objects.
+
+        Args:
+            declarations: Caller-supplied extension declarations.
+
+        Returns:
+            Declarations with one canonical SigMF-Zarr entry.
+        """
+        extensions = json_object_list(declarations, name="core:extensions")
+        result = [
+            entry
+            for entry in extensions
+            if entry.get("name") != cls.ZARR_EXTENSION_NAMESPACE
+        ]
+        result.append(cls._zarr_extension_declaration())
+        return result
+
+    @classmethod
+    def _normalize_global_metadata(
+        cls,
+        global_metadata: JSONObject | None,
+        *,
+        sample_dtype: npt.DTypeLike,
+        sample_shape: tuple[int, ...],
+        sample_axes: tuple[str, ...] | None,
+        sample_checksum: ChecksumName | None,
+    ) -> JSONObject:
+        """Merge SigMF-Zarr extension metadata into `global`.
+
+        Args:
+            global_metadata: Optional source global metadata.
+            sample_dtype: Element dtype for the sample array.
+            sample_shape: Per-sample shape for the sample array.
+            sample_axes: Optional axis names for the sample array.
+            sample_checksum: Optional chunk-level sample checksum.
+
+        Returns:
+            Global metadata with SigMF-Zarr extension fields present.
+        """
+        normalized_axes = cls._normalize_sample_axes(
+            sample_shape,
+            sample_axes=sample_axes,
+        )
+        extension_field = "core:extensions"
+        zarr_prefix = f"{cls.ZARR_EXTENSION_NAMESPACE}:"
+        source_metadata = json_object(
+            global_metadata or {}, name="global metadata"
+        )
+        # Replace any prior SigMF-Zarr declaration and storage fields as one
+        # unit so caller-supplied values cannot contradict the array layout.
+        normalized = {
+            key: value
+            for key, value in source_metadata.items()
+            if key != extension_field and not key.startswith(zarr_prefix)
+        }
+        declared_extensions = cls._normalize_extension_declarations(
+            source_metadata.get(extension_field, [])
+        )
+        normalized[extension_field] = cast(JSONValue, declared_extensions)
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:dtype"] = np.dtype(
+            sample_dtype
+        ).str
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
+            int(dim) for dim in sample_shape
+        ]
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:sample-axes"] = list(
+            normalized_axes
+        )
+        num_channels = (
+            sample_shape[normalized_axes.index("channel")]
+            if "channel" in normalized_axes
+            else 1
+        )
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:num-channels"] = int(
+            num_channels
+        )
+        normalized[f"{cls.ZARR_EXTENSION_NAMESPACE}:checksum"] = (
+            sample_checksum
+        )
+        return normalized
+
+    @classmethod
+    def _default_sample_axes(
+        cls,
+        sample_shape: tuple[int, ...],
+    ) -> tuple[str, ...]:
+        """Infer a default axis order for a logical sample shape.
+
+        Args:
+            sample_shape: Logical sample shape.
+
+        Returns:
+            Inferred sample-axis names.
+
+        Raises:
+            ValueError: If the shape cannot be mapped to default axes.
+        """
+        if len(sample_shape) == 1:
+            return ("time",)
+        if len(sample_shape) == 2:
+            if sample_shape[0] == 2:
+                return ("iq", "time")
+            if sample_shape[1] == 2:
+                return ("time", "iq")
+            return ("channel", "time")
+        if len(sample_shape) == 3:
+            if sample_shape[1] == 2:
+                return ("channel", "iq", "time")
+            if sample_shape[0] == 2:
+                return ("iq", "channel", "time")
+            if sample_shape[2] == 2:
+                return ("time", "channel", "iq")
+        raise ValueError(
+            f"sample_axes must be provided for sample_shape {sample_shape!r}"
+        )
+
+    @classmethod
+    def _normalize_sample_axes(
+        cls,
+        sample_shape: tuple[int, ...],
+        *,
+        sample_axes: tuple[str, ...] | None,
+    ) -> tuple[str, ...]:
+        """Validate and normalize sample-axis metadata.
+
+        Args:
+            sample_shape: Logical sample shape.
+            sample_axes: Optional axis names for the sample shape.
+
+        Returns:
+            Normalized axis-name tuple.
+
+        Raises:
+            ValueError: If axis metadata is missing, ambiguous, or invalid.
+        """
+        axes = (
+            cls._default_sample_axes(sample_shape)
+            if sample_axes is None
+            else tuple(sample_axes)
+        )
+        if len(axes) != len(sample_shape):
+            raise ValueError(
+                "sample_axes must have the same length as sample_shape: "
+                f"got {axes!r} for {sample_shape!r}"
+            )
+        if len(set(axes)) != len(axes):
+            raise ValueError(
+                f"sample_axes must not contain duplicates: {axes!r}"
+            )
+        if "item" in axes:
+            raise ValueError(
+                "sample_axes must not contain reserved axis 'item'"
+            )
+        if axes.count("time") != 1:
+            raise ValueError(
+                "sample_axes must contain exactly one 'time' axis"
+            )
+        if axes.count("iq") > 1:
+            raise ValueError("sample_axes may contain at most one 'iq' axis")
+        if axes.count("channel") > 1:
+            raise ValueError(
+                "sample_axes may contain at most one 'channel' axis"
+            )
+        if "iq" in axes:
+            iq_axis = axes.index("iq")
+            if sample_shape[iq_axis] != 2:
+                raise ValueError(
+                    "The 'iq' axis must have length 2, got "
+                    f"{sample_shape[iq_axis]}"
+                )
+        return axes
+
+    def _stored_sample_shape(self) -> tuple[int, ...]:
+        """Return the stored logical sample shape metadata.
+
+        Returns:
+            Logical sample shape stored in global metadata.
+
+        Raises:
+            ValueError: If the metadata is missing or malformed.
+        """
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"
+        value = self.global_metadata.get(field)
+        if not isinstance(value, list):
+            raise ValueError(
+                f"Recording {self.name!r} is missing required {field!r} "
+                "metadata"
+            )
+
+        sample_shape: list[int] = []
+        for dim in value:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError(
+                    f"Recording {self.name!r} has invalid {field!r} "
+                    f"metadata: {value!r}"
+                )
+            sample_shape.append(dim)
+        return tuple(sample_shape)
+
+    def _stored_sample_axes(self) -> tuple[str, ...]:
+        """Return the stored logical sample-axis metadata.
+
+        Returns:
+            Logical sample-axis names stored in global metadata.
+
+        Raises:
+            ValueError: If the metadata is missing or malformed.
+        """
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:sample-axes"
+        value = self.global_metadata.get(field)
+        if not isinstance(value, list):
+            raise ValueError(
+                f"Recording {self.name!r} is missing required {field!r} "
+                "metadata"
+            )
+        if not all(isinstance(axis, str) for axis in value):
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r} metadata: "
+                f"{value!r}"
+            )
+        return tuple(cast(list[str], value))
+
+    def _validate_sample_array_shape(self) -> None:
+        """Validate that sample rank agrees with stored sample shape.
+
+        Raises:
+            ValueError: If the sample array rank is inconsistent with
+                `sigmf-zarr:sample-shape` or `sigmf-zarr:sample-axes`.
+        """
+        sample_shape = self._stored_sample_shape()
+        _ = self.sample_axes
+        actual_shape = (
+            tuple(int(dim) for dim in self.samples.shape[1:])
+            if self.batched
+            else tuple(int(dim) for dim in self.samples.shape)
+        )
+        if actual_shape != sample_shape:
+            raise ValueError(
+                f"Recording {self.name!r} sample array shape {actual_shape!r} "
+                "is inconsistent with stored "
+                f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape "
+                f"{sample_shape!r}"
+            )
+
+    def _validate_channel_metadata_groups(self) -> None:
+        """Validate channel count metadata and channel subgroups.
+
+        Raises:
+            ValueError: If the stored channel count or subgroup names do not
+                match the declared sample axes.
+        """
+        if "channels" not in self._raw_group.group_keys():
+            raise ValueError(
+                f"Recording {self.name!r} is missing required 'channels' group"
+            )
+
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:num-channels"
+        declared = self.global_metadata.get(field)
+        if (
+            isinstance(declared, bool)
+            or not isinstance(declared, int)
+            or declared <= 0
+        ):
+            raise ValueError(
+                f"Recording {self.name!r} has invalid {field!r} metadata: "
+                f"{declared!r}"
+            )
+        if declared != self.num_channels:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared} does "
+                f"not match channel axis length {self.num_channels}"
+            )
+
+        # The declared count can be far larger than the store, so the names are
+        # compared without building the expected set.
+        expected = self.num_channels if "channel" in self.sample_axes else 0
+        actual_groups = sorted(self._channels_group.group_keys())
+        if len(actual_groups) != expected or not all(
+            _is_channel_group_name(name, expected) for name in actual_groups
+        ):
+            expected_text = (
+                f"channels '0' to {str(expected - 1)!r}"
+                if expected
+                else "no channel groups"
+            )
+            raise ValueError(
+                f"Recording {self.name!r} channel groups "
+                f"{_name_preview(actual_groups)} do not match {expected_text}"
+            )
+
+    @classmethod
+    def _codecs_have_crc32c(cls, codecs: Sequence[object]) -> bool:
+        """Return whether a codec pipeline protects sample chunks with CRC32C.
+
+        Args:
+            codecs: Top-level Zarr codec sequence.
+
+        Returns:
+            True if CRC32C appears directly or inside a sharding codec's inner
+            chunk codec sequence.
+        """
+        for codec in codecs:
+            if isinstance(codec, Crc32cCodec):
+                return True
+            nested = getattr(codec, "codecs", None)
+            if isinstance(nested, tuple | list) and cls._codecs_have_crc32c(
+                nested
+            ):
+                return True
+        return False
+
+    def _validate_sample_checksum(self) -> None:
+        """Validate checksum metadata against the sample codec pipeline.
+
+        Raises:
+            ValueError: If checksum metadata is invalid or disagrees with the
+                sample array codecs.
+        """
+        field = f"{self.ZARR_EXTENSION_NAMESPACE}:checksum"
+        declared = self.global_metadata.get(field)
+        if declared is not None and declared != "crc32c":
+            raise ValueError(
+                f"Recording {self.name!r} has unsupported {field!r} "
+                f"metadata: {declared!r}"
+            )
+        if self._store.zarr_format == 2:
+            filters = cast(
+                Sequence[object],
+                getattr(self.samples.metadata, "filters", ()) or (),
+            )
+            has_crc32c = any(
+                isinstance(codec, NumcodecsCRC32C) for codec in filters
+            )
+        else:
+            codecs = cast(
+                Sequence[object],
+                getattr(self.samples.metadata, "codecs", ()),
+            )
+            has_crc32c = type(self)._codecs_have_crc32c(codecs)
+        actual: ChecksumName | None = "crc32c" if has_crc32c else None
+        if declared != actual:
+            raise ValueError(
+                f"Recording {self.name!r} {field!r} value {declared!r} "
+                f"does not match sample codec checksum {actual!r}"
+            )
+
+    def __enter__(self) -> SigMFRecording:
+        """Enter a recording context manager.
+
+        Returns:
+            This recording wrapper.
+        """
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """Exit a recording context manager.
+
+        Args:
+            exc_type: Exception type, if an exception was raised.
+            exc: Exception instance, if an exception was raised.
+            tb: Traceback object, if an exception was raised.
+        """
+        return None
+
+    def __len__(self) -> int:
+        """Return the number of batch items or one unbatched recording.
+
+        Returns:
+            Number of logical items in the recording.
+        """
+        return int(self.samples.shape[0]) if self.batched else 1
+
+    def __repr__(self) -> str:
+        """Return a concise debug representation.
+
+        Returns:
+            Debug representation string.
+        """
+        return (
+            f"{type(self).__name__}("
+            f"name={self.name!r}, "
+            f"item_count={len(self)}, "
+            f"sample_count={self.sample_count}, "
+            f"sample_shape={self.sample_shape}, "
+            f"sample_dtype={self.sample_dtype!r})"
+        )
+
+    @property
+    def name(self) -> str:
+        """Recording identifier relative to the `recordings/` group.
+
+        Returns:
+            Recording name.
+        """
+        return self._recording_name
+
+    @property
+    def _raw_group(self) -> Group:
+        """Writable recording group used by managed implementation code.
+
+        Returns:
+            Backing Zarr group.
+        """
+        return without_consolidated_metadata(
+            cast(Group, self._store._recordings_group[self._recording_name])
+        )
+
+    @property
+    def group(self) -> ReadOnlyGroup:
+        """Read-only recording group under the parent store.
+
+        Returns:
+            Read-only Zarr group view for the recording.
+        """
+        return ReadOnlyGroup(self._raw_group)
+
+    @property
+    def _samples_array(self) -> Array[Any]:
+        """Writable sample array used by managed mutation paths.
+
+        Returns:
+            Backing Zarr sample array.
+        """
+        return cast(Array[Any], self._raw_group["samples"])
+
+    @property
+    def samples(self) -> ReadOnlyArray:
+        """Chunked sample array for the recording.
+
+        Returns:
+            Read-only Zarr sample array view.
+        """
+        return ReadOnlyArray(self._samples_array)
+
+    @property
+    def _channels_group(self) -> Group:
+        """Writable channel group used by managed implementation code.
+
+        Returns:
+            Backing channels group.
+        """
+        return without_consolidated_metadata(
+            cast(Group, self._raw_group["channels"])
+        )
+
+    @property
+    def sample_shape(self) -> tuple[int, ...]:
+        """Per-sample tensor shape.
+
+        This is the stored logical sample shape. When the recording is batched,
+        it excludes the leading batch axis.
+
+        Returns:
+            Per-sample tensor shape.
+        """
+        return self._stored_sample_shape()
+
+    @property
+    def sample_axes(self) -> tuple[str, ...]:
+        """Axis names for one logical sample item.
+
+        This operation raises `ValueError` if the stored axis metadata is
+        invalid.
+
+        Returns:
+            Sample-axis names corresponding to `sample_shape`.
+        """
+        return type(self)._normalize_sample_axes(
+            self.sample_shape,
+            sample_axes=self._stored_sample_axes(),
+        )
+
+    @property
+    def runtime_axes(self) -> tuple[str, ...]:
+        """Axis names for the actual sample array.
+
+        Returns:
+            Runtime axis names, including leading `item` for batched
+            recordings.
+        """
+        if self.batched:
+            return ("item", *self.sample_axes)
+        return self.sample_axes
+
+    def axis_index(self, axis_name: str) -> int:
+        """Return the runtime index for a named sample axis.
+
+        Args:
+            axis_name: Axis name to locate.
+
+        Returns:
+            Axis index in the actual `samples` array.
+
+        Raises:
+            ValueError: If the axis is not present.
+        """
+        try:
+            return self.runtime_axes.index(axis_name)
+        except ValueError as exc:
+            raise ValueError(
+                f"Recording {self.name!r} has no axis {axis_name!r}"
+            ) from exc
+
+    @property
+    def sample_count(self) -> int:
+        """Number of samples along the SigMF time axis.
+
+        Returns:
+            Size of the `time` axis in the actual sample array.
+        """
+        return int(self.samples.shape[self.axis_index("time")])
+
+    @property
+    def num_channels(self) -> int:
+        """Number of simultaneous sample channels.
+
+        Returns:
+            Explicit channel-axis length, or one when no channel axis is
+            declared.
+        """
+        if "channel" not in self.sample_axes:
+            return 1
+        return int(self.samples.shape[self.axis_index("channel")])
+
+    @property
+    def batched(self) -> bool:
+        """Whether the stored sample array includes a batch axis.
+
+        Returns:
+            True when the sample array has a leading batch axis.
+
+        Raises:
+            ValueError: If the sample array rank is inconsistent with
+                `sigmf-zarr:sample-shape`.
+        """
+        stored_sample_shape = self._stored_sample_shape()
+        sample_ndim = len(self.samples.shape)
+        sample_shape_ndim = len(stored_sample_shape)
+
+        if sample_ndim == sample_shape_ndim:
+            return False
+        if sample_ndim == sample_shape_ndim + 1:
+            return True
+        raise ValueError(
+            f"Recording {self.name!r} sample array rank {sample_ndim} "
+            "is inconsistent with stored "
+            f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape "
+            f"{stored_sample_shape!r}"
+        )
+
+    @property
+    def sample_dtype(self) -> str:
+        """Element dtype of the sample array.
+
+        Returns:
+            Sample array dtype string.
+        """
+        return str(self.samples.dtype)
+
+    @property
+    def zarr_format(self) -> ZarrFormat:
+        """Physical Zarr format used by the parent store.
+
+        Returns:
+            Zarr format number, either 2 or 3.
+        """
+        return self._store.zarr_format
+
+    @property
+    def sample_checksum(self) -> ChecksumName | None:
+        """Chunk-level checksum protecting the sample array.
+
+        Returns:
+            Checksum name, or `None` when checksums are disabled.
+        """
+        return cast(
+            ChecksumName | None,
+            self.global_metadata.get(
+                f"{self.ZARR_EXTENSION_NAMESPACE}:checksum"
+            ),
+        )
+
+    @property
+    def global_metadata(self) -> JSONObject:
+        """SigMF-like global metadata object for the recording.
+
+        Returns:
+            Recording global metadata.
+        """
+        return cast(JSONObject, self._raw_group.attrs.get("global", {}))

@@ -74,7 +74,196 @@ The Python implementation uses zarr-python 3.2 or newer for both. Zarr format 2
 compatibility does not require or support the older zarr-python 2.x runtime.
 
 The logical groups, arrays, attributes, and SigMF-Zarr metadata fields are the
-same in both formats.
+same in both formats. Their physical array encodings differ:
+
+- Zarr format 3 uses serializers and codec pipelines.
+- Zarr format 2 uses numcodecs filters and a single compressor.
+- Array sharding is available only in Zarr format 3. Writers must reject shard
+  settings when creating a Zarr format 2 store.
+
+A recording created through the Python API without explicit chunks uses logical
+chunks of approximately 1 MiB along its growth axis: `item` for a batched
+recording and `time` otherwise. Each chunk holds complete items, or complete
+I/Q and channel planes. The chunk length does not depend on the initial
+recording length, because appends extend that axis. With an explicit shard
+shape, the chunk length is the largest divisor of the shard length that does
+not exceed that size, so every shard holds whole chunks.
+
+## Recording layout
+
+Each recording lives at `recordings/<recording_name>/`:
+
+```text
+recordings/<recording_name>/
+|-- samples
+|-- channels/
+|-- extensions/
+`-- indexes/
+```
+
+The recording group stores core metadata as Zarr group attributes:
+
+- The `global` attribute contains the SigMF-like global metadata object.
+- The `captures` attribute contains a list of SigMF-like capture metadata
+  objects.
+- The `annotations` attribute contains a list of SigMF-like annotation metadata
+  objects.
+
+The `channels/`, `extensions/`, and `indexes/` groups are required, even when
+they are empty. The `samples` array stores the recording's sample tensor. The
+`extensions/` group is reserved for extension-owned data that does not fit the
+generic index model. The `indexes/` group stores dense metadata arrays aligned
+with sample axes. The `channels/` group stores per-channel metadata when the
+sample tensor declares a `channel` axis.
+
+## SigMF-Zarr metadata extension
+
+The normative namespace definition is
+[`sigmf-zarr.sigmf-ext.md`](sigmf-zarr.sigmf-ext.md). This chapter specifies
+the larger Zarr container model around those SigMF metadata fields.
+
+The `global`, `captures`, and `annotations` attributes must satisfy the SigMF
+core schema for every field that they contain. In particular, `core:datatype`,
+`core:version`, `core:sample_rate`, `core:sha512`, `core:sample_start`, and
+`core:sample_count` must have the types and forms that the schema defines, and
+captures and annotations must be sorted by `core:sample_start`. A recording may
+omit `core:datatype` until export.
+
+SigMF-Zarr-specific recording metadata is represented as a SigMF extension in
+the recording `global` object. A recording must declare exactly one
+`sigmf-zarr` extension in `global["core:extensions"]`, with the version and
+optional flag shown here:
+
+```json
+{
+  "name": "sigmf-zarr",
+  "version": "0.1.0",
+  "optional": true
+}
+```
+
+The extension defines these `global` fields. Every field is required:
+
+`sigmf-zarr:dtype`
+: NumPy dtype string for the element type stored in `samples`, such as
+  `<f4`. The dtype must be a Boolean, signed integer, unsigned integer,
+  floating-point, or complex type, which are the NumPy kinds `b`, `i`, `u`,
+  `f`, and `c`. Text, byte-string, date-time, time-delta, object, void, and
+  structured dtypes are not sample dtypes. The value must use little-endian
+  byte order (`<`), or `|` for a dtype with no byte order, such as `|i1`. The
+  value must be the canonical NumPy dtype string, which is the `str` attribute
+  of the NumPy dtype, such as `<f4`, `<c8`, or `|i1`. Other spellings of the
+  same dtype, such as `float32`, `f4`, `=f4`, or `>i1`, are not permitted,
+  because they would change the metadata hash of identical content. In Zarr
+  format 2, where the array dtype carries a byte order, the `samples` array
+  dtype must equal this value. Writers convert big-endian sample values to
+  little-endian byte order, so one source records the same dtype and metadata
+  hashes in both Zarr formats.
+
+`sigmf-zarr:sample-shape`
+: Shape of one logical sample tensor. For an unbatched recording, this is the
+  full `samples` shape. For a homogeneous batched recording, this excludes the
+  leading runtime `item` axis. Every dimension must be positive.
+
+`sigmf-zarr:sample-axes`
+: Axis names corresponding to `sigmf-zarr:sample-shape`.
+
+`sigmf-zarr:num-channels`
+: Number of simultaneous sample channels. This is the declared `channel` axis
+  length, or `1` when no explicit channel axis exists.
+
+`sigmf-zarr:checksum`
+: Chunk-level checksum applied to sample data. Its value is `crc32c` or `null`.
+  A recording without sample checksums must declare the field with the value
+  `null` rather than omit it.
+
+These fields describe the stored `samples` array, and a writer must keep them
+consistent with it.
+
+A recording is treated as batched when
+`samples.ndim == len(sigmf-zarr:sample-shape) + 1`. The leading runtime axis is
+then named `item`.
+
+## Sample axes
+
+Sample axes make the tensor layout explicit. The stored
+`sigmf-zarr:sample-axes` list must:
+
+- Have the same length as `sigmf-zarr:sample-shape`
+- Contain no duplicate axis names
+- Contain exactly one `time` axis
+- Not contain the reserved `item` axis
+- Contain at most one `iq` axis
+- Contain at most one `channel` axis
+- Use an `iq` axis of length `2` when `iq` is present
+- Contain no `iq` axis when `sigmf-zarr:dtype` is complex
+
+Common unbatched RF layouts include:
+
+```text
+(time)
+(iq, time)
+(channel, iq, time)
+```
+
+Common homogeneous batch layouts include:
+
+```text
+(item, iq, time)
+(item, channel, iq, time)
+```
+
+In batched layouts, `item` is a runtime axis derived from the `samples` array
+shape. It is not written into `sigmf-zarr:sample-axes`.
+
+## Channel metadata
+
+The required `channels/` group is empty when no explicit `channel` axis is
+declared. When a channel axis exists, it contains exactly one numbered subgroup
+per channel:
+
+```text
+channels/
+|-- 0/
+|-- 1/
+`-- ...
+```
+
+Each subgroup's attributes form a free-form JSON metadata object for that
+channel.
+Applications should use namespaced fields for domain-specific values such as
+antenna position, polarization, receiver identity, and calibration. The group
+names must be the contiguous decimal indexes from `0` through
+`sigmf-zarr:num-channels - 1`.
+
+The `item` and `channel` axes are orthogonal. Items are independent examples.
+Channels are simultaneous receivers that share the same time axis.
+
+The implementation can infer default axes for common shapes:
+
+- Rank 1: `(time)`
+- Rank 2 with first dimension `2`: `(iq, time)`
+- Rank 2 with second dimension `2`: `(time, iq)`
+- Rank 2 otherwise: `(channel, time)`
+- Rank 3 with middle dimension `2`: `(channel, iq, time)`
+- Rank 3 with first dimension `2`: `(iq, channel, time)`
+- Rank 3 with last dimension `2`: `(time, channel, iq)`
+
+For other shapes, writers should provide `sample_axes` explicitly.
+
+## Logical integrity
+
+Sample chunks use CRC32C by default. In Zarr format 3, CRC32C is the final
+bytes-to-bytes codec for each logical chunk, after compression, so reads detect
+corruption before decompression. In Zarr format 2, CRC32C is a numcodecs filter
+applied before the single compressor and is verified after decompression. For
+sharded Zarr format 3 arrays, CRC32C is part of the inner logical-chunk codec
+pipeline. The shard index retains its own Zarr checksum independently. Zarr
+format 2 does not support sharding.
+
+Writers may disable sample checksums explicitly, in which case
+`sigmf-zarr:checksum` is `null`. Readers must verify that this metadata field
+agrees with the sample array codec pipeline.
 
 ## Collections
 
@@ -86,8 +275,9 @@ two required attributes:
   references.
 
 Each recording identifier must name a recording in the store. The Python API
-rejects creating a collection that references a missing recording. Readers
-should tolerate dangling references written by other tools.
+rejects creating a collection that references a missing recording and rejects
+removing a recording that a collection references. Readers should tolerate
+dangling references written by other tools.
 
 Collections are useful for representing relationships among recordings without
 moving or duplicating sample arrays.
