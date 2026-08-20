@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pytest
 
+from sigmf_zarr.integrity import canonical_json_bytes
 from sigmf_zarr.json import json_object, json_object_list, json_value
 
 
@@ -79,3 +81,44 @@ def test_json_object_helpers_require_objects() -> None:
         json_object_list({}, name="value")
     with pytest.raises(ValueError, match=r"value\[0\]"):
         json_object_list([1], name="value")
+
+
+@pytest.mark.parametrize(
+    ("value", "encoded"),
+    [
+        ({"b": 1, "a": 2}, b'{"a":2,"b":1}'),
+        # Code-point order places U+FF5E before U+1F600. UTF-16 order would
+        # place the surrogate pair first.
+        (
+            {"\U0001f600": 2, "\uff5e": 1},
+            '{"\uff5e":1,"\U0001f600":2}'.encode(),
+        ),
+        (
+            '"\\\b\f\n\r\t\x01/\x7fé',
+            '"\\"\\\\\\b\\f\\n\\r\\t\\u0001/\x7fé"'.encode(),
+        ),
+        ([1, 1.0, -0.0, 0.0001, 1e-05, 2.5e-07, 1e16], None),
+        ([True, False, None], b"[true,false,null]"),
+    ],
+)
+def test_canonical_json_matches_format_specification(
+    value: object, encoded: bytes | None
+) -> None:
+    """Canonical JSON must follow the rules in the format specification.
+
+    Args:
+        value: JSON value to encode.
+        encoded: Expected bytes, or None for the number vector below.
+    """
+    expected = (
+        b"[1,1.0,-0.0,0.0001,1e-05,2.5e-07,1e+16]"
+        if encoded is None
+        else encoded
+    )
+    assert canonical_json_bytes(value) == expected
+
+
+def test_canonical_json_rejects_non_finite_numbers() -> None:
+    """Non-finite numbers have no canonical encoding."""
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        canonical_json_bytes([math.inf])
