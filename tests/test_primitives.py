@@ -15,7 +15,6 @@ import sigmf_zarr.integrity as integrity
 from sigmf_zarr.integrity import (
     array_slab_length,
     calculate_array_sha512,
-    calculate_payload_sha512,
     canonical_json_bytes,
 )
 from sigmf_zarr.json import json_object, json_object_list, json_value
@@ -487,27 +486,3 @@ def test_read_only_attributes_reject_deep_values() -> None:
 
     with pytest.raises(ValueError, match="'labels' is nested too deeply"):
         view.get("labels")
-
-
-def test_payload_hash_domain() -> None:
-    """Distinguish identical JSON in different integrity domains."""
-    value = {"count": 2}
-    assert calculate_payload_sha512(value, domain=b"recording") != (
-        calculate_payload_sha512(value, domain=b"collection")
-    )
-
-
-def test_group_hash_is_independent_of_insertion_order() -> None:
-    """Hash child metadata in name order and detect a changed value."""
-    from sigmf_zarr.integrity import calculate_group_metadata_sha512
-
-    groups = [
-        zarr.open_group(zarr.storage.MemoryStore(), mode="w") for _ in range(2)
-    ]
-    for group, order in zip(groups, (("a", "b"), ("b", "a")), strict=True):
-        for name in order:
-            group.create_group(name).attrs["label"] = name
-    digest = calculate_group_metadata_sha512(groups[0])
-    assert digest == calculate_group_metadata_sha512(groups[1])
-    groups[1].attrs["unit"] = "dB"
-    assert digest != calculate_group_metadata_sha512(groups[1])

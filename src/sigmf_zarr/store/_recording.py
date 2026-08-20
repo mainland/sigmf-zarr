@@ -2641,9 +2641,7 @@ class SigMFRecording:
         """
         # A Boolean is an integer in Python, but it would silently select item
         # 0 or 1.
-        if isinstance(item_index, bool | np.bool_) or not isinstance(
-            item_index, int | np.integer
-        ):
+        if not is_integer_scalar(item_index):
             raise TypeError("Item positions must be non-Boolean integers")
         length = len(self)
         if not -length <= item_index < length:
