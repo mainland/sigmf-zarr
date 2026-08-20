@@ -85,3 +85,12 @@ def test_resource_name_is_one_child() -> None:
     _validate_resource_name("part-1", kind="recording")
     with pytest.raises(ValueError, match="single nonempty"):
         _validate_resource_name("part/1", kind="recording")
+
+
+def test_index_validity_requires_a_boolean() -> None:
+    """Reject a numeric validity marker despite equality with True."""
+    from sigmf_zarr.store._common import index_marker_error
+
+    assert index_marker_error("snr", {}) is None
+    assert index_marker_error("snr", {"sigmf-zarr:valid": True}) is None
+    assert index_marker_error("snr", {"sigmf-zarr:valid": 1}) is not None

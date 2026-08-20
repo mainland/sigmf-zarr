@@ -92,6 +92,42 @@ def has_invalid_name_character(name: str) -> bool:
     )
 
 
+INDEX_VALID_FIELD = "sigmf-zarr:valid"
+"""Index attribute that marks an index as invalid when false."""
+
+INDEX_INVALID_REASON_FIELD = "sigmf-zarr:invalid-reason"
+"""Index attribute that explains why an index is invalid."""
+
+
+def index_marker_error(name: str, attrs: Mapping[str, object]) -> str | None:
+    """Describe why the mutation markers of an index prevent its use.
+
+    Args:
+        name: Index name used in the message.
+        attrs: Index array attributes.
+
+    Returns:
+        Error message for a malformed marker or an index marked invalid, or
+        ``None`` when the index is not marked invalid.
+    """
+    valid = attrs.get(INDEX_VALID_FIELD, True)
+    # A JSON number or string is not a Boolean, even when it is truthy.
+    if not isinstance(valid, bool):
+        return (
+            f"Index {name!r} attribute {INDEX_VALID_FIELD!r} must be a "
+            f"Boolean, got {valid!r}"
+        )
+    reason = attrs.get(INDEX_INVALID_REASON_FIELD, "unknown reason")
+    if not isinstance(reason, str):
+        return (
+            f"Index {name!r} attribute {INDEX_INVALID_REASON_FIELD!r} must "
+            f"be a string, got {reason!r}"
+        )
+    if not valid:
+        return f"Index {name!r} is invalid: {reason}"
+    return None
+
+
 def _python_dimensions[T](dimensions: T) -> T:
     """Convert NumPy integers in a shape, chunk, or shard tuple to `int`.
 
