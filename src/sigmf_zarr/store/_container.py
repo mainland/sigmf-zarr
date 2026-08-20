@@ -1,0 +1,529 @@
+"""Root SigMF-Zarr store and child-container views."""
+
+from __future__ import annotations
+
+from os import PathLike, fspath
+from typing import Any, ClassVar, Literal, cast
+
+import zarr
+from zarr.core.common import AccessModeLiteral
+from zarr.core.group import Group
+from zarr.storage import StoreLike
+
+from sigmf_zarr._consolidated import (
+    open_group,
+    without_consolidated_metadata,
+)
+from sigmf_zarr.integrity import (
+    INTEGRITY_ATTR,
+)
+from sigmf_zarr.json import JSONObject
+from sigmf_zarr.readonly import ReadOnlyGroup
+from sigmf_zarr.store._common import (
+    ZarrFormat,
+)
+
+
+class SigMFZarrStore:
+    """Container for multiple SigMF-Zarr recordings and collections.
+
+    The container keeps the core SigMF concepts visible while adapting them to
+    Zarr storage:
+
+    - The `recordings/<recording_name>/samples` array stores one homogeneous
+      sample tensor per recording.
+    - The `global`, `captures`, and `annotations` attributes on
+      `recordings/<recording_name>` mirror the standard SigMF metadata objects.
+    - The `recordings/<recording_name>.attrs["global"]` attribute also carries
+      SigMF-Zarr extension declarations and namespaced metadata.
+    - The `recordings/<recording_name>/extensions/` group stores structured
+      extension-owned arrays.
+    - The `recordings/<recording_name>/indexes/` group stores dense metadata
+      indexes aligned with sample axes.
+    - The `recordings/<recording_name>/channels/` group stores channel
+      metadata.
+    - The optional `recordings/<recording_name>/item_metadata` array stores
+      per-item JSON metadata bundles.
+    - The `collections/<collection_name>` group stores relationships among
+      recordings.
+    - The `indexes/` group stores optional cross-recording indexes.
+
+    This is intentionally a minimal SigMF-to-Zarr mapping rather than a
+    byte-for-byte archive translation. Recordings remain the primary
+    organizational unit. SigMF extension metadata lives in the recording
+    `global` object, while `extensions/` and top-level recording-level and
+    top-level `indexes/` provide the main escape hatches for ML-oriented and
+    application-specific query metadata.
+    """
+
+    SCHEMA_NAME: ClassVar[str] = "sigmf-zarr"
+    """Schema identifier stored in root metadata."""
+
+    SCHEMA_VERSION: ClassVar[int] = 1
+    """Schema version stored in root metadata."""
+
+    REQUIRED_GROUPS: ClassVar[tuple[str, ...]] = (
+        "recordings",
+        "collections",
+        "indexes",
+    )
+    """Top-level groups required for a valid SigMF-Zarr store."""
+
+    _INTEGRITY_METADATA_FIELD: ClassVar[str] = "metadata_sha512"
+    """Internal integrity field containing the store metadata hash."""
+
+    _store: StoreLike | None
+    """Zarr store backend to use."""
+
+    _group: Group
+    """Opened root Zarr group backing the SigMF-Zarr store."""
+
+    _mode: AccessModeLiteral
+    """Resolved Zarr access mode used to open this store."""
+
+    def __init__(
+        self,
+        store: StoreLike | str | PathLike[str] | None = None,
+        overwrite: bool = False,
+        *,
+        mode: AccessModeLiteral | None = None,
+        storage_options: dict[str, Any] | None = None,
+        zarr_format: ZarrFormat | None = None,
+    ) -> None:
+        """Open a SigMF-Zarr store with an explicit Zarr access mode.
+
+        Prefer :meth:`open` for existing stores and :meth:`create` for new
+        stores. The constructor follows Zarr access modes. Modes `"r"` and
+        `"r+"` require an existing store. Mode `"a"` opens an existing store or
+        initializes an empty target. Modes `"w"` and `"w-"` create a store, and
+        `"w"` replaces existing content.
+
+        This operation raises `FileNotFoundError` if mode `"r"` or `"r+"` names
+        a missing target.
+
+        This operation raises `FileExistsError` if mode `"w-"` names an
+        existing target.
+
+        Args:
+            store: Optional Zarr store backend.
+            overwrite: When true, recreate the target store.
+            mode: Optional Zarr access mode. If omitted, defaults to `"w"` when
+                `overwrite` is true and `"a"` otherwise.
+            storage_options: Optional backend-specific storage options.
+            zarr_format: Physical Zarr format to create or require. When
+                omitted, existing stores are auto-detected and new stores use
+                Zarr format 3.
+
+        Raises:
+            ValueError: If an existing target is not a supported SigMF-Zarr
+                store or uses a different physical Zarr format.
+        """
+        resolved_mode: AccessModeLiteral = (
+            ("w" if overwrite else "a") if mode is None else mode
+        )
+        self._store = (
+            fspath(store) if isinstance(store, str | PathLike) else store
+        )
+        self._mode = resolved_mode
+        resolved_format = zarr_format
+        if resolved_mode not in {"w", "w-"}:
+            # Requesting a format that an existing store does not use would
+            # otherwise create a second hierarchy beside the existing one.
+            existing_format = type(self)._existing_zarr_format(
+                self._store, storage_options
+            )
+            if (
+                existing_format is not None
+                and zarr_format is not None
+                and existing_format != zarr_format
+            ):
+                raise ValueError(
+                    f"Target uses Zarr format {existing_format}, but "
+                    f"zarr_format={zarr_format} was requested"
+                )
+            resolved_format = existing_format or zarr_format
+        if resolved_mode not in {"r", "r+"} and resolved_format is None:
+            resolved_format = 3
+        # SigMF-Zarr never reads consolidated metadata, which can differ
+        # from the node metadata documents.
+        self._group = zarr.open_group(
+            self._store,
+            mode=resolved_mode,
+            storage_options=storage_options,
+            zarr_format=resolved_format,
+            use_consolidated=False,
+        )
+        self._initialize_or_validate(mode=resolved_mode)
+
+    @staticmethod
+    def _existing_zarr_format(
+        store: StoreLike | None,
+        storage_options: dict[str, Any] | None,
+    ) -> ZarrFormat | None:
+        """Detect the physical format of an existing root group.
+
+        Args:
+            store: Zarr store backend.
+            storage_options: Optional backend-specific storage options.
+
+        Returns:
+            Existing root group format, or ``None`` when no group exists.
+        """
+        if store is None:
+            return None
+        try:
+            existing = zarr.open_group(
+                store,
+                mode="r",
+                storage_options=storage_options,
+                use_consolidated=False,
+            )
+        except FileNotFoundError:
+            # Zarr's GroupNotFoundError is also a FileNotFoundError.
+            return None
+        return existing.metadata.zarr_format
+
+    @property
+    def zarr_format(self) -> ZarrFormat:
+        """Physical Zarr format used by this store.
+
+        Returns:
+            Zarr format number, either 2 or 3.
+        """
+        return self._group.metadata.zarr_format
+
+    def _refresh_root(self) -> Group:
+        """Reopen the root group to observe changes made by other handles.
+
+        Zarr caches group attributes in each handle. Integrity metadata must
+        reflect the backend, because another handle or process may have written
+        or removed the root hash.
+
+        Returns:
+            Fresh root group handle, which also replaces the cached handle.
+        """
+        self._group = open_group(
+            self._group.store_path, zarr_format=self.zarr_format
+        )
+        return self._group
+
+    @property
+    def integrity(self) -> JSONObject:
+        """SigMF-Zarr-native store integrity metadata.
+
+        Returns:
+            Integrity object containing any current store metadata hash.
+        """
+        value = self._refresh_root().attrs.get(INTEGRITY_ATTR, {})
+        return cast(JSONObject, value) if isinstance(value, dict) else {}
+
+    @property
+    def metadata_sha512(self) -> str | None:
+        """Internal hash of all logical metadata in the store.
+
+        Returns:
+            Declared metadata SHA-512 digest, or ``None`` when absent.
+        """
+        value = self.integrity.get(self._INTEGRITY_METADATA_FIELD)
+        return value if isinstance(value, str) else None
+
+    @classmethod
+    def _required_groups_present(cls, group: Group) -> bool:
+        """Return whether all required top-level groups are present.
+
+        Args:
+            group: Root Zarr group to inspect.
+
+        Returns:
+            True when all required groups are present.
+        """
+        existing_groups = set(group.group_keys())
+        return set(cls.REQUIRED_GROUPS).issubset(existing_groups)
+
+    @classmethod
+    def _has_content(cls, group: Group) -> bool:
+        """Return whether the root group already contains any content.
+
+        Args:
+            group: Root Zarr group to inspect.
+
+        Returns:
+            True when the group contains groups, arrays, or attributes.
+        """
+        return bool(
+            tuple(group.group_keys())
+            or tuple(group.array_keys())
+            or dict(group.attrs)
+        )
+
+    @classmethod
+    def _is_initialized(cls, group: Group) -> bool:
+        """Return whether a root group already looks like SigMF-Zarr.
+
+        Args:
+            group: Root Zarr group to inspect.
+
+        Returns:
+            True when the group has the SigMF-Zarr schema marker and required
+            groups.
+        """
+        schema_name = group.attrs.get("schema_name")
+        return schema_name == cls.SCHEMA_NAME and cls._required_groups_present(
+            group
+        )
+
+    @classmethod
+    def _initialize_root(cls, group: Group) -> None:
+        """Create the minimal top-level SigMF-Zarr structure.
+
+        Args:
+            group: Root Zarr group to initialize.
+        """
+        for group_name in cls.REQUIRED_GROUPS:
+            group.require_group(group_name)
+        group.attrs.update(
+            {
+                "schema_name": cls.SCHEMA_NAME,
+                "schema_version": cls.SCHEMA_VERSION,
+            }
+        )
+
+    @classmethod
+    def _validate_root(cls, group: Group) -> None:
+        """Validate that a root group contains a supported SigMF-Zarr store.
+
+        Args:
+            group: Root Zarr group to validate.
+
+        Raises:
+            ValueError: If the group is not a supported SigMF-Zarr store.
+        """
+        schema_name = group.attrs.get("schema_name")
+        schema_version = group.attrs.get("schema_version")
+
+        if schema_name != cls.SCHEMA_NAME:
+            raise ValueError(
+                "Target does not contain a SigMF-Zarr store: expected "
+                f"schema_name={cls.SCHEMA_NAME!r}, got {schema_name!r}"
+            )
+        # A Boolean or float compares equal to an integer, but neither `true`
+        # nor `1.0` is the integer `1`.
+        if (
+            type(schema_version) is not int
+            or schema_version != cls.SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "Unsupported SigMF-Zarr schema version: expected "
+                f"{cls.SCHEMA_VERSION}, got {schema_version!r}"
+            )
+        if not cls._required_groups_present(group):
+            raise ValueError(
+                "Target SigMF-Zarr store is missing one or more required "
+                f"top-level groups: {cls.REQUIRED_GROUPS!r}"
+            )
+
+    def _initialize_or_validate(self, *, mode: AccessModeLiteral) -> None:
+        """Initialize writable stores or validate existing ones.
+
+        Args:
+            mode: Resolved Zarr access mode.
+
+        Raises:
+            ValueError: If an existing target is not a valid SigMF-Zarr store.
+        """
+        # Append-style modes initialize only an empty target. Existing content
+        # without the schema marker is never adopted implicitly.
+        if mode in {"w", "w-"}:
+            type(self)._initialize_root(self._group)
+            return
+
+        if mode in {"r", "r+"}:
+            type(self)._validate_root(self._group)
+            return
+        if type(self)._is_initialized(self._group):
+            type(self)._validate_root(self._group)
+            return
+
+        if type(self)._has_content(self._group):
+            raise ValueError(
+                "Target exists but is not a valid SigMF-Zarr store. "
+                "Use mode='w' or overwrite=True to recreate it."
+            )
+
+        type(self)._initialize_root(self._group)
+
+    @property
+    def _indexes_group(self) -> Group:
+        """Writable store-wide index group used by managed mutation paths.
+
+        Returns:
+            Backing Zarr indexes group.
+        """
+        return without_consolidated_metadata(
+            cast(Group, self._group["indexes"])
+        )
+
+    @property
+    def indexes(self) -> ReadOnlyGroup:
+        """Top-level group containing store-wide index arrays.
+
+        Returns:
+            Read-only store-wide indexes group.
+        """
+        return ReadOnlyGroup(self._indexes_group)
+
+    @classmethod
+    def open(
+        cls,
+        store: StoreLike | str | PathLike[str],
+        *,
+        mode: Literal["r", "r+"] = "r",
+        storage_options: dict[str, Any] | None = None,
+        zarr_format: ZarrFormat | None = None,
+    ) -> SigMFZarrStore:
+        """Open an existing SigMF-Zarr store without creating anything.
+
+        This operation raises `FileNotFoundError` if the target does not exist.
+
+        Args:
+            store: Zarr store backend, path, or URL. A string is a URL only
+                when it starts with an explicit scheme, such as `s3://` or
+                `file://`. Any other string or path-like object names a local
+                directory.
+            mode: `"r"` for read-only access or `"r+"` for writes.
+            storage_options: Optional backend-specific storage options.
+            zarr_format: Optional physical Zarr format requirement. When
+                omitted, the existing format is auto-detected.
+
+        Returns:
+            Opened SigMF-Zarr store.
+
+        Raises:
+            ValueError: If `mode` is unsupported, or the target is not a
+                supported SigMF-Zarr store in the requested format.
+        """
+        if mode not in {"r", "r+"}:
+            raise ValueError(
+                f"SigMFZarrStore.open() mode must be 'r' or 'r+', got {mode!r}"
+            )
+        return cls(
+            store=store,
+            mode=mode,
+            storage_options=storage_options,
+            zarr_format=zarr_format,
+        )
+
+    @classmethod
+    def create(
+        cls,
+        store: StoreLike | str | PathLike[str] | None = None,
+        *,
+        overwrite: bool = False,
+        storage_options: dict[str, Any] | None = None,
+        zarr_format: ZarrFormat | None = None,
+    ) -> SigMFZarrStore:
+        """Create an empty SigMF-Zarr store.
+
+        Args:
+            store: Optional Zarr store backend, path, or URL. A string is a URL
+                only when it starts with an explicit scheme, such as `s3://` or
+                `file://`. Any other string or path-like object names a local
+                directory. When omitted, the store is held in memory.
+            overwrite: Whether to replace existing content at the target.
+            storage_options: Optional backend-specific storage options.
+            zarr_format: Physical Zarr format. Defaults to Zarr format 3.
+
+        Returns:
+            Created SigMF-Zarr store.
+
+        Raises:
+            FileExistsError: If the target already contains a Zarr hierarchy
+                and `overwrite` is false.
+        """
+        try:
+            return cls(
+                store=store,
+                mode="w" if overwrite else "w-",
+                storage_options=storage_options,
+                zarr_format=zarr_format,
+            )
+        except FileExistsError as exc:
+            raise FileExistsError(
+                "Target already contains a Zarr hierarchy. Pass "
+                "overwrite=True to replace it, or use SigMFZarrStore.open()"
+            ) from exc
+
+    def close(self) -> None:
+        """Release the backend store.
+
+        Zarr reopens local and in-memory backends on later access, so close a
+        store when it is no longer needed rather than to prevent access.
+        """
+        self._group.store.close()
+
+    def __enter__(self) -> SigMFZarrStore:
+        """Enter a store context manager.
+
+        Returns:
+            This store.
+        """
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """Close the backend store when leaving a context manager.
+
+        Args:
+            exc_type: Exception type, if an exception was raised.
+            exc: Exception instance, if an exception was raised.
+            tb: Traceback object, if an exception was raised.
+        """
+        self.close()
+
+    @property
+    def _recordings_group(self) -> Group:
+        """Top-level Zarr group containing recording subgroups.
+
+        Returns:
+            Top-level recordings group.
+        """
+        return without_consolidated_metadata(
+            cast(Group, self._group["recordings"])
+        )
+
+    @property
+    def _collections_group(self) -> Group:
+        """Top-level Zarr group containing collection subgroups.
+
+        Returns:
+            Top-level collections group.
+        """
+        return without_consolidated_metadata(
+            cast(Group, self._group["collections"])
+        )
+
+    def list_recordings(self) -> tuple[str, ...]:
+        """Return recording identifiers in sorted order.
+
+        Returns:
+            Recording names.
+        """
+        return tuple(sorted(self._recordings_group.group_keys()))
+
+    def list_collections(self) -> tuple[str, ...]:
+        """Return collection identifiers in sorted order.
+
+        Returns:
+            Collection names.
+        """
+        return tuple(sorted(self._collections_group.group_keys()))
+
+    def metadata(self) -> dict[str, Any]:
+        """Return all root attributes as a plain dictionary.
+
+        Returns:
+            Root attributes copied into a dictionary.
+        """
+        return dict(self._refresh_root().attrs)
+
+
+__all__ = ["SigMFZarrStore"]

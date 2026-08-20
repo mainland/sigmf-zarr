@@ -2,9 +2,17 @@
 
 from sigmf_zarr._version import __version__
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
+from sigmf_zarr.store import (
+    ChecksumName,
+    SigMFZarrStore,
+    ZarrFormat,
+)
 
 __all__ = [
+    "ChecksumName",
     "ReadOnlyArray",
     "ReadOnlyGroup",
+    "SigMFZarrStore",
+    "ZarrFormat",
     "__version__",
 ]
