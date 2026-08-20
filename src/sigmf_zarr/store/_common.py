@@ -106,6 +106,19 @@ INDEX_INVALID_REASON_FIELD = "sigmf-zarr:invalid-reason"
 """Index attribute that explains why an index is invalid."""
 
 
+def mark_index_invalid(
+    index: Array[Any], reason: str = "mutation did not complete"
+) -> None:
+    """Mark an index unusable until its contents have been validated.
+
+    Args:
+        index: Index to invalidate.
+        reason: Explanation for readers.
+    """
+    index.attrs[INDEX_VALID_FIELD] = False
+    index.attrs[INDEX_INVALID_REASON_FIELD] = reason
+
+
 def index_marker_error(name: str, attrs: Mapping[str, object]) -> str | None:
     """Describe why the mutation markers of an index prevent its use.
 

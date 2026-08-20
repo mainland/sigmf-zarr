@@ -96,3 +96,25 @@ def has_complex_iq_planes(
         True when complex elements occur on an explicit I/Q axis.
     """
     return "iq" in sample_axes and np.dtype(dtype).kind == "c"
+
+
+def equal_sample_values(
+    original: npt.NDArray[Any], restored: npt.NDArray[Any]
+) -> bool:
+    """Compare samples after conversion back to their original dtype.
+
+    Args:
+        original: Samples before conversion.
+        restored: Round-trip values in the same dtype.
+
+    Returns:
+        True if each real and imaginary component matches, counting two NaNs in
+        the same component as equal.
+    """
+    if np.iscomplexobj(original):
+        # Complex equal_nan comparisons can hide a changed finite component
+        # when the other component is NaN.
+        return np.array_equal(
+            original.real, restored.real, equal_nan=True
+        ) and np.array_equal(original.imag, restored.imag, equal_nan=True)
+    return np.array_equal(original, restored, equal_nan=True)

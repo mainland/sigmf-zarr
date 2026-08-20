@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -33,6 +34,7 @@ from zarr.core.group import Group
 
 from sigmf_zarr._consolidated import without_consolidated_metadata
 from sigmf_zarr._dtype import (
+    equal_sample_values,
     has_complex_iq_planes,
     is_integer_scalar,
     is_logical_sample_dtype,
@@ -60,6 +62,69 @@ from sigmf_zarr.store._common import (
 
 if TYPE_CHECKING:
     from sigmf_zarr.store._container import SigMFZarrStore
+
+
+def _exact_samples(
+    samples: npt.ArrayLike, dtype: npt.DTypeLike
+) -> npt.NDArray[Any]:
+    """Convert samples to a stored dtype only when every value is preserved.
+
+    Args:
+        samples: Numeric or Boolean sample values.
+        dtype: Stored sample dtype.
+
+    Returns:
+        Samples with the stored dtype.
+
+    Raises:
+        ValueError: If the values are not numeric, or the conversion would
+            wrap, round, saturate, or discard an imaginary component.
+    """
+    source = np.asarray(samples)
+    target = np.dtype(dtype)
+    if not is_numeric_sample_dtype(source.dtype):
+        raise ValueError(f"Samples must be numeric, got dtype {source.dtype}")
+    if source.dtype.kind in "iu" and target.kind in "iu":
+        source_limits = np.iinfo(source.dtype)
+        target_limits = np.iinfo(target)
+        # Signedness changes can wrap and still survive a round trip. Each
+        # compared bound fits the source dtype, avoiding mixed-sign promotion.
+        if (
+            target_limits.min > source_limits.min
+            and np.any(source < target_limits.min)
+        ) or (
+            target_limits.max < source_limits.max
+            and np.any(source > target_limits.max)
+        ):
+            raise ValueError(
+                f"Samples of dtype {source.dtype} cannot be stored as "
+                f"{target} "
+                "without changing their values"
+            )
+    # Widening within one kind is exact. Other casts, including integer to
+    # floating point, are checked by a round trip through the stored dtype.
+    if source.dtype.kind == target.kind and np.can_cast(
+        source.dtype, target, casting="safe"
+    ):
+        return np.asarray(source, dtype=target)
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore", np.exceptions.ComplexWarning)
+        converted = source.astype(target)
+        restored = converted.astype(source.dtype)
+    # A round trip does not detect infinity. Integer conversion maps it to an
+    # integer bound, and float16 maps a large integer bound back to it.
+    non_finite = (
+        target.kind in "biu" and not np.all(np.isfinite(source))
+    ) or (
+        target.kind in "fc"
+        and np.any(np.isfinite(source) & ~np.isfinite(converted))
+    )
+    if non_finite or not equal_sample_values(source, restored):
+        raise ValueError(
+            f"Samples of dtype {source.dtype} cannot be stored as {target} "
+            "without changing their values"
+        )
+    return converted
 
 
 def _is_channel_group_name(name: str, count: int) -> bool:
