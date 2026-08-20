@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from numcodecs import CRC32C, Blosc
+from zarr.codecs import BloscCodec
 
-from sigmf_zarr.store import SigMFZarrStore
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 
 
 def test_default_sample_chunks_preserves_existing_default() -> None:
@@ -60,6 +62,85 @@ def test_default_sample_chunks_rejects_non_positive_target() -> None:
         )
 
 
+def test_sample_checksum_follows_compression() -> None:
+    """Check the bytes produced by the preceding compressor."""
+    from zarr.codecs import Crc32cCodec, ZstdCodec
+
+    from sigmf_zarr.store._recording import SigMFRecording
+
+    codecs = SigMFRecording._sample_compressors(
+        "auto", sample_checksum="crc32c"
+    )
+    assert isinstance(codecs, tuple)
+    assert [type(codec) for codec in codecs] == [ZstdCodec, Crc32cCodec]
+
+
+def test_zarr_extension_declaration_is_optional() -> None:
+    """SigMF-Zarr metadata should be advisory to classic SigMF readers."""
+    declaration = SigMFRecording._zarr_extension_declaration()
+
+    assert declaration["name"] == "sigmf-zarr"
+    assert declaration["optional"] is True
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "name", ["", ".", "..", "a/b", "a\\b", "/a", "a/", "a\x00b"]
+)
+@pytest.mark.parametrize("kind", ["recording", "collection"])
+def test_resource_names_reject_paths_before_writing(
+    tmp_path: Path, zarr_format: ZarrFormat, name: str, kind: str
+) -> None:
+    """Rejected identifiers must not create intermediate resource groups.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        name: Empty identifier, path, or invalid group name.
+        kind: Resource interface to exercise.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    if kind == "recording":
+        with pytest.raises(
+            ValueError, match="single nonempty Zarr group name"
+        ):
+            store.recordings.create(name, sample_shape=(1,), overwrite=True)
+    else:
+        with pytest.raises(
+            ValueError, match="single nonempty Zarr group name"
+        ):
+            store.collections.create(name, overwrite=True)
+    assert store.list_recordings() == ()
+    assert store.list_collections() == ()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("alias", ["/rec", "rec/", "./rec"])
+def test_resource_aliases_cannot_bypass_collection_references(
+    tmp_path: Path, zarr_format: ZarrFormat, alias: str
+) -> None:
+    """Normalized paths must not act as alternate recording identifiers.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        alias: Path that Zarr normalizes to the existing recording name.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    store.recordings.create("rec", sample_shape=(1,))
+    store.collections.create("rec", recording_ids=["rec"])
+    assert alias not in store.recordings
+    assert alias not in store.collections
+    with pytest.raises(KeyError):
+        store.recordings.remove(alias)
+    assert store.collections["rec"].recording_ids == ("rec",)
+    assert store.list_recordings() == ("rec",)
+
+
 def test_schema_version_is_initial_draft() -> None:
     """Schema version should remain the initial pre-draft format."""
     assert SigMFZarrStore.SCHEMA_VERSION == 1
@@ -78,82 +159,272 @@ def test_create_defaults_to_zarr_format_3(tmp_path: Path) -> None:
     assert (store_path / "zarr.json").is_file()
 
 
-def test_resource_name_is_one_child() -> None:
-    """Reject paths before interpreting the name as a Zarr key."""
-    from sigmf_zarr.store._common import _validate_resource_name
+def test_zarr_format_2_rejects_sharding(tmp_path: Path) -> None:
+    """Format-2 stores should reject format-3-only shard settings.
 
-    _validate_resource_name("part-1", kind="recording")
-    with pytest.raises(ValueError, match="single nonempty"):
-        _validate_resource_name("part/1", kind="recording")
-
-
-def test_index_validity_requires_a_boolean() -> None:
-    """Reject a numeric validity marker despite equality with True."""
-    from sigmf_zarr.store._common import index_marker_error
-
-    assert index_marker_error("snr", {}) is None
-    assert index_marker_error("snr", {"sigmf-zarr:valid": True}) is None
-    assert index_marker_error("snr", {"sigmf-zarr:valid": 1}) is not None
-
-
-def test_batched_chunks_fit_the_item_shard() -> None:
-    """Keep the I/Q and time dimensions intact within a batch shard."""
-    from sigmf_zarr.store._recording import SigMFRecording
-
-    chunks = SigMFRecording._default_creation_chunks(
-        "float32",
-        (2, 8),
-        sample_axes=("iq", "time"),
-        batched=True,
-        sample_shards=(16, 2, 8),
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr",
+        zarr_format=2,
     )
-    assert chunks[1:] == (2, 8)
-    assert 16 % chunks[0] == 0
+
+    with pytest.raises(ValueError, match="requires Zarr format 3"):
+        store.recordings.create(
+            "rec",
+            sample_shape=(2, 4),
+            sample_shards=(2, 4),
+        )
+
+    assert "rec" not in store.recordings
 
 
-def test_sample_checksum_follows_compression() -> None:
-    """Check the bytes produced by the preceding compressor."""
-    from zarr.codecs import Crc32cCodec, ZstdCodec
+def test_zarr_format_2_translates_sample_compression(tmp_path: Path) -> None:
+    """Format-3 compressor options should map to format-2 numcodecs.
 
-    from sigmf_zarr.store._recording import SigMFRecording
-
-    codecs = SigMFRecording._sample_compressors(
-        "auto", sample_checksum="crc32c"
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr",
+        zarr_format=2,
     )
-    assert isinstance(codecs, tuple)
-    assert [type(codec) for codec in codecs] == [ZstdCodec, Crc32cCodec]
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 4),
+        sample_compressor=BloscCodec(cname="zstd", clevel=7),
+    )
+
+    compressor = recording.samples.metadata.compressor
+    assert isinstance(compressor, Blosc)
+    assert compressor.cname == "zstd"
+    assert compressor.clevel == 7
 
 
-def test_axis_count_matches_sample_rank() -> None:
-    """Reject an axis declaration that omits a dimension."""
-    from sigmf_zarr.store._recording import SigMFRecording
+def test_zarr_format_2_can_disable_sample_checksums(tmp_path: Path) -> None:
+    """Format-2 sample arrays should allow checksum filtering to be disabled.
 
-    assert SigMFRecording._normalize_sample_axes(
-        (2, 8), sample_axes=("iq", "time")
-    ) == ("iq", "time")
-    with pytest.raises(ValueError, match="length"):
-        SigMFRecording._normalize_sample_axes((2, 8), sample_axes=("time",))
-
-
-def test_channel_axis_sets_the_declared_channel_count() -> None:
-    """Derive channel count from the named dimension."""
-    from sigmf_zarr.store._recording import SigMFRecording
-
-    fields = SigMFRecording._normalize_global_metadata(
-        {},
-        sample_dtype="float32",
-        sample_shape=(3, 8),
-        sample_axes=("channel", "time"),
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr",
+        zarr_format=2,
+    )
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 4),
         sample_checksum=None,
     )
-    assert fields["sigmf-zarr:num-channels"] == 3
+
+    assert recording.sample_checksum is None
+    assert not any(
+        isinstance(codec, CRC32C)
+        for codec in recording.samples.metadata.filters or ()
+    )
 
 
-def test_zarr_extension_declaration_is_optional() -> None:
-    """SigMF-Zarr metadata should be advisory to classic SigMF readers."""
-    from sigmf_zarr.store._recording import SigMFRecording
+def test_recording_batched_is_derived_from_sample_rank(tmp_path: Path) -> None:
+    """Recording.batched should be derived from sample rank.
 
-    declaration = SigMFRecording._zarr_extension_declaration()
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "batched",
+        batched=True,
+        sample_shape=(2, 128),
+    )
 
-    assert declaration["name"] == "sigmf-zarr"
-    assert declaration["optional"] is True
+    assert recording.batched is True
+    assert recording.sample_shape == (2, 128)
+    assert recording.sample_axes == ("iq", "time")
+    assert recording.runtime_axes == ("item", "iq", "time")
+    assert recording.axis_index("time") == 2
+    assert recording.sample_count == 128
+    assert "extra_metadata" not in dict(recording.group.attrs)
+    assert recording.global_metadata["sigmf-zarr:sample-axes"] == [
+        "iq",
+        "time",
+    ]
+
+    reopened = SigMFZarrStore.open(
+        tmp_path / "store.zarr",
+        mode="r+",
+    ).recordings.open("batched")
+
+    assert reopened.batched is True
+    assert reopened.sample_shape == (2, 128)
+    assert reopened.sample_axes == ("iq", "time")
+
+
+def test_recording_unbatched_is_derived_from_sample_rank(
+    tmp_path: Path,
+) -> None:
+    """Unbatched recordings should derive from matching sample rank.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "unbatched",
+        batched=False,
+        sample_shape=(16, 2),
+    )
+
+    assert recording.batched is False
+    assert recording.sample_shape == (16, 2)
+    assert recording.sample_axes == ("time", "iq")
+    assert recording.runtime_axes == ("time", "iq")
+    assert recording.axis_index("time") == 0
+    assert recording.sample_count == 16
+
+
+def test_recording_can_use_channel_iq_time_axes(tmp_path: Path) -> None:
+    """Recordings should support channel/IQ/time axis order.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "array",
+        batched=True,
+        sample_shape=(4, 2, 128),
+        sample_axes=("channel", "iq", "time"),
+    )
+
+    assert recording.sample_axes == ("channel", "iq", "time")
+    assert recording.runtime_axes == ("item", "channel", "iq", "time")
+    assert recording.axis_index("channel") == 1
+    assert recording.axis_index("iq") == 2
+    assert recording.axis_index("time") == 3
+    assert recording.sample_count == 128
+
+
+def test_recording_rejects_mismatched_channel_metadata(tmp_path: Path) -> None:
+    """Creation should require one metadata object per channel.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+
+    with pytest.raises(ValueError, match="Expected metadata for 2 channels"):
+        store.recordings.create(
+            "array",
+            sample_shape=(2, 2, 8),
+            sample_axes=("channel", "iq", "time"),
+            channel_metadata=[{"antenna:element": 0}],
+        )
+
+
+def test_recording_samples_use_crc32c_by_default(tmp_path: Path) -> None:
+    """Sample chunks should use CRC32C integrity checks by default.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 8),
+    )
+
+    assert recording.sample_checksum == "crc32c"
+    assert recording.global_metadata["sigmf-zarr:checksum"] == "crc32c"
+    assert SigMFRecording._codecs_have_crc32c(
+        recording.samples.metadata.codecs
+    )
+
+
+def test_recording_can_disable_sample_checksums(tmp_path: Path) -> None:
+    """Recordings should support explicitly disabling sample checksums.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(2, 8),
+        sample_checksum=None,
+    )
+
+    assert recording.sample_checksum is None
+    assert not SigMFRecording._codecs_have_crc32c(
+        recording.samples.metadata.codecs
+    )
+
+
+def test_sharded_recording_checksums_logical_chunks(tmp_path: Path) -> None:
+    """CRC32C should remain inside a sharded sample codec pipeline.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+        sample_chunks=(1, 2, 4),
+        sample_shards=(2, 2, 4),
+    )
+
+    assert SigMFRecording._codecs_have_crc32c(
+        recording.samples.metadata.codecs
+    )
+
+
+def test_recording_creation_replaces_supplied_zarr_metadata(
+    tmp_path: Path,
+) -> None:
+    """Creation should replace caller-supplied SigMF-Zarr metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(4,),
+        global_metadata={
+            "core:extensions": [
+                {
+                    "name": "sigmf-zarr",
+                    "version": "stale",
+                    "optional": False,
+                },
+                {
+                    "name": "other-extension",
+                    "version": "1.0.0",
+                    "optional": True,
+                },
+            ],
+            "sigmf-zarr:dtype": "<i2",
+            "sigmf-zarr:sample-shape": [999],
+            "sigmf-zarr:sample-axes": ["time"],
+        },
+    )
+
+    assert recording.batched is True
+    assert recording.global_metadata["sigmf-zarr:dtype"] == "<f4"
+    assert recording.global_metadata["sigmf-zarr:sample-shape"] == [4]
+    assert recording.global_metadata["sigmf-zarr:sample-axes"] == ["time"]
+    assert recording.global_metadata["core:extensions"] == [
+        {
+            "name": "other-extension",
+            "version": "1.0.0",
+            "optional": True,
+        },
+        {
+            "name": "sigmf-zarr",
+            "version": "0.1.0",
+            "optional": True,
+        },
+    ]

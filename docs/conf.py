@@ -67,6 +67,7 @@ nitpick_ignore = [
     ("py:class", "sigmf_zarr.store._common.ChecksumName"),
     ("py:class", "sigmf_zarr.store._common.ZarrFormat"),
     ("py:class", "sigmf_zarr.store._container.SigMFCollections"),
+    ("py:class", "sigmf_zarr.store._container.SigMFRecordings"),
 ]
 
 intersphinx_mapping = {

@@ -251,8 +251,9 @@ two required attributes:
   references.
 
 Each recording identifier must name a recording in the store. The Python API
-rejects creating a collection that references a missing recording. Readers
-should tolerate dangling references written by other tools.
+rejects creating a collection that references a missing recording and rejects
+removing a recording that a collection references. Readers should tolerate
+dangling references written by other tools.
 
 Collections are useful for representing relationships among recordings without
 moving or duplicating sample arrays.

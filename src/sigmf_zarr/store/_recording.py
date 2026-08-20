@@ -114,8 +114,9 @@ class SigMFRecording:
     ) -> None:
         """Open an existing recording or create a new one.
 
-        Without `create`, the recording must exist and the creation arguments
-        are ignored.
+        Use :meth:`SigMFRecordings.open` and :meth:`SigMFRecordings.create`
+        rather than calling the constructor directly. Without `create`, the
+        recording must exist and the creation arguments are ignored.
 
         This operation raises `KeyError` if `create` is false and the recording
         does not exist.
@@ -967,6 +968,27 @@ class SigMFRecording:
                 f"{value!r}"
             )
         return tuple(cast(list[str], value))
+
+    @classmethod
+    def _codecs_have_crc32c(cls, codecs: Sequence[object]) -> bool:
+        """Return whether a codec pipeline protects sample chunks with CRC32C.
+
+        Args:
+            codecs: Top-level Zarr codec sequence.
+
+        Returns:
+            True if CRC32C appears directly or inside a sharding codec's inner
+            chunk codec sequence.
+        """
+        for codec in codecs:
+            if isinstance(codec, Crc32cCodec):
+                return True
+            nested = getattr(codec, "codecs", None)
+            if isinstance(nested, tuple | list) and cls._codecs_have_crc32c(
+                nested
+            ):
+                return True
+        return False
 
     def __enter__(self) -> SigMFRecording:
         """Enter a recording context manager.
