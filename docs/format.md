@@ -76,6 +76,68 @@ compatibility does not require or support the older zarr-python 2.x runtime.
 The logical groups, arrays, attributes, and SigMF-Zarr metadata fields are the
 same in both formats.
 
+## SigMF-Zarr metadata extension
+
+The normative namespace definition is
+[`sigmf-zarr.sigmf-ext.md`](sigmf-zarr.sigmf-ext.md). This chapter specifies
+the larger Zarr container model around those SigMF metadata fields.
+
+The `global`, `captures`, and `annotations` attributes must satisfy the SigMF
+core schema for every field that they contain. In particular, `core:datatype`,
+`core:version`, `core:sample_rate`, `core:sha512`, `core:sample_start`, and
+`core:sample_count` must have the types and forms that the schema defines, and
+captures and annotations must be sorted by `core:sample_start`. A recording may
+omit `core:datatype` until export.
+
+SigMF-Zarr-specific recording metadata is represented as a SigMF extension in
+the recording `global` object. A recording must declare exactly one
+`sigmf-zarr` extension in `global["core:extensions"]`, with the version and
+optional flag shown here:
+
+```json
+{
+  "name": "sigmf-zarr",
+  "version": "0.1.0",
+  "optional": true
+}
+```
+
+The extension defines these `global` fields. Every field is required:
+
+`sigmf-zarr:dtype`
+: NumPy dtype string for the element type stored in `samples`, such as
+  `<f4`. The dtype must be a Boolean, signed integer, unsigned integer,
+  floating-point, or complex type, which are the NumPy kinds `b`, `i`, `u`,
+  `f`, and `c`. Text, byte-string, date-time, time-delta, object, void, and
+  structured dtypes are not sample dtypes. The value must use little-endian
+  byte order (`<`), or `|` for a dtype with no byte order, such as `|i1`. The
+  value must be the canonical NumPy dtype string, which is the `str` attribute
+  of the NumPy dtype, such as `<f4`, `<c8`, or `|i1`. Other spellings of the
+  same dtype, such as `float32`, `f4`, `=f4`, or `>i1`, are not permitted,
+  because they would change the metadata hash of identical content. Writers
+  convert big-endian sample values to little-endian byte order, so one source
+  records the same dtype and metadata hashes in both Zarr formats.
+
+`sigmf-zarr:sample-shape`
+: Shape of one logical sample tensor. For an unbatched recording, this is the
+  full `samples` shape. For a homogeneous batched recording, this excludes the
+  leading runtime `item` axis. Every dimension must be positive.
+
+`sigmf-zarr:sample-axes`
+: Axis names corresponding to `sigmf-zarr:sample-shape`.
+
+`sigmf-zarr:num-channels`
+: Number of simultaneous sample channels. This is the declared `channel` axis
+  length, or `1` when no explicit channel axis exists.
+
+`sigmf-zarr:checksum`
+: Chunk-level checksum applied to sample data. Its value is `crc32c` or `null`.
+  A recording without sample checksums must declare the field with the value
+  `null` rather than omit it.
+
+These fields describe the stored `samples` array, and a writer must keep them
+consistent with it.
+
 ## Channel metadata
 
 The implementation can infer default axes for common shapes:

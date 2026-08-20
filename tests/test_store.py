@@ -133,3 +133,27 @@ def test_axis_count_matches_sample_rank() -> None:
     ) == ("iq", "time")
     with pytest.raises(ValueError, match="length"):
         SigMFRecording._normalize_sample_axes((2, 8), sample_axes=("time",))
+
+
+def test_channel_axis_sets_the_declared_channel_count() -> None:
+    """Derive channel count from the named dimension."""
+    from sigmf_zarr.store._recording import SigMFRecording
+
+    fields = SigMFRecording._normalize_global_metadata(
+        {},
+        sample_dtype="float32",
+        sample_shape=(3, 8),
+        sample_axes=("channel", "time"),
+        sample_checksum=None,
+    )
+    assert fields["sigmf-zarr:num-channels"] == 3
+
+
+def test_zarr_extension_declaration_is_optional() -> None:
+    """SigMF-Zarr metadata should be advisory to classic SigMF readers."""
+    from sigmf_zarr.store._recording import SigMFRecording
+
+    declaration = SigMFRecording._zarr_extension_declaration()
+
+    assert declaration["name"] == "sigmf-zarr"
+    assert declaration["optional"] is True

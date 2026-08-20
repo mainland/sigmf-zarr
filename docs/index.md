@@ -11,5 +11,6 @@ The package is organized around `sigmf_zarr.store.SigMFZarrStore`.
 :caption: Contents
 
 format
+sigmf-zarr.sigmf-ext
 api
 ```
