@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
-from itertools import product
 from typing import Any, cast
 
 import numpy as np
@@ -18,8 +17,10 @@ from sigmf_zarr._consolidated import without_consolidated_metadata
 from sigmf_zarr.readonly import ReadOnlyArray
 
 INTEGRITY_ATTR = "integrity"
+"""Group attribute containing SigMF-Zarr-native integrity hashes."""
 
 INTEGRITY_ALGORITHM = "sha512"
+"""Hash algorithm used by the initial integrity format."""
 
 INTEGRITY_VERSION = 1
 """Canonical integrity payload version."""
@@ -32,6 +33,12 @@ VARIABLE_LENGTH_ITEMSIZE = 16
 
 STRING_DTYPE = "string"
 """Hash descriptor for arrays of variable-length UTF-8 strings."""
+
+METADATA_DOMAIN = b"sigmf-zarr-metadata-v1\0"
+"""Domain separator for recording and collection metadata hashes."""
+
+STORE_DOMAIN = b"sigmf-zarr-store-v1\0"
+"""Domain separator for the store-wide metadata hash."""
 
 
 def integrity_is_supported(value: object) -> bool:
@@ -119,6 +126,29 @@ def _nominal_itemsize(dtype: object) -> int:
     if numpy_dtype.kind in {"O", "T"} or numpy_dtype.itemsize == 0:
         return VARIABLE_LENGTH_ITEMSIZE
     return int(numpy_dtype.itemsize)
+
+
+def _decoded_chunk_nbytes(array: Array[Any] | ReadOnlyArray) -> int:
+    """Return the nominal decoded size of one stored chunk or shard.
+
+    Reading any element decodes at least one whole chunk, and a sharded array
+    can allocate a buffer for a whole shard. A chunk can be much larger than
+    the array, so this size can exceed the logical array size. Variable-length
+    strings and objects count with the nominal element size, so the result
+    bounds the number of decoded elements but not their total length.
+
+    Args:
+        array: Zarr or read-only array.
+
+    Returns:
+        Shard size for a sharded array, otherwise chunk size, in bytes.
+    """
+    # A read-only view types delegated members as `object`.
+    shards = cast(tuple[int, ...] | None, array.shards)
+    shape = shards if shards is not None else array.chunks
+    return math.prod(int(size) for size in shape) * _nominal_itemsize(
+        array.dtype
+    )
 
 
 def array_slab_length(dtype: object, shape: tuple[int, ...], axis: int) -> int:
@@ -342,107 +372,12 @@ def calculate_array_sha512(
     return digest.hexdigest()
 
 
-def calculate_group_metadata_sha512(
+def group_metadata_payload(
     group: Group,
     *,
     exclude_array_values: frozenset[str] = frozenset(),
     exclude_groups: frozenset[str] = frozenset(),
-) -> str:
-    """Hash the canonical logical metadata represented by a Zarr group.
-
-    Array descriptors and attributes are always included. Array values are
-    included unless their relative path appears in ``exclude_array_values``.
-
-    Args:
-        group: Zarr group to hash.
-        exclude_array_values: Relative array paths whose values are omitted.
-        exclude_groups: Immediate child groups omitted from the payload.
-
-    Returns:
-        Lowercase SHA-512 hexadecimal digest.
-    """
-    payload = _group_metadata_payload(
-        group,
-        exclude_array_values=exclude_array_values,
-        exclude_groups=exclude_groups,
-    )
-    digest = hashlib.sha512()
-    digest.update(b"sigmf-zarr-metadata-v1\0")
-    digest.update(canonical_json_bytes(payload))
-    return digest.hexdigest()
-
-
-__all__ = [
-    "ARRAY_SLAB_BYTES",
-    "INTEGRITY_ALGORITHM",
-    "INTEGRITY_ATTR",
-    "INTEGRITY_VERSION",
-    "STRING_DTYPE",
-    "VARIABLE_LENGTH_ITEMSIZE",
-    "array_slab_length",
-    "calculate_array_sha512",
-    "calculate_group_metadata_sha512",
-    "canonical_json_bytes",
-    "integrity_is_supported",
-]
-
-
-def _iter_array_blocks(array: Array[Any]) -> Iterator[npt.NDArray[Any]]:
-    """Yield array values in bounded C-order blocks.
-
-    Args:
-        array: Zarr array to read.
-
-    Yields:
-        NumPy arrays whose concatenated elements follow logical C order.
-    """
-    shape = tuple(int(size) for size in array.shape)
-    if not shape:
-        yield np.asarray(array[()])
-        return
-    if any(size == 0 for size in shape):
-        return
-
-    try:
-        itemsize = max(int(np.dtype(cast(Any, array.dtype)).itemsize), 1)
-    except TypeError:
-        itemsize = 16
-    # Bound temporary allocations without making the digest depend on Zarr's
-    # physical chunks, which may differ across equivalent stores.
-    target_bytes = 16 * 1024 * 1024
-    trailing_elements = math.prod(shape[1:])
-    trailing_bytes = trailing_elements * itemsize
-    if trailing_bytes <= target_bytes:
-        rows_per_block = max(target_bytes // max(trailing_bytes, 1), 1)
-        for start in range(0, shape[0], rows_per_block):
-            key: tuple[slice, ...] = (
-                slice(start, min(start + rows_per_block, shape[0])),
-                *(slice(None) for _ in shape[1:]),
-            )
-            yield np.asarray(array[key])
-        return
-
-    # A complete trailing plane may exceed the target. Read bounded segments of
-    # the final axis while preserving logical C order.
-    chunks = getattr(array, "chunks", None)
-    block_size = shape[-1]
-    if isinstance(chunks, tuple) and chunks:
-        block_size = max(int(chunks[-1]), 1)
-    prefixes = product(*(range(size) for size in shape[:-1]))
-    for prefix in prefixes:
-        for start in range(0, shape[-1], block_size):
-            block_key: tuple[int | slice, ...] = (
-                *prefix,
-                slice(start, min(start + block_size, shape[-1])),
-            )
-            yield np.asarray(array[block_key])
-
-
-def _group_metadata_payload(
-    group: Group,
-    *,
-    exclude_array_values: frozenset[str],
-    exclude_groups: frozenset[str],
+    exclude_integrity: bool = True,
     prefix: str = "",
 ) -> dict[str, object]:
     """Build a canonical logical metadata payload for a Zarr group.
@@ -451,6 +386,8 @@ def _group_metadata_payload(
         group: Group to describe.
         exclude_array_values: Relative array paths whose values are omitted.
         exclude_groups: Immediate child groups omitted from the payload.
+        exclude_integrity: Whether to omit this group's own `integrity`
+            attribute. Child groups always keep theirs.
         prefix: Relative path used during recursion.
 
     Returns:
@@ -459,8 +396,10 @@ def _group_metadata_payload(
     # Hashes cover the node metadata documents, never a consolidated copy.
     group = without_consolidated_metadata(group)
     attrs = dict(group.attrs)
-    # A resource hash cannot include the field that stores that hash.
-    attrs.pop(INTEGRITY_ATTR, None)
+    # A resource hash cannot include the field that stores that hash. Any other
+    # `integrity` attribute is ordinary content.
+    if exclude_integrity:
+        attrs.pop(INTEGRITY_ATTR, None)
     arrays: dict[str, object] = {}
     # Zarr does not guarantee member iteration order across store backends.
     for name in sorted(group.array_keys()):
@@ -484,10 +423,11 @@ def _group_metadata_payload(
         child = group[name]
         assert isinstance(child, Group)
         child_prefix = f"{prefix}/{name}" if prefix else name
-        groups[name] = _group_metadata_payload(
+        groups[name] = group_metadata_payload(
             child,
             exclude_array_values=exclude_array_values,
             exclude_groups=frozenset(),
+            exclude_integrity=False,
             prefix=child_prefix,
         )
     return {
@@ -495,3 +435,65 @@ def _group_metadata_payload(
         "attrs": attrs,
         "groups": groups,
     }
+
+
+def calculate_group_metadata_sha512(
+    group: Group,
+    *,
+    exclude_array_values: frozenset[str] = frozenset(),
+    exclude_groups: frozenset[str] = frozenset(),
+) -> str:
+    """Hash the canonical logical metadata represented by a Zarr group.
+
+    Array descriptors and attributes are always included. Array values are
+    included unless their relative path appears in ``exclude_array_values``.
+
+    Args:
+        group: Zarr group to hash.
+        exclude_array_values: Relative array paths whose values are omitted.
+        exclude_groups: Immediate child groups omitted from the payload.
+
+    Returns:
+        Lowercase SHA-512 hexadecimal digest.
+    """
+    payload = group_metadata_payload(
+        group,
+        exclude_array_values=exclude_array_values,
+        exclude_groups=exclude_groups,
+    )
+    return calculate_payload_sha512(payload, domain=METADATA_DOMAIN)
+
+
+def calculate_payload_sha512(payload: object, *, domain: bytes) -> str:
+    """Hash a canonical JSON payload under a domain separator.
+
+    Args:
+        payload: JSON-compatible payload.
+        domain: Prefix identifying the payload kind.
+
+    Returns:
+        Lowercase SHA-512 hexadecimal digest.
+    """
+    digest = hashlib.sha512()
+    digest.update(domain)
+    digest.update(canonical_json_bytes(payload))
+    return digest.hexdigest()
+
+
+__all__ = [
+    "ARRAY_SLAB_BYTES",
+    "INTEGRITY_ALGORITHM",
+    "INTEGRITY_ATTR",
+    "INTEGRITY_VERSION",
+    "METADATA_DOMAIN",
+    "STORE_DOMAIN",
+    "STRING_DTYPE",
+    "VARIABLE_LENGTH_ITEMSIZE",
+    "array_slab_length",
+    "calculate_array_sha512",
+    "calculate_group_metadata_sha512",
+    "calculate_payload_sha512",
+    "canonical_json_bytes",
+    "group_metadata_payload",
+    "integrity_is_supported",
+]
