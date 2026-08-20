@@ -100,6 +100,11 @@ dtype holds one I/Q pair, so recording creation also raises `ValueError` for a
 complex dtype with an `iq` axis. Pass `sample_axes` explicitly for a complex
 recording whose shape would infer an `iq` axis, such as `(2, 1024)`.
 
+Extension arrays, indexes, and store-wide arrays must not use a structured or
+void dtype. Array hashes do not cover structured field names, so
+`add_extension_array()`, `add_index()`, and `SigMFZarrStore.create_array()`
+raise `ValueError` for such values. Store each field as a separate array.
+
 `sample_compressor`, and the `compressor` and `compressors` arguments of
 `add_extension_array()` and `SigMFZarrStore.create_array()`, accept these
 forms in both Zarr formats:
@@ -209,6 +214,37 @@ The metadata list must contain one entry per appended item. If a recording
 already has item metadata, appending without `item_metadata` adds empty objects
 to keep the array aligned.
 
+## Metadata indexes
+
+Indexes are dense one-dimensional arrays aligned with a runtime sample axis.
+They are useful for labels, SNR values, quality scores, frequency bins, or
+other metadata that belongs to each item, channel, or time sample.
+
+```python
+recording = store.recordings.open("snippets")
+
+recording.add_index(
+    "snr_db",
+    np.array([0, 2, 4, 6] * 4, dtype=np.int16),
+    axis="item",
+    field="example:snr",
+    unit="dB",
+    overwrite=True,
+)
+
+recording.add_index(
+    "mod_class_id",
+    np.zeros((16,), dtype=np.int16),
+    axis="item",
+    field="example:mod_class",
+    labels=["BPSK"],
+    overwrite=True,
+)
+```
+
+Index length must match the selected runtime axis. For example, an `item`
+index on a batched recording with `16` items must have length `16`.
+
 ## Integrity
 
 New sample arrays use per-chunk CRC32C checksums by default. Zarr validates the
@@ -241,9 +277,14 @@ Use `set_samples()` or `append_samples()` for shape changes.
 `mutate_samples()` restores the original sample array shape if the
 caller resizes it, then raises `ValueError`.
 
-Store-wide indexes are read-only and have an explicit writable context:
+Recording-level and store-wide indexes are read-only and have explicit
+writable contexts:
 
 ```python
+snippets = store.recordings.open("snippets")
+with snippets.mutate_index("snr_db") as index:
+    index[:4] = np.full(4, 10, dtype=np.int16)
+
 store.add_index("fold", np.zeros(4, dtype=np.int8), overwrite=True)
 with store.mutate_index("fold") as index:
     index[:] = np.array([0, 1, 0, 1], dtype=np.int8)
@@ -253,21 +294,35 @@ Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
 components, or a NUL character.
 
-Recording and collection names must not contain control characters or lone
-surrogates, which are the Unicode categories `Cc` and `Cs`. Such a name could
-forge terminal output or fail to encode as UTF-8. The API raises `ValueError`
-for such a name.
+Recording, collection, index, and extension-array names must not contain
+control characters or lone surrogates, which are the Unicode categories `Cc`
+and `Cs`. Such a name could forge terminal output or fail to encode as UTF-8.
+The API raises `ValueError` for such a name.
+
+Index and extension-array names must identify one array below their group. A
+name may contain nested groups separated by `/`. It must not start or end with
+`/`, contain an empty, `.`, or `..` segment, or contain a NUL character. A name
+that identifies a group is not an index. Lookups and `mutate_index()` raise
+`KeyError` for it, and `overwrite=True` does not replace the group. A name
+below an existing array is rejected with `ValueError` before any write. For
+example, with index `ids` present, `ids/c` is rejected, because Zarr format 3
+stores the chunks of `ids` under that prefix.
 
 The Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`,
 and `zarr.json` are reserved in both Zarr formats. A recording or collection
-name must not be a reserved name. The API raises `ValueError` for a reserved
-name before any write.
+name must not be a reserved name, and no segment of an index or extension-array
+name may be one. The API raises `ValueError` for a reserved name before any
+write.
 
 Collection creation and `set_recording_ids()` reject identifiers that do not
 name an existing recording or that appear more than once.
 `store.recordings.remove()` rejects a recording that a collection references.
 Update the collection first. `SigMFCollection.mutate()` restores the original
 collection attributes if the body raises or the result is invalid.
+
+An index is marked invalid before the context body runs and restored to valid
+only after successful structural validation. Resizing a sample axis similarly
+invalidates indexes aligned with that axis until they are repaired or replaced.
 
 Serialize all writes to a store, including integrity updates. The Python API
 does not coordinate concurrent writers. Readers must not assume a consistent
