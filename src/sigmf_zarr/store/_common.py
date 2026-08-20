@@ -1,6 +1,7 @@
 """Types and helpers shared by SigMF-Zarr store implementations."""
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
@@ -13,6 +14,11 @@ from sigmf_zarr._dtype import is_integer_scalar
 type ZarrFormat = Literal[2, 3]
 """Supported physical Zarr storage formats."""
 
+
+ZARR_METADATA_KEYS = frozenset(
+    {".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"}
+)
+"""Zarr format 2 and Zarr format 3 metadata document names."""
 
 _URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+(?:://|::)")
 """Explicit scheme that starts a store URL, as in `s3://` or `zip::`.
@@ -57,6 +63,35 @@ def store_location(location: str | PathLike[str]) -> str | Path:
     return Path(location)
 
 
+_INVALID_NAME_CATEGORIES = frozenset({"Cc", "Cs"})
+"""Unicode categories that names must not contain.
+
+Category `Cc` holds the C0 and C1 control characters, including NUL, line
+feed, and escape. Category `Cs` holds surrogate code points, which Python
+uses to represent undecodable bytes of a file name.
+"""
+
+
+def has_invalid_name_character(name: str) -> bool:
+    """Return whether a name contains a control character or a surrogate.
+
+    Resource names and array-name segments must be valid Unicode text that a
+    terminal displays as written. A lone surrogate has no UTF-8 encoding, and a
+    control character can forge command-line output.
+
+    Args:
+        name: Resource name, array name, or name segment.
+
+    Returns:
+        True when `name` contains a code point in Unicode category `Cc` or
+        `Cs`.
+    """
+    return any(
+        unicodedata.category(character) in _INVALID_NAME_CATEGORIES
+        for character in name
+    )
+
+
 def _python_dimensions[T](dimensions: T) -> T:
     """Convert NumPy integers in a shape, chunk, or shard tuple to `int`.
 
@@ -90,6 +125,39 @@ def _python_dimensions[T](dimensions: T) -> T:
             )
         return cast(T, int(dimensions))
     return dimensions
+
+
+def _validate_resource_name(name: str, *, kind: str) -> None:
+    """Require a resource identifier to name one child group.
+
+    Args:
+        name: Recording or collection identifier.
+        kind: Resource kind used in the error message.
+
+    Raises:
+        ValueError: If the identifier is empty, contains path components, is a
+            reserved Zarr metadata document name, or contains a control
+            character or lone surrogate.
+    """
+    # Untyped callers can pass any value.
+    if (
+        not isinstance(name, str)  # type: ignore[redundant-expr]
+        or not name
+        or name in {".", ".."}
+        or any(character in name for character in ("/", "\\", "\x00"))
+    ):
+        raise ValueError(
+            f"{kind} name must be a single nonempty Zarr group name"
+        )
+    if name in ZARR_METADATA_KEYS:
+        raise ValueError(
+            f"{kind} name {name!r} is reserved for Zarr metadata documents"
+        )
+    if has_invalid_name_character(name):
+        raise ValueError(
+            f"{kind} name {name!r} must not contain control characters or "
+            "lone surrogates"
+        )
 
 
 __all__ = ["ZarrFormat"]

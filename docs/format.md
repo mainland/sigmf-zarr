@@ -44,6 +44,26 @@ not create or update consolidated metadata. When a writer rewrites the
 `zarr.json` of a Zarr format 3 group, the new document has no
 `consolidated_metadata` field.
 
+Recording and collection identifiers must be nonempty names of immediate child
+groups. Identifiers must not be `.` or `..`, contain `/` or `\`, or contain a
+NUL character.
+
+Recording and collection identifiers must be Unicode text without control
+characters or lone surrogates. These are the code points in Unicode categories
+`Cc` and `Cs`. A lone surrogate has no UTF-8 encoding. Python uses one to
+represent a file-name byte that is not valid UTF-8. A control character, such
+as a line feed or an escape, can forge terminal output when a name is printed.
+Writers reject such names.
+
+Names compare by Unicode code point without normalization. Canonically
+equivalent names in different normalization forms identify distinct resources.
+
+The Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`,
+and `zarr.json` are reserved in both Zarr formats. A recording or collection
+identifier must not be a reserved name. In each Zarr format, a child with such
+a name either replaces its parent's metadata document or is omitted from group
+listings.
+
 ### Physical Zarr format
 
 The logical SigMF-Zarr schema can be stored using Zarr format 2 or Zarr format

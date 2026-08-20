@@ -27,6 +27,7 @@ from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import (
     ZarrFormat,
     _python_dimensions,
+    _validate_resource_name,
     store_location,
 )
 
@@ -76,10 +77,13 @@ class SigMFCollections:
         Returns:
             True when a collection with this name exists.
         """
-        return (
-            isinstance(collection_name, str)
-            and collection_name in self._store._collections_group
-        )
+        if not isinstance(collection_name, str):
+            return False
+        try:
+            _validate_resource_name(collection_name, kind="Collection")
+        except ValueError:
+            return False
+        return collection_name in self._store._collections_group
 
     def __len__(self) -> int:
         """Return the number of collections in the store.
