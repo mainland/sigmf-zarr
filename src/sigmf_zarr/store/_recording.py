@@ -2001,6 +2001,64 @@ class SigMFRecording:
         return cast(Array[Any], self._raw_group["item_metadata"])
 
     @property
+    def item_metadata_array(self) -> ReadOnlyArray:
+        """Encoded per-item metadata array.
+
+        This operation raises `KeyError` if no per-item metadata array is
+        present.
+
+        Returns:
+            One-dimensional variable-length UTF-8 JSON string array.
+        """
+        return ReadOnlyArray(self._item_metadata_array)
+
+    @contextmanager
+    def mutate_item_metadata(self) -> Generator[Array[Any], None, None]:
+        """Provide validated writable access to per-item metadata.
+
+        The context is intended for value updates that do not resize the array.
+        Use :meth:`set_item_metadata` or :meth:`append_samples` for length
+        changes so the item axis stays aligned.
+
+        This operation raises `KeyError` if the recording has no item metadata
+        array.
+
+        Yields:
+            Writable backing item metadata array.
+
+        Raises:
+            ValueError: If the mutation changes the array shape, or the
+                resulting entries are malformed. After a shape change, the
+                original shape is restored. Entries outside a shrunken extent
+                are lost and become empty metadata objects, and the metadata
+                hashes remain absent.
+        """
+        array = self._item_metadata_array
+        original_shape = tuple(int(size) for size in array.shape)
+        try:
+            with self._mutation(metadata=True):
+                yield array
+        finally:
+            # Restore the shape even when the caller raises. The item axis
+            # length and aligned indexes describe the original length.
+            current_shape = tuple(int(size) for size in array.shape)
+            if current_shape != original_shape:
+                array.resize(original_shape)
+                kept = min(current_shape[0], original_shape[0])
+                if kept < original_shape[0]:
+                    # Zarr may delete chunks outside the shrunken extent, and
+                    # the fill value is not JSON. Store empty bundles instead.
+                    array[kept:] = np.full(
+                        original_shape[0] - kept, "{}", dtype=object
+                    )
+        if current_shape != original_shape:
+            raise ValueError(
+                "mutate_item_metadata() cannot resize the item metadata "
+                "array. Use set_item_metadata() or append_samples()"
+            )
+        self._validate_item_metadata_array()
+
+    @property
     def global_metadata(self) -> JSONObject:
         """SigMF-like global metadata object for the recording.
 
@@ -2304,6 +2362,50 @@ class SigMFRecording:
             )
         array[:] = encoded
         return array
+
+    def set_item_metadata(
+        self,
+        values: Sequence[JSONObject | None],
+        *,
+        overwrite: bool = False,
+    ) -> ReadOnlyArray:
+        """Create or replace metadata bundles aligned with the item axis.
+
+        Args:
+            values: One metadata bundle per batch item. `None` represents no
+                item-specific overrides.
+            overwrite: Whether to replace an existing metadata array.
+
+        Returns:
+            Encoded `item_metadata` Zarr array.
+
+        Raises:
+            ValueError: If the recording is unbatched, the value count does not
+                match the item count, or a bundle is invalid.
+        """
+        if not self.batched:
+            raise ValueError(
+                "item_metadata is only supported for batched recordings"
+            )
+        if len(values) != len(self):
+            raise ValueError(
+                f"Expected metadata for {len(self)} items, got {len(values)}"
+            )
+        encoded = np.asarray(
+            type(self)._encode_item_metadata(values),
+            dtype=object,
+        )
+        array = self._create_item_metadata_array(
+            encoded,
+            overwrite=overwrite,
+        )
+        return ReadOnlyArray(array)
+
+    def clear_item_metadata(self) -> None:
+        """Remove optional per-item metadata from this recording."""
+        self._invalidate_integrity(metadata=True)
+        if self.has_item_metadata:
+            del self._raw_group["item_metadata"]
 
     def _item_position(self, item_index: object) -> int:
         """Check and normalize one item-axis position before any access.

@@ -748,6 +748,30 @@ def test_item_metadata_validation_reads_chunks(
     recording._validate_item_metadata_array()
 
 
+def test_clear_item_metadata_removes_array(tmp_path: Path) -> None:
+    """Clearing item metadata should restore the absent-array state.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr", overwrite=True)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 4),
+    )
+    recording.append_samples(
+        np.zeros((1, 2, 4), dtype=np.float32),
+        item_metadata=[None],
+    )
+
+    recording.clear_item_metadata()
+
+    assert recording.has_item_metadata is False
+    assert "sigmf-zarr:has-item-metadata" not in recording.global_metadata
+    assert recording.get_item_metadata(0) == {}
+
+
 def test_item_metadata_detects_corrupted_zarr_format_3_chunk(
     tmp_path: Path,
 ) -> None:
