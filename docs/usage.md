@@ -455,6 +455,33 @@ along with recording or store hashes that depend on it. Compare the data
 against a trusted copy or independent evidence before recomputing native
 hashes with `store.update_integrity()`.
 
+## Mutation and failure behavior
+
+Replacing a recording or collection with `overwrite=True` preserves the old
+resource and ancestor metadata until creation, data writes, and validation
+finish. If any of these steps raises an exception, the operation restores the
+old resource. Zarr performs some writes concurrently, so restoration first
+waits for every write that the failed step started. After a
+`KeyboardInterrupt`, the exception propagates only after the interrupted writes
+finish. If restoration also fails, an `OSError` identifies retained recovery
+files. Local replacements move the old directory to a backup on the same
+filesystem, and restoration moves it back, so neither step needs free disk
+space. Other writable, listable backends copy encoded objects to temporary disk
+storage, using memory proportional to one encoded object.
+
+Creating a recording or collection follows the same boundary. If creation
+fails, the operation removes the partial resource and restores any ancestor
+hashes it invalidated, so the name remains available.
+
+A failed write outside these boundaries, or another tool, can leave objects
+under `recordings/<name>/` or `collections/<name>/` without the group's
+metadata. Such orphan objects form no resource. Opening the name raises
+`KeyError` and never writes or deletes anything.
+
+Callers must serialize access during replacement. This rollback boundary does
+not provide concurrent-reader snapshots or recovery from process crashes.
+Replacing an entire store with `overwrite=True` remains destructive.
+
 Serialize all writes to a store, including integrity updates. The Python API
 does not coordinate concurrent writers. Readers must not assume a consistent
 snapshot while another process modifies the store.
@@ -464,7 +491,10 @@ sample values, and validate supplied metadata before changing storage. A value
 is converted to the stored dtype only when the conversion preserves it exactly.
 Overflow, rounding, NaN or infinity stored as an integer, and a nonzero
 imaginary part stored as a real value are rejected. Rejected inputs preserve
-the recording. Writable mutation contexts invalidate affected hashes before
-exposing an array or group. These contexts do not roll back partial writes
-after a storage I/O failure. Index mutation contexts leave incomplete indexes
-marked invalid until repaired.
+the recording. Writable mutation contexts invalidate affected
+hashes before exposing an array or group. These contexts do not roll back
+partial writes after a storage I/O failure. Index mutation contexts leave
+incomplete indexes marked invalid until repaired. A context that restores a
+shape or attributes on failure, such as `mutate_samples()`,
+`mutate_item_metadata()`, or `SigMFCollection.mutate()`, first waits for the
+writes that the failed body started.
