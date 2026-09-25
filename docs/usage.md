@@ -469,14 +469,23 @@ filesystem, and restoration moves it back, so neither step needs free disk
 space. Other writable, listable backends copy encoded objects to temporary disk
 storage, using memory proportional to one encoded object.
 
-Creating a recording or collection follows the same boundary. If creation
-fails, the operation removes the partial resource and restores any ancestor
-hashes it invalidated, so the name remains available.
+In a local directory store, `store.recordings.remove()` follows the same
+boundary. If the store hash update fails, the recording moves back and the
+store hash is restored. Other backends remove the store hash and then delete
+the recording directly, without a backup, so removal does not copy the
+recording. They delete the recording group's own metadata last. If the
+deletion fails, the recording remains listed with part of its content. Call
+`remove()` again to finish the removal.
 
 A failed write outside these boundaries, or another tool, can leave objects
 under `recordings/<name>/` or `collections/<name>/` without the group's
 metadata. Such orphan objects form no resource. Opening the name raises
-`KeyError` and never writes or deletes anything.
+`KeyError` and never writes or deletes anything. `store.recordings.remove()`
+deletes orphan objects under a recording name when the store can list them.
+
+Creating a recording or collection follows the same boundary. If creation
+fails, the operation removes the partial resource and restores any ancestor
+hashes it invalidated, so the name remains available.
 
 Callers must serialize access during replacement. This rollback boundary does
 not provide concurrent-reader snapshots or recovery from process crashes.

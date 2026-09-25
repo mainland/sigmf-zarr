@@ -13,6 +13,8 @@ from pathlib import Path
 
 from zarr.abc.store import Store
 from zarr.core.buffer import default_buffer_prototype
+from zarr.core.common import concurrent_map
+from zarr.core.config import config as zarr_config
 from zarr.core.group import Group
 from zarr.core.sync import sync
 from zarr.storage import LocalStore
@@ -182,6 +184,91 @@ def _first_key_below(backend: Store, path: str) -> str | None:
         return None
 
     return sync(first())
+
+
+_NODE_DOCUMENT_ORDER = (".zmetadata", ".zattrs", ".zarray", ".zgroup")
+"""Metadata documents of a node, deleted in this order and before `zarr.json`.
+
+A Zarr format 2 node exists while its `.zarray` or `.zgroup` document
+exists, so that document goes last.
+"""
+
+
+async def _delete_tree(backend: Store, path: str) -> None:
+    """Delete every object below a node, the node's own metadata last.
+
+    Zarr deletes a prefix in listing order, which can remove the node's
+    metadata document first. An interrupted deletion then leaves objects that
+    belong to no visible node. Deleting the node's own metadata last keeps the
+    node visible until nothing else remains, so a repeated deletion can find
+    and finish it.
+
+    Args:
+        backend: Writable, listable store backend.
+        path: Node path without a trailing slash.
+    """
+    order = {
+        f"{path}/{name}": rank
+        for rank, name in enumerate((*_NODE_DOCUMENT_ORDER, "zarr.json"))
+    }
+    keys = [key async for key in backend.list_prefix(path + "/")]
+    await concurrent_map(
+        [(key,) for key in keys if key not in order],
+        backend.delete,
+        zarr_config.get("async.concurrency"),
+    )
+    for key in sorted(
+        (key for key in keys if key in order), key=order.__getitem__
+    ):
+        await backend.delete(key)
+    # A local store keeps empty directories after deleting their files.
+    await backend.delete_dir(path)
+
+
+def delete_node(group: Group, name: str) -> None:
+    """Delete a node and every object below it.
+
+    On a writable, listable store, the node's own metadata document is deleted
+    last, so a failure leaves the node visible and a repeated call finishes the
+    deletion. When one delete fails, the call returns only after the concurrent
+    deletes finish.
+
+    Args:
+        group: Parent group.
+        name: Relative node name, including any nested path.
+    """
+    backend = group.store
+    if not _listable(backend):
+        del group[name]
+        return
+    with _settled_on_failure():
+        sync(_delete_tree(backend, (group.store_path / name).path))
+
+
+def delete_orphan(group: Group, name: str) -> bool:
+    """Delete objects stored below a name that has no node metadata.
+
+    A failed write or deletion can leave objects under a node path without the
+    node's metadata document. Zarr then reports no node, so the objects are
+    invisible to every operation that lists nodes.
+
+    Args:
+        group: Parent group.
+        name: Relative name of the missing node.
+
+    Returns:
+        True when orphan objects were found and deleted, False when nothing is
+        stored below `name` or the backend cannot list objects.
+    """
+    backend = group.store
+    if not _listable(backend):
+        return False
+    path = (group.store_path / name).path
+    if _first_key_below(backend, path) is None:
+        return False
+    with _settled_on_failure():
+        sync(_delete_tree(backend, path))
+    return True
 
 
 @contextmanager

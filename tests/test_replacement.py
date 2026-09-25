@@ -213,3 +213,81 @@ def test_rejected_collection_creation_leaves_name_available(
         store.collections.create("new", **settings)
     assert "new" not in store.collections
     assert store.verify_integrity()
+
+
+def test_referenced_recording_cannot_be_removed(
+    store: SigMFZarrStore,
+) -> None:
+    """Removal must not leave a collection with a dangling reference.
+
+    Args:
+        store: Hashed example store.
+    """
+    with pytest.raises(ValueError, match="referenced by collections"):
+        store.recordings.remove("rec")
+    assert "rec" in store.recordings
+    assert store.verify_integrity()
+    store.collections["group"].set_recording_ids([])
+    store.recordings.remove("rec")
+    assert "rec" not in store.recordings
+
+
+def _unreferenced(store: SigMFZarrStore) -> SigMFZarrStore:
+    """Drop the collection reference to `rec` and rehash the store.
+
+    Args:
+        store: Hashed example store.
+
+    Returns:
+        The same store with `rec` removable and every hash current.
+    """
+    store.collections["group"].set_recording_ids([])
+    store.update_integrity()
+    return store
+
+
+def test_failed_removal_hash_write_restores_recording(
+    store: SigMFZarrStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed root metadata write must leave the removed recording intact.
+
+    Args:
+        store: Hashed example store in either format and backend.
+        monkeypatch: Failure injection for the store hash write.
+    """
+    _unreferenced(store)
+
+    def fail(self: SigMFZarrStore) -> None:
+        """Simulate a failed root attribute write.
+
+        Args:
+            self: Store whose hash would be invalidated.
+
+        Raises:
+            OSError: Always.
+        """
+        raise OSError("root write failed")
+
+    monkeypatch.setattr(SigMFZarrStore, "_invalidate_metadata_integrity", fail)
+    with pytest.raises(OSError, match="root write failed"):
+        store.recordings.remove("rec")
+    monkeypatch.undo()
+    recording = store.recordings["rec"]
+    np.testing.assert_array_equal(recording.samples[:], np.arange(4))
+    np.testing.assert_array_equal(recording.index("quality")[:], [1, 2, 3, 4])
+    assert store.verify_integrity()
+
+
+def test_successful_removal_leaves_no_backup(tmp_path: Path) -> None:
+    """A local removal must delete its backup after the transaction.
+
+    Args:
+        tmp_path: Temporary local store directory.
+    """
+    store = SigMFZarrStore.create(tmp_path / "data.zarr")
+    store.recordings.create("rec", sample_shape=(4,))
+    store.update_integrity()
+    store.recordings.remove("rec")
+    assert "rec" not in store.recordings
+    assert store.metadata_sha512 is None
+    assert list(tmp_path.iterdir()) == [tmp_path / "data.zarr"]
