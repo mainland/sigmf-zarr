@@ -559,3 +559,13 @@ incomplete indexes marked invalid until repaired. A context that restores a
 shape or attributes on failure, such as `mutate_samples()`,
 `mutate_item_metadata()`, or `SigMFCollection.mutate()`, first waits for the
 writes that the failed body started.
+
+An append resizes the sample array and any item metadata and updates several
+attributes. If an exception interrupts these writes, the append truncates the
+arrays to their original lengths and restores the attributes, index markers,
+and hashes, so the recording matches its state before the append. As with
+replacement, the restoration first waits for every write that the append
+started.
+`set_samples()` restores lengths and attributes the same way, but it may
+already have replaced sample values. It therefore leaves the sample hashes and
+`core:sha512` absent.
