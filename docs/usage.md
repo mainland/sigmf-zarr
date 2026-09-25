@@ -209,6 +209,52 @@ with `core:offset`, or zero when `core:offset` is absent, plus the old time
 sample count. For batched recordings, appends extend the
 leading `item` axis and `core:sample_start` defaults to the old item count.
 
+For independently acquired items, supply `item_captures` with one capture list
+per appended item. Use multiple captures within a list for transitions or
+acquisition gaps within one item:
+
+```python
+import numpy as np
+
+from sigmf_zarr import SigMFZarrStore
+
+with SigMFZarrStore.create("captured.zarr", overwrite=True) as captured_store:
+    captured = captured_store.recordings.create(
+        "snippets",
+        batched=True,
+        sample_dtype=np.complex64,
+        sample_shape=(1024,),
+        sample_axes=("time",),
+        global_metadata={"core:sample_rate": 1_000_000.0},
+    )
+    captured.append_samples(
+        np.zeros((2, 1024), dtype=np.complex64),
+        capture={"core:frequency": 915_000_000.0},
+        item_captures=[
+            [{"core:datetime": "2026-09-25T12:00:10.123456789Z"}],
+            [
+                {"core:datetime": "2026-09-25T12:00:02Z"},
+                {
+                    "core:sample_start": 512,
+                    "core:datetime": "2026-09-25T12:00:03Z",
+                },
+            ],
+        ],
+    )
+```
+
+The example stores a separate timestamp for each item and a later capture
+within the second item. The first capture in each list defaults to time-sample
+position zero, or the item's resolved `core:offset` when present. Later
+captures must provide explicit starts. The writer does not infer missing
+capture timestamps.
+
+Use `None` for an item with no capture list to add. Use `item_metadata`
+alongside `item_captures` for per-item globals or annotations. For a given
+item, supply captures through only one of those arguments. Both arguments
+must have one entry per appended item. All metadata is validated before
+storage changes.
+
 ## Metadata indexes
 
 Indexes are dense one-dimensional arrays aligned with a runtime sample axis.
@@ -307,9 +353,9 @@ collection attributes if the body raises or the result is invalid. All
 before JSON is accepted.
 
 The metadata list must contain one entry per appended item. If a recording
-already has item metadata, appending without `item_metadata` adds empty objects
-to keep the array aligned. Prefer typed indexes for dense scalar values such as
-class IDs and SNRs.
+already has item metadata, appending without `item_metadata` or `item_captures`
+adds empty objects to keep the array aligned. Prefer typed indexes for dense
+scalar values such as class IDs and SNRs.
 
 ## Channel metadata
 
@@ -455,6 +501,48 @@ along with recording or store hashes that depend on it. Compare the data
 against a trusted copy or independent evidence before recomputing native
 hashes with `store.update_integrity()`.
 
+## Mutation and failure behavior
+
+Replacing a recording, collection, index, extension array, or item metadata
+array with `overwrite=True` preserves the old resource and ancestor metadata
+until creation, data writes, and validation finish. If any of these steps
+raises an exception, the operation restores the old resource. Zarr performs
+some writes concurrently, so restoration first waits for every write that the
+failed step started. After a `KeyboardInterrupt`, the exception propagates only
+after the interrupted writes finish. If restoration also fails, an `OSError`
+identifies retained recovery files. Local replacements move the old directory
+to a backup on the same filesystem, and restoration moves it back, so neither
+step needs free disk space. Other writable, listable backends copy
+encoded objects to temporary disk storage, using memory proportional to one
+encoded object.
+
+In a local directory store, `store.recordings.remove()` follows the same
+boundary. If the store hash update fails, the recording moves back and the
+store hash is restored. Other backends remove the store hash and then delete
+the recording directly, without a backup, so removal does not copy the
+recording. They delete the recording group's own metadata last. If the
+deletion fails, the recording remains listed with part of its content. Call
+`remove()` again to finish the removal.
+
+A failed write outside these boundaries, or another tool, can leave objects
+under `recordings/<name>/` or `collections/<name>/` without the group's
+metadata. Such orphan objects form no resource. Opening the name raises
+`KeyError` and never writes or deletes anything. `store.recordings.remove()`
+deletes orphan objects under a recording name when the store can list them.
+
+Creating a recording, collection, index, extension array, or item metadata
+array follows the same boundary. If creation fails, the operation removes the
+partial resource and restores any ancestor hashes it invalidated, so the name
+remains available. On a store that can list its objects, creation requires
+that no orphan objects exist under the new name, so rollback never deletes an
+object that the operation did not write. Without `overwrite=True`, orphan
+objects make creation raise `ValueError`. With `overwrite=True`, creation
+replaces them like an existing resource.
+
+Callers must serialize access during replacement. This rollback boundary does
+not provide concurrent-reader snapshots or recovery from process crashes.
+Replacing an entire store with `overwrite=True` remains destructive.
+
 Serialize all writes to a store, including integrity updates. The Python API
 does not coordinate concurrent writers. Readers must not assume a consistent
 snapshot while another process modifies the store.
@@ -464,7 +552,20 @@ sample values, and validate supplied metadata before changing storage. A value
 is converted to the stored dtype only when the conversion preserves it exactly.
 Overflow, rounding, NaN or infinity stored as an integer, and a nonzero
 imaginary part stored as a real value are rejected. Rejected inputs preserve
-the recording. Writable mutation contexts invalidate affected hashes before
-exposing an array or group. These contexts do not roll back partial writes
-after a storage I/O failure. Index mutation contexts leave incomplete indexes
-marked invalid until repaired.
+the recording. Writable mutation contexts invalidate affected
+hashes before exposing an array or group. These contexts do not roll back
+partial writes after a storage I/O failure. Index mutation contexts leave
+incomplete indexes marked invalid until repaired. A context that restores a
+shape or attributes on failure, such as `mutate_samples()`,
+`mutate_item_metadata()`, or `SigMFCollection.mutate()`, first waits for the
+writes that the failed body started.
+
+An append resizes the sample array and any item metadata and updates several
+attributes. If an exception interrupts these writes, the append truncates the
+arrays to their original lengths and restores the attributes, index markers,
+and hashes, so the recording matches its state before the append. As with
+replacement, the restoration first waits for every write that the append
+started.
+`set_samples()` restores lengths and attributes the same way, but it may
+already have replaced sample values. It therefore leaves the sample hashes and
+`core:sha512` absent.

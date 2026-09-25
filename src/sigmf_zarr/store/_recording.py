@@ -6,7 +6,7 @@ import json
 import math
 import warnings
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -78,6 +78,10 @@ from sigmf_zarr.store._common import (
     index_marker_error,
     mark_index_invalid,
 )
+from sigmf_zarr.store._transaction import (
+    _settled_on_failure,
+    replacement_transaction,
+)
 
 if TYPE_CHECKING:
     from sigmf_zarr.store._container import SigMFZarrStore
@@ -146,8 +150,30 @@ def _exact_samples(
     return converted
 
 
+_INT64_MAX = 2**63 - 1
+"""Greatest sample index that the SigMF schema allows."""
+
 _NAME_PREVIEW_LENGTH = 8
 """Greatest number of names that an error message lists."""
+
+
+def _check_sample_index(value: object, *, name: str) -> None:
+    """Require a sample index within the range of the SigMF schema.
+
+    The schema bounds `core:offset` and `core:sample_start` to the int64 range,
+    on which coordinate arithmetic relies.
+
+    Args:
+        value: Candidate sample index.
+        name: Field name for the error message.
+
+    Raises:
+        ValueError: If `value` is not an integer from 0 to 2**63 - 1.
+    """
+    if type(value) is not int or not 0 <= value <= _INT64_MAX:
+        raise ValueError(
+            f"{name} must be a nonnegative integer at most {_INT64_MAX}"
+        )
 
 
 def _check_reserved_signal_fields(
@@ -338,27 +364,39 @@ class SigMFRecording:
             sample_shape = _python_dimensions(sample_shape)
             sample_chunks = _python_dimensions(sample_chunks)
             sample_shards = _python_dimensions(sample_shards)
-        self._ensure_exists(
-            create=create,
-            overwrite=overwrite,
-            batched=batched,
-            sample_dtype=sample_dtype,
-            sample_shape=sample_shape,
-            sample_axes=sample_axes,
-            global_metadata=global_metadata,
-            captures=captures,
-            annotations=annotations,
-            channel_metadata=channel_metadata,
-            sample_chunks=sample_chunks,
-            sample_shards=sample_shards,
-            sample_compressor=sample_compressor,
-            sample_checksum=sample_checksum,
-        )
-        self._validate_metadata_attrs()
-        self._validate_sample_array_shape()
-        self._validate_item_metadata_array()
-        self._validate_channel_metadata_groups()
-        self._validate_sample_checksum()
+        # Only creation needs rollback. An open must not write or delete
+        # anything, even when the recording is damaged.
+        with (
+            replacement_transaction(
+                store._recordings_group,
+                recording_name,
+                overwrite=overwrite,
+                parents=(store._refresh_root(),),
+            )
+            if create
+            else nullcontext()
+        ):
+            self._ensure_exists(
+                create=create,
+                overwrite=overwrite,
+                batched=batched,
+                sample_dtype=sample_dtype,
+                sample_shape=sample_shape,
+                sample_axes=sample_axes,
+                global_metadata=global_metadata,
+                captures=captures,
+                annotations=annotations,
+                channel_metadata=channel_metadata,
+                sample_chunks=sample_chunks,
+                sample_shards=sample_shards,
+                sample_compressor=sample_compressor,
+                sample_checksum=sample_checksum,
+            )
+            self._validate_metadata_attrs()
+            self._validate_sample_array_shape()
+            self._validate_item_metadata_array()
+            self._validate_channel_metadata_groups()
+            self._validate_sample_checksum()
 
     def _validate_metadata_attrs(self) -> None:
         """Validate recording JSON attributes and stored dtype metadata.
@@ -618,6 +656,12 @@ class SigMFRecording:
             sample_axes=normalized_axes,
             channel_metadata=channel_metadata,
         )
+        # Reject malformed caller metadata before writing any arrays.
+        json_object(global_metadata or {}, name="global metadata")
+        recording_captures = json_object_list(captures or [], name="captures")
+        recording_annotations = json_object_list(
+            annotations or [], name="annotations"
+        )
         group = self._store._recordings_group.create_group(self.name)
         chunk_shape = sample_chunks or type(self)._default_creation_chunks(
             sample_dtype,
@@ -665,10 +709,8 @@ class SigMFRecording:
         group.attrs.update(
             {
                 "global": recording_global,
-                "captures": json_object_list(captures or [], name="captures"),
-                "annotations": json_object_list(
-                    annotations or [], name="annotations"
-                ),
+                "captures": recording_captures,
+                "annotations": recording_annotations,
             }
         )
 
@@ -1963,7 +2005,12 @@ class SigMFRecording:
         samples = self._samples_array
         original_shape = tuple(int(size) for size in samples.shape)
         try:
-            with self._mutation(metadata=True, samples=True):
+            # Restore the shape only after any failed or interrupted write
+            # finishes, so a late write cannot undo the restoration.
+            with (
+                _settled_on_failure(),
+                self._mutation(metadata=True, samples=True),
+            ):
                 yield samples
         finally:
             # Restore the shape even when the caller raises. The stored sample
@@ -2193,7 +2240,9 @@ class SigMFRecording:
         array = self._item_metadata_array
         original_shape = tuple(int(size) for size in array.shape)
         try:
-            with self._mutation(metadata=True):
+            # Restore the shape only after any failed or interrupted write
+            # finishes, so a late write cannot undo the restoration.
+            with _settled_on_failure(), self._mutation(metadata=True):
                 yield array
         finally:
             # Restore the shape even when the caller raises. The item axis
@@ -2336,7 +2385,9 @@ class SigMFRecording:
 
         Raises:
             ValueError: If the bundle has unknown keys, malformed SigMF
-                sections, storage-level overrides, or non-JSON values.
+                sections, storage-level overrides, a `core:offset` or capture
+                `core:sample_start` that is not an integer from 0 to 2**63 - 1,
+                or non-JSON values.
         """
         if value is None:
             return {}
@@ -2370,15 +2421,26 @@ class SigMFRecording:
                     f"{name} global metadata cannot override storage "
                     f"fields {sorted(forbidden)!r}"
                 )
+            _check_sample_index(
+                item_global.get("core:offset", 0),
+                name=f"{name} global metadata core:offset",
+            )
             normalized["global"] = dict(item_global)
         if "captures" in entry:
-            normalized["captures"] = cast(
-                JSONValue,
-                json_object_list(
-                    entry["captures"],
-                    name=f"{name} captures",
-                ),
+            captures = json_object_list(
+                entry["captures"],
+                name=f"{name} captures",
             )
+            for index, capture in enumerate(captures):
+                if "core:sample_start" in capture:
+                    cls._validate_capture_start(
+                        capture, name=f"{name} captures[{index}]"
+                    )
+                    _check_sample_index(
+                        capture["core:sample_start"],
+                        name=f"{name} captures[{index}] core:sample_start",
+                    )
+            normalized["captures"] = cast(JSONValue, captures)
         if "annotations" in entry:
             normalized["annotations"] = cast(
                 JSONValue,
@@ -2477,56 +2539,60 @@ class SigMFRecording:
     ) -> Array[Any]:
         """Create the checksummed per-item metadata array.
 
+        This operation raises `ValueError` if the array already exists and
+        overwrite is false.
+
         Args:
             encoded: Canonical JSON strings in item order.
             overwrite: Whether an existing array may be replaced.
 
         Returns:
             Writable backing item metadata array.
-
-        Raises:
-            ValueError: If the array already exists and overwrite is false.
         """
-        self._invalidate_integrity(metadata=True)
-        group = self._raw_group
-        if "item_metadata" in group:
-            if not overwrite:
-                raise ValueError(
-                    "Array 'item_metadata' already exists. Pass "
-                    "overwrite=True to replace it"
-                )
-            del group["item_metadata"]
-
-        # Appends grow this array, so its chunk length must not follow the
-        # first write. Matching the sample objects along the item axis keeps
-        # one-item appends from writing one object per item.
-        samples = self._samples_array
-        sample_items = int((samples.shards or samples.chunks)[0])
-        chunks = self._store.default_index_chunks(
-            max(len(encoded), sample_items)
+        _check_array_target(
+            self._raw_group, "item_metadata", kind="Array", overwrite=overwrite
         )
-        # Both physical formats store the same logical UTF-8 JSON strings, but
-        # their serializer and codec APIs are intentionally different.
-        if self._store.zarr_format == 2:
-            array = group.create_array(
-                "item_metadata",
-                shape=encoded.shape,
-                dtype=cast(Any, VariableLengthUTF8()),
-                chunks=chunks,
-                compressor=NumcodecsZstd(),
-                filters=[NumcodecsVLenUTF8(), NumcodecsCRC32C()],
+        with replacement_transaction(
+            self._raw_group,
+            "item_metadata",
+            overwrite=overwrite,
+            parents=(self._store._refresh_root(), self._raw_group),
+        ):
+            self._invalidate_integrity(metadata=True)
+            group = self._raw_group
+            if "item_metadata" in group:
+                del group["item_metadata"]
+
+            # Appends grow this array, so its chunk length must not follow the
+            # first write. Matching the sample objects along the item axis
+            # keeps one-item appends from writing one object per item.
+            samples = self._samples_array
+            sample_items = int((samples.shards or samples.chunks)[0])
+            chunks = self._store.default_index_chunks(
+                max(len(encoded), sample_items)
             )
-        else:
-            array = group.create_array(
-                "item_metadata",
-                shape=encoded.shape,
-                dtype=cast(Any, VariableLengthUTF8()),
-                chunks=chunks,
-                serializer=VLenUTF8Codec(),
-                compressors=(ZstdCodec(), Crc32cCodec()),
-            )
-        array[:] = encoded
-        return array
+            # Both formats store UTF-8 JSON strings through different
+            # serializer and codec APIs.
+            if self._store.zarr_format == 2:
+                array = group.create_array(
+                    "item_metadata",
+                    shape=encoded.shape,
+                    dtype=cast(Any, VariableLengthUTF8()),
+                    chunks=chunks,
+                    compressor=NumcodecsZstd(),
+                    filters=[NumcodecsVLenUTF8(), NumcodecsCRC32C()],
+                )
+            else:
+                array = group.create_array(
+                    "item_metadata",
+                    shape=encoded.shape,
+                    dtype=cast(Any, VariableLengthUTF8()),
+                    chunks=chunks,
+                    serializer=VLenUTF8Codec(),
+                    compressors=(ZstdCodec(), Crc32cCodec()),
+                )
+            array[:] = encoded
+            return array
 
     def set_item_metadata(
         self,
@@ -2851,12 +2917,203 @@ class SigMFRecording:
         entry.setdefault("core:sample_start", sample_start)
         self._raw_group.attrs["captures"] = [*self.captures, entry]
 
+    @staticmethod
+    def _validate_capture_start(entry: JSONObject, *, name: str) -> None:
+        """Require a nonnegative integer capture start.
+
+        Args:
+            entry: Capture record to check.
+            name: Capture name for validation errors.
+
+        Raises:
+            ValueError: If `core:sample_start` is missing, negative, Boolean,
+                or not an integer.
+        """
+        start = entry.get("core:sample_start")
+        if type(start) is not int or start < 0:
+            raise ValueError(
+                f"{name} must have a nonnegative integer core:sample_start"
+            )
+
+    @classmethod
+    def _normalize_append_captures(
+        cls,
+        captures: Sequence[JSONObject],
+        *,
+        offset: JSONValue,
+        name: str,
+    ) -> list[JSONValue]:
+        """Validate one item's captures and default its initial sample start.
+
+        Args:
+            captures: Capture records for one appended item.
+            offset: Resolved `core:offset` for the item, or zero.
+            name: Capture-list name for validation errors.
+
+        Returns:
+            Detached capture records with explicit time-sample starts.
+
+        Raises:
+            ValueError: If captures are malformed or a sample start is missing,
+                negative, or not an integer.
+        """
+        # Untyped callers can pass any value.
+        if not isinstance(  # type: ignore[redundant-expr]
+            captures, Sequence
+        ) or isinstance(captures, str | bytes):  # type: ignore[unreachable]
+            raise ValueError(f"Expected {name} to be a sequence of captures")
+        entries = json_object_list(list(captures), name=name)
+        result: list[JSONValue] = []
+        for index, entry in enumerate(entries):
+            if index == 0:
+                entry.setdefault("core:sample_start", offset)
+            cls._validate_capture_start(entry, name=f"{name}[{index}]")
+            result.append(entry)
+        return result
+
+    def _encode_append_metadata(
+        self,
+        count: int,
+        *,
+        item_metadata: Sequence[JSONObject | None] | None,
+        item_captures: Sequence[Sequence[JSONObject] | None] | None,
+    ) -> list[str] | None:
+        """Prepare aligned item metadata before an append changes storage.
+
+        Args:
+            count: Number of appended items.
+            item_metadata: Optional metadata bundles for the appended items.
+            item_captures: Optional capture lists for the appended items.
+
+        Returns:
+            Encoded bundles, or `None` when neither argument is supplied.
+
+        Raises:
+            ValueError: If counts differ, metadata is invalid, or both
+                arguments supply captures for the same item.
+        """
+        # Untyped callers can pass any value.
+        if item_captures is not None and (
+            not isinstance(  # type: ignore[redundant-expr]
+                item_captures, Sequence
+            )
+            or isinstance(item_captures, str | bytes)  # type: ignore[unreachable]
+        ):
+            raise ValueError("Expected item_captures to be a sequence")
+        for name, values in (
+            ("metadata", item_metadata),
+            ("captures", item_captures),
+        ):
+            if values is not None and len(values) != count:
+                raise ValueError(
+                    f"Expected {name} for {count} appended items, "
+                    f"got {len(values)}"
+                )
+        if item_captures is None:
+            return (
+                None
+                if item_metadata is None
+                else type(self)._encode_item_metadata(item_metadata)
+            )
+        shared_offset = self.global_metadata.get("core:offset", 0)
+        encoded = []
+        for index, captures in enumerate(item_captures):
+            entry = self._normalize_item_metadata_entry(
+                None if item_metadata is None else item_metadata[index],
+                name=f"item_metadata[{index}]",
+            )
+            if captures is not None:
+                if "captures" in entry:
+                    raise ValueError(
+                        f"Captures supplied in both item_captures[{index}] "
+                        f"and item_metadata[{index}]"
+                    )
+                item_global = cast(JSONObject, entry.get("global", {}))
+                entry["captures"] = self._normalize_append_captures(
+                    captures,
+                    offset=item_global.get("core:offset", shared_offset),
+                    name=f"item_captures[{index}]",
+                )
+            encoded.append(
+                self._encode_item_metadata_entry(entry, item_index=index)
+            )
+        return encoded
+
+    @contextmanager
+    def _length_change_rollback(
+        self, *, values_replaced: bool = False
+    ) -> Generator[None, None, None]:
+        """Restore consistent lengths and attributes if a resize fails.
+
+        Appends and `set_samples()` resize the sample array, resize item
+        metadata, and update attributes in separate writes. An exception
+        between them would leave lengths that disagree and an unopenable
+        recording. On failure, arrays return to their original lengths, and
+        index markers and recording and store attributes are restored. Process
+        crashes are not covered.
+
+        Args:
+            values_replaced: Whether the operation may overwrite existing
+                sample values. If so, rollback keeps the sample hashes and
+                `core:sha512` absent, because restored lengths do not restore
+                overwritten values.
+
+        Yields:
+            Control to the resizing operation.
+
+        Raises:
+            BaseException: If the protected operation fails. The original
+                exception propagates after cleanup.
+        """
+        samples = self._samples_array
+        sample_shape = tuple(int(size) for size in samples.shape)
+        item_length = (
+            int(self._item_metadata_array.shape[0])
+            if self.has_item_metadata
+            else None
+        )
+        recording_attrs = self._raw_group.attrs.asdict()
+        root_attrs = self._store._refresh_root().attrs.asdict()
+        index_attrs = {
+            name: index.attrs.asdict()
+            for name, index in members(self._indexes_group, max_depth=None)
+            if isinstance(index, Array)
+        }
+        try:
+            # Zarr can still be writing resized metadata or chunks after a
+            # failure or interrupt. Restore only after those writes finish,
+            # so a late write cannot undo the restoration.
+            with _settled_on_failure():
+                yield
+        except BaseException:
+            # Truncation discards only appended positions. Earlier values are
+            # unchanged unless the operation replaced them.
+            self._samples_array.resize(sample_shape)
+            if item_length is not None:
+                self._item_metadata_array.resize((item_length,))
+            elif self.has_item_metadata:
+                del self._raw_group["item_metadata"]
+            for name, attrs in index_attrs.items():
+                self._indexes_group[name].attrs.put(attrs)
+            if values_replaced:
+                recording_attrs.pop(INTEGRITY_ATTR, None)
+                global_metadata = dict(
+                    cast(JSONObject, recording_attrs.get("global", {}))
+                )
+                global_metadata.pop(SHA512_KEY, None)
+                recording_attrs["global"] = global_metadata
+                root_attrs.pop(INTEGRITY_ATTR, None)
+            self._raw_group.attrs.put(recording_attrs)
+            self._store._refresh_root().attrs.put(root_attrs)
+            raise
+
     def _append_batched_samples(
         self,
         sample_array: npt.NDArray[Any],
         *,
         capture: JSONObject | None,
         item_metadata: Sequence[JSONObject | None] | None,
+        item_captures: Sequence[Sequence[JSONObject] | None] | None,
     ) -> None:
         """Append one batch of samples to a batched recording.
 
@@ -2864,6 +3121,7 @@ class SigMFRecording:
             sample_array: Batch of samples with shape `(N, *sample_shape)`.
             capture: Optional capture metadata for the appended batch.
             item_metadata: Optional metadata bundle for each appended item.
+            item_captures: Optional capture list for each appended item.
 
         Raises:
             ValueError: If rank differs from the sample array rank, the
@@ -2882,15 +3140,10 @@ class SigMFRecording:
             )
 
         append_count = int(sample_array.shape[0])
-        if item_metadata is not None and len(item_metadata) != append_count:
-            raise ValueError(
-                f"Expected metadata for {append_count} appended items, got "
-                f"{len(item_metadata)}"
-            )
-        encoded_item_metadata = (
-            None
-            if item_metadata is None
-            else type(self)._encode_item_metadata(item_metadata)
+        encoded_item_metadata = self._encode_append_metadata(
+            append_count,
+            item_metadata=item_metadata,
+            item_captures=item_captures,
         )
         if append_count == 0:
             if capture is not None:
@@ -2903,29 +3156,31 @@ class SigMFRecording:
 
         start = len(self)
         stop = start + append_count
-        if append_count:
-            # Existing item indexes no longer align after the axis grows.
-            self._invalidate_axis_indexes("item")
-        with self._mutation(metadata=True, samples=True):
-            samples = self._samples_array
-            samples.resize((stop, *self.sample_shape))
-            samples[start:stop] = sample_array
+        sample_shape = self.sample_shape
+        with self._length_change_rollback():
+            if append_count:
+                # Existing item indexes no longer align after the axis grows.
+                self._invalidate_axis_indexes("item")
+            with self._mutation(metadata=True, samples=True):
+                samples = self._samples_array
+                samples.resize((stop, *sample_shape))
+                samples[start:stop] = sample_array
 
-        if self.has_item_metadata:
-            values = encoded_item_metadata or ["{}"] * append_count
-            self._item_metadata_array.resize((stop,))
-            self._item_metadata_array[start:stop] = np.asarray(
-                values,
-                dtype=object,
-            )
-        elif encoded_item_metadata is not None:
-            self._create_item_metadata_array(
-                np.asarray(
-                    ["{}"] * start + encoded_item_metadata, dtype=object
-                ),
-                overwrite=False,
-            )
-        self._append_capture(capture, sample_start=start)
+            if self.has_item_metadata:
+                values = encoded_item_metadata or ["{}"] * append_count
+                self._item_metadata_array.resize((stop,))
+                self._item_metadata_array[start:stop] = np.asarray(
+                    values,
+                    dtype=object,
+                )
+            elif encoded_item_metadata is not None:
+                self._create_item_metadata_array(
+                    np.asarray(
+                        ["{}"] * start + encoded_item_metadata, dtype=object
+                    ),
+                    overwrite=False,
+                )
+            self._append_capture(capture, sample_start=start)
 
     def _append_unbatched_samples(
         self,
@@ -2980,23 +3235,24 @@ class SigMFRecording:
             return
         shape = [int(dim) for dim in self._samples_array.shape]
         shape[time_axis] = stop
-        if stop != start:
-            # A longer time axis invalidates every dense time-aligned index.
-            self._invalidate_axis_indexes("time")
-        with self._mutation(metadata=True, samples=True):
-            samples = self._samples_array
-            samples.resize(tuple(shape))
+        with self._length_change_rollback():
+            if stop != start:
+                # A longer time axis invalidates every time-aligned index.
+                self._invalidate_axis_indexes("time")
+            with self._mutation(metadata=True, samples=True):
+                samples = self._samples_array
+                samples.resize(tuple(shape))
 
-            key: list[slice] = [slice(None)] * samples.ndim
-            key[time_axis] = slice(start, stop)
-            samples[tuple(key)] = sample_array
+                key: list[slice] = [slice(None)] * samples.ndim
+                key[time_axis] = slice(start, stop)
+                samples[tuple(key)] = sample_array
 
-        metadata = dict(self.global_metadata)
-        metadata[f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
-            int(dim) for dim in shape
-        ]
-        self._raw_group.attrs["global"] = metadata
-        self._append_capture(capture, sample_start=capture_start)
+            metadata = dict(self.global_metadata)
+            metadata[f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
+                int(dim) for dim in shape
+            ]
+            self._raw_group.attrs["global"] = metadata
+            self._append_capture(capture, sample_start=capture_start)
 
     def append_samples(
         self,
@@ -3004,20 +3260,33 @@ class SigMFRecording:
         *,
         capture: JSONObject | None = None,
         item_metadata: Sequence[JSONObject | None] | None = None,
+        item_captures: Sequence[Sequence[JSONObject] | None] | None = None,
     ) -> None:
         """Append samples to a recording.
 
         Batched recordings append along the leading `item` axis. Unbatched
-        recordings append along the explicit `time` axis.
+        recordings append along the explicit `time` axis. An append of zero
+        items or samples validates its arguments and changes nothing. It must
+        not supply `capture`, because a capture describes at least one sample.
 
         Args:
             samples: Samples to append.
-            capture: Optional capture metadata for the appended samples. When
-                provided, `core:sample_start` defaults to the old item index
-                for batched recordings or the old time sample count for
-                unbatched recordings.
+            capture: Optional shared capture metadata. When provided,
+                `core:sample_start` defaults to the old item index for batched
+                recordings. For unbatched recordings, it defaults to
+                `core:offset`, or zero when absent, plus the old time sample
+                count.
             item_metadata: Optional metadata bundle for each appended item.
                 Only valid for batched recordings.
+            item_captures: One capture list or `None` per appended item. Only
+                valid for batched recordings. Each list is stored in that
+                item's metadata. The first capture defaults to the item's
+                resolved `core:offset`, or zero. Later captures must provide
+                `core:sample_start`. Starts are nonnegative integer time-sample
+                coordinates within the item's source. Timestamps are never
+                broadcast or inferred. An item must not supply captures through
+                both this argument and `item_metadata`. Input metadata is
+                copied and validated before storage changes.
 
         Raises:
             ValueError: If rank differs from the sample array rank or any fixed
@@ -3036,11 +3305,13 @@ class SigMFRecording:
                 sample_array,
                 capture=capture,
                 item_metadata=item_metadata,
+                item_captures=item_captures,
             )
             return
-        if item_metadata is not None:
+        if item_metadata is not None or item_captures is not None:
             raise ValueError(
-                "item_metadata is only supported for batched recordings"
+                "item_metadata and item_captures are only supported "
+                "for batched recordings"
             )
         self._append_unbatched_samples(sample_array, capture=capture)
 
@@ -3086,18 +3357,19 @@ class SigMFRecording:
         if new_time_length == 0:
             raise ValueError("The time axis must contain at least one sample")
         sample_array = _exact_samples(sample_array, self._samples_array.dtype)
-        if new_time_length != old_time_length:
-            self._invalidate_axis_indexes("time")
-        with self._mutation(metadata=True, samples=True):
-            samples_array = self._samples_array
-            samples_array.resize(sample_shape)
-            samples_array[:] = sample_array
+        with self._length_change_rollback(values_replaced=True):
+            if new_time_length != old_time_length:
+                self._invalidate_axis_indexes("time")
+            with self._mutation(metadata=True, samples=True):
+                samples_array = self._samples_array
+                samples_array.resize(sample_shape)
+                samples_array[:] = sample_array
 
-        metadata = dict(self.global_metadata)
-        metadata[f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
-            int(dim) for dim in sample_shape
-        ]
-        self._raw_group.attrs["global"] = metadata
+            metadata = dict(self.global_metadata)
+            metadata[f"{self.ZARR_EXTENSION_NAMESPACE}:sample-shape"] = [
+                int(dim) for dim in sample_shape
+            ]
+            self._raw_group.attrs["global"] = metadata
 
     def info(self) -> str:
         """Return a human-readable summary of one recording.
@@ -3150,6 +3422,7 @@ class SigMFRecording:
         compressors: CompressorsLike = "auto",
         compressor: CompressorLike = "auto",
         serializer: SerializerLike = "auto",
+        attributes: JSONObject | None = None,
     ) -> Array[Any]:
         """Create one managed array, optionally at a nested path.
 
@@ -3168,6 +3441,7 @@ class SigMFRecording:
             compressors: Optional compressors configuration.
             compressor: Optional single-compressor configuration.
             serializer: Optional serializer configuration.
+            attributes: Validated attributes written before committing.
 
         Returns:
             Created Zarr array.
@@ -3184,18 +3458,27 @@ class SigMFRecording:
             compressor=compressor,
             serializer=serializer,
         )
-        self._invalidate_integrity(metadata=True)
-        return self._store.create_array(
+        with replacement_transaction(
             group,
             name,
-            values,
             overwrite=overwrite,
-            chunks=chunks,
-            shards=shards,
-            compressors=compressors,
-            compressor=compressor,
-            serializer=serializer,
-        )
+            parents=(self._store._refresh_root(), self._raw_group),
+        ):
+            self._invalidate_integrity(metadata=True)
+            array = self._store.create_array(
+                group,
+                name,
+                values,
+                overwrite=overwrite,
+                chunks=chunks,
+                shards=shards,
+                compressors=compressors,
+                compressor=compressor,
+                serializer=serializer,
+            )
+            if attributes is not None:
+                array.attrs.update(attributes)
+            return array
 
     def add_extension_array(
         self,
@@ -3305,15 +3588,6 @@ class SigMFRecording:
                 f"match axis {axis!r} length {axis_length}"
             )
 
-        index = self._create_array(
-            self._indexes_group,
-            index_name,
-            value_array,
-            overwrite=overwrite,
-            chunks=(
-                chunks or self._store.default_index_chunks(len(value_array))
-            ),
-        )
         attrs: JSONObject = {
             "axis": axis,
             "field": field,
@@ -3323,7 +3597,16 @@ class SigMFRecording:
             attrs["unit"] = unit
         if labels is not None:
             attrs["labels"] = list(labels)
-        index.attrs.update(attrs)
+        index = self._create_array(
+            self._indexes_group,
+            index_name,
+            value_array,
+            overwrite=overwrite,
+            attributes=json_object(attrs, name="index attributes"),
+            chunks=(
+                chunks or self._store.default_index_chunks(len(value_array))
+            ),
+        )
         return ReadOnlyArray(index)
 
     def index(self, index_name: str) -> ReadOnlyArray:
