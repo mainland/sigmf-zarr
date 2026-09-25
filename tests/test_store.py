@@ -1304,6 +1304,51 @@ def test_decode_json_index_rejects_non_object_entries(tmp_path: Path) -> None:
             store.decode_json_index(name)
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_object_indexes_require_strings(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Object index values must not be converted to text with str().
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create(
+        "rec", batched=True, sample_shape=(4,), sample_axes=("time",)
+    )
+    recording.append_samples(np.zeros((3, 4), dtype=np.float32))
+    recording.add_index(
+        "mixed",
+        np.array(["a", "b", "c"], dtype=object),
+        axis="item",
+        field="t:m",
+    )
+    store.update_integrity()
+    for values in (
+        np.array([7, "seven", None], dtype=object),
+        np.array(["a", "b", None], dtype=object),
+    ):
+        for overwrite in (False, True):
+            with pytest.raises(ValueError, match="must be strings"):
+                recording.add_index(
+                    "mixed" if overwrite else "new",
+                    values,
+                    axis="item",
+                    field="t:m",
+                    overwrite=overwrite,
+                )
+    with pytest.raises(ValueError, match=r"json\.dumps"):
+        store.add_index("objects", np.array([{"a": 1}, {"b": None}]))
+    assert recording.index("mixed")[:].tolist() == ["a", "b", "c"]
+    assert "new" not in recording.indexes
+    assert "objects" not in store.indexes
+    assert store.verify_integrity()
+
+
 def test_recording_open_rejects_invalid_sample_axes(tmp_path: Path) -> None:
     """Opening should reject invalid sample-axis metadata.
 
@@ -1549,6 +1594,58 @@ def test_object_strings_keep_trailing_nul_characters(
     recording.add_index("labels", values, axis="item", field="test:label")
     assert list(store.index("names")[:]) == list(values)
     assert list(recording.index("labels")[:]) == list(values)
+
+
+@pytest.mark.parametrize(
+    "extent", [np.timedelta64(1, "ns"), np.timedelta64(1, "D")]
+)
+def test_duration_cannot_start_replacement(
+    tmp_path: Path, extent: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject a duration before moving a recording or a managed array.
+
+    Args:
+        tmp_path: Temporary store directory.
+        extent: Duration passed as an array extent.
+        monkeypatch: Instrument the recording's transaction boundary.
+    """
+    with SigMFZarrStore.create(tmp_path / "shape.zarr") as store:
+        rec = store.recordings.create("rec", sample_shape=(2,))
+        rec.add_extension_array("test/data", [1, 2])
+        rec.add_index("values", [1, 2], axis="time", field="test:id")
+        store.update_integrity()
+
+        def unexpected_replacement(*args: object, **kwargs: object) -> None:
+            """Fail if invalid extents reach the mutation boundary.
+
+            Args:
+                *args: Positional arguments supplied by the caller.
+                **kwargs: Keyword arguments supplied by the caller.
+            """
+            pytest.fail("Invalid dimensions started a replacement transaction")
+
+        monkeypatch.setattr(
+            "sigmf_zarr.store._recording.replacement_transaction",
+            unexpected_replacement,
+        )
+        with pytest.raises(ValueError, match="integer"):
+            store.recordings.create(
+                "rec", sample_shape=(extent,), overwrite=True
+            )
+        with pytest.raises(ValueError, match="integer"):
+            rec.add_extension_array(
+                "test/data", [3, 4], chunks=(extent,), overwrite=True
+            )
+        with pytest.raises(ValueError, match="integer"):
+            rec.add_index(
+                "values",
+                [3, 4],
+                axis="time",
+                field="test:id",
+                chunks=(extent,),
+                overwrite=True,
+            )
+        assert store.verify_integrity()
 
 
 def test_recording_open_rejects_invalid_sample_shape_rank(

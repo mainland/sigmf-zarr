@@ -1186,77 +1186,83 @@ class SigMFZarrStore:
                 "Object array values must be strings. Encode other values, "
                 "such as JSON objects, as strings with json.dumps()"
             )
-        # Resolve every encoding option before any write, so a rejected option
-        # neither invalidates hashes nor moves an existing array.
+        # Resolve every encoding option before the transaction, so a rejected
+        # option neither invalidates hashes nor moves an existing array.
         compressors, compressor = self._resolve_encoding(
             shards=shards,
             compressors=compressors,
             compressor=compressor,
             serializer=serializer,
         )
-        self._invalidate_metadata_integrity()
-        # Zarr paths always use "/" separators, independently of the OS.
-        name_path = PurePosixPath(name)
-        array_name = name_path.name
-        array_group = (
-            group
-            if name_path.parent == PurePosixPath(".")
-            else group.require_group(str(name_path.parent))
-        )
+        with replacement_transaction(
+            group,
+            name,
+            overwrite=overwrite,
+            parents=(self._refresh_root(),),
+        ):
+            self._invalidate_metadata_integrity()
+            # Zarr paths always use "/" separators, independently of the OS.
+            name_path = PurePosixPath(name)
+            array_name = name_path.name
+            array_group = (
+                group
+                if name_path.parent == PurePosixPath(".")
+                else group.require_group(str(name_path.parent))
+            )
 
-        if array_name in array_group:
-            if overwrite:
-                del array_group[array_name]
+            if array_name in array_group:
+                if overwrite:
+                    del array_group[array_name]
+                else:
+                    raise ValueError(
+                        f"Array {name!r} already exists. Pass overwrite=True "
+                        "to replace it"
+                    )
+
+            string_data = value_array.dtype.kind in {"U", "O"}
+            if string_data and serializer == "auto":
+                # UTF-8 codecs own the wire representation instead of fixing a
+                # NumPy Unicode width. Object values are already strings.
+                # Converting them through dtype `U` would strip trailing NUL
+                # characters.
+                value_array = (
+                    value_array.copy()
+                    if value_array.dtype.kind == "O"
+                    else value_array.astype(object)
+                )
+                if self.zarr_format == 3:
+                    serializer = VLenUTF8Codec()
+
+            resolved_chunks: tuple[int, ...] | Literal["auto"]
+            if chunks is not None:
+                resolved_chunks = chunks
+            elif value_array.ndim == 1:
+                resolved_chunks = self.default_index_chunks(len(value_array))
             else:
-                raise ValueError(
-                    f"Array {name!r} already exists. Pass overwrite=True "
-                    "to replace it"
+                # Zarr's automatic shape bounds the chunk size for any rank. A
+                # zero-dimensional array has a single chunk.
+                resolved_chunks = "auto"
+
+            if self.zarr_format == 2:
+                return type(self)._create_array_v2(
+                    array_group,
+                    array_name,
+                    value_array,
+                    chunks=resolved_chunks,
+                    compressor=compressor,
+                    string_data=string_data,
                 )
 
-        string_data = value_array.dtype.kind in {"U", "O"}
-        if string_data and serializer == "auto":
-            # UTF-8 codecs own the wire representation instead of fixing a
-            # NumPy Unicode width. Object values are already strings.
-            # Converting them through dtype `U` would strip trailing NUL
-            # characters.
-            value_array = (
-                value_array.copy()
-                if value_array.dtype.kind == "O"
-                else value_array.astype(object)
-            )
-            if self.zarr_format == 3:
-                serializer = VLenUTF8Codec()
-
-        resolved_chunks: tuple[int, ...] | Literal["auto"]
-        if chunks is not None:
-            resolved_chunks = chunks
-        elif value_array.ndim == 1:
-            resolved_chunks = self.default_index_chunks(len(value_array))
-        else:
-            # Zarr's automatic shape bounds the chunk size for any rank. A
-            # zero-dimensional array has a single chunk.
-            resolved_chunks = "auto"
-
-        if self.zarr_format == 2:
-            return type(self)._create_array_v2(
+            return type(self)._create_array_v3(
                 array_group,
                 array_name,
                 value_array,
                 chunks=resolved_chunks,
-                compressor=compressor,
+                shards=shards,
+                compressors=compressors,
+                serializer=serializer,
                 string_data=string_data,
             )
-
-        return type(self)._create_array_v3(
-            array_group,
-            array_name,
-            value_array,
-            chunks=resolved_chunks,
-            shards=shards,
-            compressors=compressors,
-            serializer=serializer,
-            string_data=string_data,
-        )
 
     def _resolve_encoding(
         self,
