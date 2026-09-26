@@ -1127,6 +1127,90 @@ def test_one_item_appends_do_not_fix_item_metadata_chunks(
     assert recording._item_metadata_array.nchunks_initialized == 1
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("batched", [False, True])
+def test_empty_append_without_capture_keeps_hashes(
+    tmp_path: Path, zarr_format: int, batched: bool
+) -> None:
+    """An append of nothing must not change the recording or its hashes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format.
+        batched: Whether the recording has an item axis.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec",
+        batched=batched,
+        sample_shape=(2, 4),
+        sample_axes=("channel", "time"),
+    )
+    recording.append_samples(np.ones((1, 2, 4) if batched else (2, 4)))
+    if not batched:
+        recording.update_sha512()
+    recording.update_integrity()
+    store.update_integrity()
+    attributes = recording._raw_group.attrs.asdict()
+    store_attributes = store._refresh_root().attrs.asdict()
+
+    if batched:
+        recording.append_samples(np.ones((0, 2, 4)), item_metadata=[])
+    else:
+        recording.append_samples(np.ones((2, 0)))
+
+    assert recording._raw_group.attrs.asdict() == attributes
+    assert store._refresh_root().attrs.asdict() == store_attributes
+    assert not recording.has_item_metadata
+    assert validate_store(store, require_integrity=True).valid
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("batched", [False, True])
+def test_empty_append_with_capture_is_rejected(
+    tmp_path: Path, zarr_format: int, batched: bool
+) -> None:
+    """A capture must describe at least one appended sample.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format.
+        batched: Whether the recording has an item axis.
+    """
+    path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec",
+        batched=batched,
+        sample_shape=(2, 4),
+        sample_axes=("channel", "time"),
+    )
+    recording.append_samples(np.ones((1, 2, 4) if batched else (2, 4)))
+    store.update_integrity()
+    before = {
+        entry.relative_to(path): entry.read_bytes()
+        for entry in path.rglob("*")
+        if entry.is_file()
+    }
+
+    with pytest.raises(ValueError, match="at least one"):
+        recording.append_samples(
+            np.ones((0, 2, 4) if batched else (2, 0)),
+            capture={"core:frequency": 1.0},
+        )
+
+    assert {
+        entry.relative_to(path): entry.read_bytes()
+        for entry in path.rglob("*")
+        if entry.is_file()
+    } == before
+    assert validate_store(store, require_integrity=True).valid
+
+
 def test_append_samples_keeps_item_metadata_aligned(tmp_path: Path) -> None:
     """Batched appends should extend item metadata with explicit defaults.
 

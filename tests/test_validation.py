@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import numpy as np
 import pytest
 import zarr
 
 from sigmf_zarr.integrity import INTEGRITY_ATTR
-from sigmf_zarr.json import json_object
-from sigmf_zarr.store import SigMFZarrStore
+from sigmf_zarr.json import json_object, json_object_list, json_value
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._common import ZarrFormat
 from sigmf_zarr.validation import (
     ValidationIssue,
@@ -110,6 +110,101 @@ def test_validate_store_accepts_complete_hashed_store(
     assert report.issues == ()
 
 
+def test_validate_store_reports_dtype_and_index_corruption(
+    tmp_path: Path,
+) -> None:
+    """Validation should aggregate resource paths for malformed content.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    metadata = dict(recording.global_metadata)
+    metadata["sigmf-zarr:dtype"] = "<f8"
+    recording._raw_group.attrs["global"] = metadata
+    recording._indexes_group["quality"].attrs["axis"] = "missing"
+
+    report = validate_store(store)
+
+    assert report.valid is False
+    assert any(issue.path == "recordings/rec" for issue in report.issues)
+    assert "dtype" in report.format()
+
+
+def test_validation_reports_missing_stale_and_unsupported_integrity(
+    tmp_path: Path,
+) -> None:
+    """Integrity policy failures should produce stable resource issues.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    recording._samples_array[0] = np.float32(99.0)
+
+    stale = validate_store(store, require_integrity=True)
+
+    assert stale.valid is False
+    assert any(
+        issue.path == "recordings/rec" and "do not match" in issue.message
+        for issue in stale.issues
+    )
+    assert stale.as_dict()["valid"] is False
+
+    integrity = dict(recording.integrity)
+    integrity["version"] = 999
+    recording._raw_group.attrs[INTEGRITY_ATTR] = integrity
+
+    unsupported = validate_store(store)
+
+    assert any(
+        issue.path == "recordings/rec" and "unsupported" in issue.message
+        for issue in unsupported.issues
+    )
+
+    recording._raw_group.attrs.pop(INTEGRITY_ATTR)
+    missing = validate_store(store, require_integrity=True)
+
+    assert any(
+        issue.path == "recordings/rec" and "required" in issue.message
+        for issue in missing.issues
+    )
+
+
+def test_validation_reports_missing_collection_recordings(
+    tmp_path: Path,
+) -> None:
+    """Collection references and invalid store indexes should be reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """  # pydoclint noqa: DOC501, DOC503
+    _, store = _validation_store(tmp_path)
+    collection = store.collections.create("broken")
+    # The managed API rejects dangling references. Write one directly, as an
+    # external writer could.
+    with collection.mutate() as group:
+        group.attrs["recording_ids"] = ["missing"]
+    store.add_index("fold", np.array([0], dtype=np.int8))
+    try:
+        with store.mutate_index("fold") as index:
+            index[0] = np.int8(1)
+            raise RuntimeError("stop")
+    except RuntimeError:
+        pass
+
+    report = validate_store(store, verify_integrity=False)
+
+    assert any(
+        issue.path == "collections/broken"
+        and "missing recordings" in issue.message
+        for issue in report.issues
+    )
+    assert any(issue.path == "indexes/fold" for issue in report.issues)
+
+
 def _corrupt_first_sample_chunk(store_path: Path) -> None:
     """Flip one byte in the first stored sample chunk.
 
@@ -156,6 +251,147 @@ def test_validation_reports_corrupted_sample_chunks(
         issue.path == "recordings/rec" and "checksum" in issue.message
         for issue in report.issues
     )
+
+
+def test_json_helpers_reject_non_json_metadata() -> None:
+    """Metadata validation should reject malformed and non-finite values.
+
+    Raises:
+        AssertionError: If a helper accepts a malformed or nonfinite value.
+    """
+    for value in (float("nan"), {1: "value"}, object()):
+        try:
+            json_value(value, name="test value")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected invalid JSON value {value!r}")
+
+    for helper, value in ((json_object, []), (json_object_list, {})):
+        try:
+            helper(value, name="test value")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected invalid JSON container")
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_nested_store_index_failure_cannot_be_rehashed(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Reject incomplete nested indexes until a writer repairs them.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        zarr_format: Physical Zarr format to exercise.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    store.add_index("nested/fold", [1, 2])
+
+    def interrupt() -> None:
+        """Write one value, then abandon the index mutation.
+
+        Raises:
+            RuntimeError: After the first write to the index.
+        """
+        with store.mutate_index("nested/fold") as index:
+            index[0] = 3
+            raise RuntimeError("incomplete")
+
+    with pytest.raises(RuntimeError, match="incomplete"):
+        interrupt()
+
+    report = validate_store(store)
+    assert not report.valid
+    assert report.indexes_checked == 1
+    assert report.issues[0].path == "indexes/nested/fold"
+    with pytest.raises(ValueError, match=r"nested/fold.*invalid"):
+        store.update_integrity()
+    assert not store.verify_integrity()
+
+    with store.mutate_index("nested/fold") as index:
+        index[:] = [3, 4]
+    store.update_integrity()
+    assert store.verify_integrity()
+    assert validate_store(store, require_integrity=True).valid
+
+
+@pytest.mark.parametrize("field", ["metadata", "recording_ids"])
+def test_collection_requires_declared_attributes(
+    tmp_path: Path, field: str
+) -> None:
+    """Report absent collection fields instead of substituting defaults.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        field: Required collection attribute to remove.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    collection = store.collections.create("all")
+    # A failed managed mutation restores the field, so remove it the way an
+    # external writer would.
+    del collection._raw_group.attrs[field]
+    report = validate_store(store)
+    assert not report.valid
+    assert report.collections_checked == 1
+    assert report.issues[0].path == "collections/all"
+    assert field in report.issues[0].message
+
+
+def _damage_metadata_document(group_path: Path, damage: str) -> None:
+    """Make one group's attribute document unreadable.
+
+    Args:
+        group_path: Local Zarr group directory.
+        damage: Kind of damage to apply.
+    """
+    v3_document = group_path / "zarr.json"
+    document = v3_document if v3_document.exists() else group_path / ".zattrs"
+    text = document.read_text()
+    if damage == "truncated":
+        document.write_text(text[: len(text) // 2])
+        return
+    value = "9" * 5000 if damage == "long-integer" else "[" * 100_000
+    if damage == "deep":
+        value += "]" * 100_000
+    decoded = json.loads(text)
+    decoded.pop("attributes" if document is v3_document else "x:bad", None)
+    encoded = json.dumps(decoded)
+    document.write_text(encoded[:-1] + f', "x:bad": {value}}}')
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("damage", ["truncated", "long-integer", "deep"])
+@pytest.mark.parametrize("kind", ["recordings", "collections"])
+def test_validation_reports_unreadable_child_documents(
+    tmp_path: Path, zarr_format: int, damage: str, kind: str
+) -> None:
+    """One unreadable child document must not hide the other resources.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        damage: Kind of damage to apply.
+        kind: Resource container holding the damaged child.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        store_path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    for name in ("bad", "good"):
+        store.recordings.create(name, sample_shape=(4,))
+    for name in ("bad", "good"):
+        store.collections.create(name, recording_ids=["good"])
+    _damage_metadata_document(store_path / kind / "bad", damage)
+
+    report = validate_store(store_path)
+
+    assert [issue.path for issue in report.issues] == [f"{kind}/bad"]
+    assert report.recordings_checked == 2
+    assert report.collections_checked == 2
 
 
 @pytest.mark.parametrize(
@@ -236,6 +472,68 @@ def test_validation_verifies_each_declared_hash(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_reports_non_finite_channel_and_index_attributes(
+    tmp_path: Path, zarr_format: int
+) -> None:
+    """Attributes that hashing cannot encode must be reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        store_path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec", sample_shape=(2, 4), sample_axes=("channel", "time")
+    )
+    recording.add_index(
+        "quality", np.zeros(4, dtype=np.int8), axis="time", field="x:q"
+    )
+    store.add_index("fold", np.zeros(1, dtype=np.int8))
+    # Another tool can write non-finite attributes directly.
+    root = zarr.open_group(store_path, mode="r+")
+    root["recordings/rec/channels/1"].attrs["x:gain"] = float("nan")
+    root["recordings/rec/indexes/quality"].attrs["x:limit"] = float("inf")
+    root["indexes/fold"].attrs["x:limit"] = float("-inf")
+
+    report = validate_store(store_path, verify_integrity=False)
+
+    assert [issue.path for issue in report.issues] == [
+        "indexes/fold",
+        "recordings/rec/channels/1",
+        "recordings/rec/indexes/quality",
+    ]
+    assert all("finite" in issue.message for issue in report.issues)
+
+
+def test_validation_reports_invalid_item_capture_starts(
+    tmp_path: Path,
+) -> None:
+    """Capture starts written by another tool must be checked.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path)
+    recording = store.recordings.create("rec", batched=True, sample_shape=(4,))
+    recording.append_samples(
+        np.zeros((2, 4), dtype=np.float32), item_metadata=[None, None]
+    )
+    item_metadata = zarr.open_array(
+        store_path, path="recordings/rec/item_metadata", mode="r+"
+    )
+    item_metadata[1] = json.dumps({"captures": [{"core:sample_start": -5}]})
+
+    report = validate_store(store_path, verify_integrity=False)
+
+    assert [issue.path for issue in report.issues] == ["recordings/rec"]
+    assert "core:sample_start" in report.issues[0].message
+
+
 def test_report_format_escapes_control_characters() -> None:
     """Formatted issue paths and messages contain no control characters."""
     report = ValidationReport(
@@ -265,6 +563,58 @@ def _edit_array_document(
 
 
 # Zarr format 3 cannot represent a null string fill value.
+
+
+def test_writer_item_metadata_fill_value_is_empty(tmp_path: Path) -> None:
+    """Writers produce the fill value that readers require.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    zarr_format: ZarrFormat
+    for zarr_format in (2, 3):
+        store = SigMFZarrStore.create(
+            tmp_path / f"v{zarr_format}.zarr", zarr_format=zarr_format
+        )
+        recording = store.recordings.create(
+            "rec", batched=True, sample_shape=(4,)
+        )
+        recording.append_samples(
+            np.zeros((2, 4), dtype=np.float32), item_metadata=[None, None]
+        )
+        assert recording.item_metadata_array.fill_value == ""
+
+
+def test_validation_reports_memory_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running out of memory while hashing is an issue, not a crash.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _, store = _validation_store(tmp_path)
+
+    def exhaust(self: SigMFRecording) -> NoReturn:
+        """Fail as a huge declared array would.
+
+        Args:
+            self: Recording being hashed.
+
+        Raises:
+            MemoryError: Always.
+        """
+        del self
+        raise MemoryError("Unable to allocate 7.28 TiB")
+
+    monkeypatch.setattr(SigMFRecording, "calculate_metadata_sha512", exhaust)
+
+    report = validate_store(store)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        ("recordings/rec", "out of memory: Unable to allocate 7.28 TiB")
+    ]
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
