@@ -13,9 +13,11 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
+import sigmf_zarr
 import sigmf_zarr._import_limits as import_limits
 import sigmf_zarr.radioml2016 as radioml2016
 import sigmf_zarr.radioml2018 as radioml2018
+from sigmf_zarr.cli.sigmf import SigMFCommand
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._common import ZarrFormat
 
@@ -165,6 +167,31 @@ def test_import_radioml2018_dataset_streams_hdf5_batches(
     )
     assert recording.global_metadata["radioml:dataset_version"] == "2018"
     assert recording.global_metadata["radioml:source_dataset"] is None
+
+
+def test_radioml2018_command_line_defaults_source_dataset_to_stem(
+    tmp_path: Path,
+) -> None:
+    """Only the command line derives a source name from the file name.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    source_path = tmp_path / "RML2018.hdf5"
+    _write_radioml2018_labels(source_path, item_count=2, num_classes=24)
+    with h5py.File(source_path, "a") as source:
+        source.create_dataset("X", data=np.ones((2, 4, 2), dtype=np.float32))
+    store_path = tmp_path / "store.zarr"
+
+    assert (
+        SigMFCommand().run(
+            ["import", "radioml2018", str(source_path), str(store_path)]
+        )
+        == 0
+    )
+
+    recording = SigMFZarrStore.open(store_path).recordings["radioml2018"]
+    assert recording.global_metadata["radioml:source_dataset"] == "RML2018"
 
 
 def _write_radioml2018_labels(
@@ -822,6 +849,20 @@ def test_pickle_loader_accepts_python2_pickles(
         # The test wrote these bytes, so the unrestricted loader is safe here.
         expected = pickle.loads(data, encoding="latin1")
     _assert_same_arrays(loaded, expected)
+
+
+def test_pickle_loader_accepts_string_paths(tmp_path: Path) -> None:
+    """The loader must accept `str` paths like the other loaders.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    path = tmp_path / "dataset.pkl"
+    path.write_bytes(pickle.dumps(_sample_dataset(), protocol=4))
+
+    loaded = sigmf_zarr.load_radioml2016_pickle(str(path), encoding="latin1")
+
+    _assert_same_arrays(loaded, _native(_sample_dataset()))
 
 
 def test_pickle_loader_rejects_repeated_array_data(tmp_path: Path) -> None:
