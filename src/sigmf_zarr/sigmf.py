@@ -50,6 +50,7 @@ from sigmf_zarr.store import (
     ZarrFormat,
 )
 from sigmf_zarr.store._transaction import (
+    recording_import_transaction,
     retained_backup_directory,
 )
 
@@ -1208,39 +1209,56 @@ def import_sigmf(
         Imported recording wrapper.
 
     Raises:
-        ValueError: If the SigMF data has no sample axis.
-        Exception: If importing the recording fails. The original exception
-            propagates after cleanup.
+        ValueError: If source bytes cannot be represented losslessly, the
+            target exists without overwrite permission, or replacement uses a
+            backend other than a local directory store.
     """
+    # sigmf-python inserts defaults and rewrites core:version while reading.
+    # Keep source metadata separate from its normalized sample reader.
     meta_path = get_sigmf_filenames(str(sigmf_path))["meta_fn"]
-    sigmf_file = fromfile(str(sigmf_path))
-    metadata = cast(dict[str, object], sigmf_file.get_global_info())
-    global_metadata = json_object(metadata, name="global")
-    captures = json_object_list(sigmf_file.get_captures(), name="captures")
+    with Path(meta_path).open(encoding="utf-8") as handle:
+        metadata = json_object(json.load(handle), name="SigMF metadata")
+    _validate_import_metadata(metadata)
+    global_metadata = json_object(metadata.get("global"), name="global")
+    captures = json_object_list(metadata.get("captures"), name="captures")
     annotations = json_object_list(
-        sigmf_file.get_annotations(), name="annotations"
+        metadata.get("annotations"), name="annotations"
     )
+    sigmf_file = fromfile(str(sigmf_path))
     num_channels = _sigmf_num_channels(global_metadata)
-    sigmf_samples = _read_sigmf_samples(sigmf_file)
-    samples = coerce_sigmf_samples(
-        sigmf_samples,
-        num_channels=num_channels,
+    datatype = cast(str, global_metadata["core:datatype"])
+    sample_dtype, component_shape = sigmf_dtype_to_zarr(datatype)
+    sample_shape = (
+        *((num_channels,) if num_channels > 1 else ()),
+        *component_shape,
+        int(sigmf_file.sample_count),
     )
-    sample_axes = sigmf_sample_axes(
-        sigmf_samples,
-        num_channels=num_channels,
+    sample_axes = (
+        *(("channel",) if num_channels > 1 else ()),
+        *(("iq",) if component_shape else ()),
+        "time",
     )
-    if samples.ndim == 0:
-        raise ValueError("SigMF sample data must have at least one axis")
+    # Limit conversion buffers to approximately eight MiB of source samples.
+    bytes_per_time_sample = (
+        sample_dtype.itemsize * num_channels * (2 if component_shape else 1)
+    )
+    chunk_size = max(1, (8 * 1024 * 1024) // bytes_per_time_sample)
 
     # Verify representability before changing the target store. Conversion of a
     # source datatype must reproduce the exact standard SigMF byte stream.
-    source_sha512 = global_metadata.get(SHA512_KEY)
-    imported_sha512 = _array_sigmf_sha512(
-        samples,
-        sample_axes=sample_axes,
-        global_metadata=global_metadata,
-    )
+    source_sha512 = sigmf_file.get_global_field(SHA512_KEY)
+    digest = hashlib.sha512()
+    for samples in _iter_import_sample_chunks(
+        sigmf_file, chunk_size=chunk_size
+    ):
+        digest.update(
+            _encode_sigmf_samples(
+                samples,
+                sample_axes=sample_axes,
+                global_metadata=global_metadata,
+            ).tobytes()
+        )
+    imported_sha512 = digest.hexdigest()
     if isinstance(source_sha512, str) and not hmac.compare_digest(
         source_sha512.lower(), imported_sha512
     ):
@@ -1250,7 +1268,9 @@ def import_sigmf(
             "losslessly"
         )
 
-    target_name = recording_name or Path(sigmf_path).stem.replace(".sigmf", "")
+    target_name = recording_name or Path(sigmf_path).name.removesuffix(
+        ".sigmf-meta"
+    )
     store, (resolved_sample_chunks, resolved_sample_shards) = (
         open_import_store(
             store_path,
@@ -1260,8 +1280,8 @@ def import_sigmf(
             if sigmf_file.data_file is not None
             else (meta_path,),
             resolve_storage=lambda fmt: resolve_import_sample_storage(
-                samples.dtype,
-                tuple(int(dim) for dim in samples.shape),
+                sample_dtype,
+                sample_shape,
                 1,
                 batched=False,
                 zarr_format=fmt,
@@ -1271,12 +1291,14 @@ def import_sigmf(
             ),
         )
     )
-    try:
+    with recording_import_transaction(
+        store, target_name, overwrite=overwrite_recording
+    ):
         recording = store.recordings.create(
             target_name,
             batched=False,
-            sample_dtype=samples.dtype,
-            sample_shape=tuple(int(dim) for dim in samples.shape),
+            sample_dtype=sample_dtype,
+            sample_shape=sample_shape,
             sample_axes=sample_axes,
             global_metadata=global_metadata,
             captures=captures,
@@ -1286,15 +1308,29 @@ def import_sigmf(
             sample_compressor=sample_compressor,
             overwrite=overwrite_recording,
         )
-        recording.set_samples(samples)
+        written_digest = hashlib.sha512()
+        with recording.mutate_samples() as destination:
+            start = 0
+            for samples in _iter_import_sample_chunks(
+                sigmf_file, chunk_size=chunk_size
+            ):
+                stop = start + samples.shape[-1]
+                destination[..., start:stop] = samples
+                written_digest.update(
+                    _encode_sigmf_samples(
+                        samples,
+                        sample_axes=sample_axes,
+                        global_metadata=global_metadata,
+                    ).tobytes()
+                )
+                start = stop
+        if not hmac.compare_digest(
+            imported_sha512, written_digest.hexdigest()
+        ):
+            raise ValueError("SigMF source data changed during import")
         recording.set_global_field(SHA512_KEY, imported_sha512)
         recording.update_integrity()
         store._update_metadata_integrity_when_complete()
-    except Exception:
-        # Import is resource-atomic even when the containing store predates it.
-        if target_name in store.recordings:
-            store.recordings.remove(target_name)
-        raise
     return recording
 
 

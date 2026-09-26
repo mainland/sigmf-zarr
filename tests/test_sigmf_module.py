@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import tarfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from sigmf import DATATYPE_KEY, SAMPLE_COUNT_KEY, SAMPLE_START_KEY, SHA512_KEY
 from sigmf.error import SigMFFileError
@@ -166,11 +168,43 @@ def write_standard_sigmf(
 
 
 @dataclass
+class FakeMetadataGroup:
+    """Empty metadata group for sample conversion fakes."""
+
+    attrs: dict[str, object] = field(default_factory=dict)
+    """Group attributes exposed by the fixture."""
+
+    def __len__(self) -> int:
+        """Return the empty child count.
+
+        Returns:
+            Zero children.
+        """
+        return 0
+
+    def members(self) -> tuple[tuple[str, object], ...]:
+        """Return the empty child listing.
+
+        Returns:
+            No children.
+        """
+        return ()
+
+
+@dataclass
 class FakeRecording:
     """Simple fake recording used by the module tests."""
 
     name: str
     """Name used to identify the recording."""
+    indexes: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Index names requested with the samples."""
+    extensions: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Group containing extension metadata."""
+    group: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Root group for the recording."""
+    channels: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Group containing channel metadata."""
     batched: bool = False
     """Whether the sample array has an item dimension."""
     global_metadata: JSONObject = field(default_factory=dict)
@@ -192,6 +226,26 @@ class FakeRecording:
     integrity: dict[str, object] = field(default_factory=dict)
     """Stored integrity attributes."""
 
+    @property
+    def sample_dtype(self) -> str:
+        """Return the fake sample-array dtype.
+
+        Returns:
+            Sample array dtype string.
+        """
+        return str(self.samples.dtype)
+
+    def channel_metadata(self, channel_index: int) -> dict[str, object]:
+        """Return empty metadata for a fake channel.
+
+        Args:
+            channel_index: Channel position.
+
+        Returns:
+            Empty metadata object.
+        """
+        return {}
+
     def set_samples(self, samples: np.ndarray) -> None:
         """Set fake recording samples.
 
@@ -199,6 +253,15 @@ class FakeRecording:
             samples: Sample array to store.
         """
         self.samples = np.asarray(samples)
+
+    @contextmanager
+    def mutate_samples(self) -> Iterator[np.ndarray | ChunkTrackingSamples]:
+        """Yield the writable sample array for a fake managed mutation.
+
+        Yields:
+            Writable sample array.
+        """
+        yield self.samples
 
     def set_global_field(self, key: str, value: object) -> None:
         """Set one fake global metadata field.
@@ -297,7 +360,11 @@ class FakeRecordings:
             Fake recording.
         """
         sample_axes = kwargs.get("sample_axes", ("time",))
+        sample_shape = kwargs.get("sample_shape", (0,))
+        sample_dtype = kwargs.get("sample_dtype", np.float32)
         assert isinstance(sample_axes, tuple)
+        assert isinstance(sample_shape, tuple)
+        assert isinstance(sample_dtype, np.dtype | type)
         recording = FakeRecording(
             name=recording_name,
             batched=bool(kwargs.get("batched", False)),
@@ -310,10 +377,30 @@ class FakeRecordings:
             annotations=json_object_list(
                 kwargs.get("annotations", []), name="annotations"
             ),
-            sample_axes=sample_axes,
+            sample_axes=tuple(sample_axes),
+            samples=np.empty(sample_shape, dtype=sample_dtype),
         )
         self._recordings[recording_name] = recording
         return recording
+
+    def __contains__(self, recording_name: str) -> bool:
+        """Return whether a fake recording exists.
+
+        Args:
+            recording_name: Recording identifier.
+
+        Returns:
+            Whether the recording exists.
+        """
+        return recording_name in self._recordings
+
+    def remove(self, recording_name: str) -> None:
+        """Remove an owned fake recording after a failed import.
+
+        Args:
+            recording_name: Recording identifier.
+        """
+        del self._recordings[recording_name]
 
 
 @dataclass
@@ -1776,3 +1863,41 @@ def test_sigmf_pair_replacement_restores_originals_at_every_step(
         )
     assert meta.read_bytes() == b"original metadata"
     assert data.read_bytes() == b"original data"
+
+
+def test_sigmf_import_reads_bounded_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Import must bound source read sizes even when the dataset is larger.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+    """
+    samples = np.arange(2_100_000, dtype=np.float32)
+    source = tmp_path / "source.sigmf-meta"
+    write_standard_sigmf(source, samples, metadata_without_hash())
+    read_counts: list[int] = []
+    from_file = np.fromfile
+
+    def track_reads(
+        file: BinaryIO, *, dtype: npt.DTypeLike, count: int
+    ) -> np.ndarray:
+        """Record bounded sample reads without changing their contents.
+
+        Args:
+            file: Open source file.
+            dtype: Source storage dtype.
+            count: Number of components to read.
+
+        Returns:
+            Raw sample components.
+        """
+        read_counts.append(count)
+        return from_file(file, dtype=dtype, count=count)
+
+    monkeypatch.setattr(np, "fromfile", track_reads)
+    recording = sigmf_module.import_sigmf(tmp_path / "store.zarr", source)
+    assert len(read_counts) == 4
+    assert all(0 < count <= 2_097_152 for count in read_counts)
+    np.testing.assert_array_equal(recording.samples[:], samples)
