@@ -1721,3 +1721,58 @@ def test_sigmf_dtype_to_zarr_for_complex_float64_samples() -> None:
     assert big_dtype == np.dtype("<f8")
     assert little_shape == (2,)
     assert big_shape == (2,)
+
+
+@pytest.mark.parametrize("failure_step", [1, 2, 3, 4])
+def test_sigmf_pair_replacement_restores_originals_at_every_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_step: int
+) -> None:
+    """Backup and publication failures must preserve both original files.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+        failure_step: Rename operation that fails once.
+    """
+    meta = tmp_path / "output.sigmf-meta"
+    data = tmp_path / "output.sigmf-data"
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    tmp_meta = temporary / meta.name
+    tmp_data = temporary / data.name
+    meta.write_bytes(b"original metadata")
+    data.write_bytes(b"original data")
+    tmp_meta.write_bytes(b"new metadata")
+    tmp_data.write_bytes(b"new data")
+    replace = Path.replace
+    calls = 0
+
+    def fail_once(source: Path, target: str | Path) -> Path:
+        """Inject one failure while allowing subsequent rollback renames.
+
+        Args:
+            source: File being moved.
+            target: Destination filename.
+
+        Returns:
+            Destination path after a successful move.
+
+        Raises:
+            OSError: At the selected rename operation.
+        """
+        nonlocal calls
+        calls += 1
+        if calls == failure_step:
+            raise OSError("injected rename failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_once)
+    with pytest.raises(OSError, match="injected rename"):
+        sigmf_module._replace_sigmf_pair(
+            tmp_meta=tmp_meta,
+            tmp_data=tmp_data,
+            meta_path=meta,
+            data_path=data,
+        )
+    assert meta.read_bytes() == b"original metadata"
+    assert data.read_bytes() == b"original data"
