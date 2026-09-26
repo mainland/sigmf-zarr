@@ -5,11 +5,13 @@ This Qt widget has no dependency on recordings, storage, or Matplotlib.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from itertools import accumulate
 
 import numpy as np
 import numpy.typing as npt
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QKeyEvent,
@@ -21,6 +23,8 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import QScrollBar, QWidget
+
+from sigmf_zarr.viewer.regions import MAX_LISTED_REGIONS, Region
 
 
 class RangeSelector(QWidget):
@@ -39,6 +43,18 @@ class RangeSelector(QWidget):
 
     visible_range_changed = Signal(object, object)
     """Emit the visible integer interval when overview navigation changes."""
+
+    region_selected = Signal(object)
+    """Emit a source region double-clicked in one of the overview bands."""
+
+    _regions: tuple[Region, ...]
+    """Source regions with sample-axis bounds, by first sample."""
+
+    _starts: list[int | float]
+    """First sample of each region, in the same order."""
+
+    _reach: list[int | float]
+    """Largest exclusive end among each region and the regions before it."""
 
     scrollbar: QScrollBar
     """Normalized overview navigation, independent of the selected range."""
@@ -98,6 +114,9 @@ class RangeSelector(QWidget):
         super().__init__(parent)
         self._length = self._start = self._stop = self._anchor = 0
         self._overview = np.empty(0)
+        self._regions = ()
+        self._starts = []
+        self._reach = []
         self._full_overview = np.empty(0)
         self._overview_cache = OrderedDict()
         self._cache_size = cache_size
@@ -247,6 +266,9 @@ class RangeSelector(QWidget):
         self._overview = np.empty(0)
         self._full_overview = np.empty(0)
         self._overview_cache.clear()
+        self._regions = ()
+        self._starts = []
+        self._reach = []
         self._drag = None
         self.setEnabled(length > 0)
         self.update()
@@ -518,6 +540,7 @@ class RangeSelector(QWidget):
                 QRectF(x - 4, track.top(), 8, track.height()), color
             )
         painter.restore()
+        self._paint_regions(painter)
         if self.hasFocus():
             painter.setPen(QPen(color, 1, Qt.PenStyle.DotLine))
             painter.drawRect(track.adjusted(-4, -4, 4, 4))
@@ -534,6 +557,10 @@ class RangeSelector(QWidget):
         x = event.position().x()
         if not self._track().contains(event.position()):
             return
+        if self._region_at(event.position()) is not None:
+            # Qt delivers a press before a double-click. Consume the first
+            # press so inspecting a region cannot also move the selection.
+            return
         left = self._pixel(self._start)
         right = self._pixel(self._stop)
         self._anchor = self._coordinate(x)
@@ -546,6 +573,40 @@ class RangeSelector(QWidget):
             self._move(self._anchor - (self._stop - self._start) // 2)
             self._original = self.selection
             self._drag = "move"
+
+    def _region_at(self, point: QPointF) -> Region | None:
+        """Find the topmost overview region under a pointer position.
+
+        Args:
+            point: Widget-relative pointer coordinates.
+
+        Returns:
+            Matching source region, or None outside the region bands.
+        """
+        if not self._length or not self._track().contains(point):
+            return None
+        position = self._coordinate(point.x())
+        row = int((point.y() - self._track().top()) // 12)
+        for region in reversed(self._visible_regions()):
+            if row == (
+                0 if region.kind == "capture" else 1
+            ) and region.intersects("sample", position, position + 1):
+                return region
+        return None
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        """Inspect an overview region without changing the selected interval.
+
+        Args:
+            event: Qt double-click event.
+        """
+        region = self._region_at(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and region is not None:
+            self._drag = None
+            self.region_selected.emit(region)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         """Apply a drag using the original interval as its reference.
@@ -619,3 +680,93 @@ class RangeSelector(QWidget):
                 self._coordinate(event.position().x()),
             )
             event.accept()
+
+    def set_regions(self, regions: tuple[Region, ...]) -> None:
+        """Display source regions in two pickable overview bands.
+
+        At most `MAX_LISTED_REGIONS` regions in the visible interval are drawn
+        and can be picked, in order of their first sample.
+
+        Args:
+            regions: Regions with integer sample bounds. Capture categories use
+                the first band and other categories use the second. Regions
+                already in order of their first sample are not sorted again.
+        """
+        self._regions = tuple(
+            sorted(
+                (r for r in regions if "sample" in r.bounds),
+                key=lambda region: region.bounds["sample"].start,
+            )
+        )
+        self._starts = [r.bounds["sample"].start for r in self._regions]
+        self._reach = list(
+            accumulate((r.bounds["sample"].stop for r in self._regions), max)
+        )
+        self.update()
+
+    def _visible_regions(self) -> list[Region]:
+        """Return the regions drawn in the visible interval.
+
+        Returns:
+            At most `MAX_LISTED_REGIONS` intersecting regions, in order of
+            their first sample. At most a fixed multiple of that number of
+            candidates is examined, so the cost does not grow with the number
+            of regions.
+        """
+        start, stop = self.visible_range
+        # Every region before `first` ends at or before the visible start,
+        # and every region from `last` on starts at or after its stop.
+        first = bisect_right(self._reach, start)
+        last = bisect_left(self._starts, stop)
+        visible = []
+        for region in self._regions[
+            first : min(last, first + 16 * MAX_LISTED_REGIONS)
+        ]:
+            if region.bounds["sample"].stop > start:
+                visible.append(region)
+                if len(visible) == MAX_LISTED_REGIONS:
+                    break
+        return visible
+
+    def _paint_regions(self, painter: QPainter) -> None:
+        """Render regions clipped to the visible sample interval.
+
+        Args:
+            painter: Active widget painter.
+        """
+        track = self._track()
+        start, stop = self.visible_range
+        for region in self._visible_regions():
+            span = region.bounds["sample"]
+            lo, hi = max(start, span.start), min(stop, span.stop)
+            if lo >= hi:
+                continue
+            capture = region.kind == "capture"
+            color = QColor("#1976d2" if capture else "#ef6c00")
+            color.setAlpha(160)
+            x = self._pixel(lo)
+            painter.fillRect(
+                QRectF(
+                    x,
+                    track.top() + (0 if capture else 12),
+                    max(1, self._pixel(hi) - x),
+                    10,
+                ),
+                color,
+            )
+            if start <= span.start < stop:
+                painter.setPen(QColor("white"))
+                top = int(track.top() + (0 if capture else 12))
+                painter.drawLine(int(x), top, int(x), top + 10)
+            if capture and self._pixel(hi) - x > 60:
+                painter.save()
+                font = painter.font()
+                font.setPointSize(7)
+                painter.setFont(font)
+                painter.setPen(QColor("white"))
+                painter.drawText(
+                    QRectF(x + 3, track.top(), self._pixel(hi) - x - 3, 10),
+                    Qt.AlignmentFlag.AlignVCenter,
+                    region.label,
+                )
+                painter.restore()
