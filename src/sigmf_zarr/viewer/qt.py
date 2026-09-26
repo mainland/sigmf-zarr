@@ -27,6 +27,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMainWindow,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -998,6 +1000,9 @@ class DatasetViewer(QWidget):
     _overview_loading: bool
     """Whether a full-signal overview is being computed."""
 
+    _timeline_timer: QTimer
+    """Debounce overview navigation independently of sample selection."""
+
     _spectrogram_panel: SpectrogramPanel | None
     """Default spectrogram analysis settings, if installed."""
 
@@ -1146,6 +1151,10 @@ class DatasetViewer(QWidget):
         self._window_timer.setSingleShot(True)
         self._window_timer.setInterval(100)
         self._window_timer.timeout.connect(self._load_window)
+        self._timeline_timer = QTimer(self)
+        self._timeline_timer.setSingleShot(True)
+        self._timeline_timer.setInterval(100)
+        self._timeline_timer.timeout.connect(self._load_timeline_detail)
         if default_panels:
             waterfall = SpectrogramPanel(options=self._plot_options)
             self._default_panels.append(waterfall)
@@ -1276,7 +1285,7 @@ class DatasetViewer(QWidget):
             lambda region: self._inspect_region(region.key)
         )
         self.timeline.visible_range_changed.connect(
-            lambda start, stop: self._update_range_text()
+            self._timeline_view_changed
         )
         timeline_layout.addWidget(self.timeline)
         overlay_row = QHBoxLayout()
@@ -1558,6 +1567,7 @@ class DatasetViewer(QWidget):
             "timeline",
         ):
             self._tasks.cancel(key)
+        self._timeline_timer.stop()
         self._info = None
         self._full_view = None
         self._preferred_panel = None
@@ -1684,6 +1694,7 @@ class DatasetViewer(QWidget):
             self._item = None
             self._tasks.cancel("overview")
             self._tasks.cancel("timeline")
+            self._timeline_timer.stop()
             self._full_view = None
             self.timeline.set_extent(0)
             self.selection_text.setText("0 matching items")
@@ -1850,6 +1861,7 @@ class DatasetViewer(QWidget):
             return
         self._tasks.cancel("overview")
         self._tasks.cancel("timeline")
+        self._timeline_timer.stop()
         self._overview_loading = False
         self._tasks.cancel("window")
         self._full_view = None
@@ -1942,6 +1954,76 @@ class DatasetViewer(QWidget):
                 ]
             )
         self.timeline.set_overview(peaks.tolist())
+
+    def _timeline_view_changed(self, start: int, stop: int) -> None:
+        """Request finer peaks without changing waveform panels.
+
+        Args:
+            start: Inclusive overview coordinate.
+            stop: Exclusive overview coordinate.
+        """
+        self._update_range_text()
+        if self._updating:
+            return
+        self._tasks.cancel("timeline")
+        self._timeline_timer.stop()
+        if start == stop or self._info is None or self._item is None:
+            return
+        if self.timeline.has_overview(start, stop):
+            return
+        if (start, stop) == (
+            0,
+            self.timeline.extent,
+        ) and self._full_view is not None:
+            self._install_overview(self._full_view)
+        else:
+            self._timeline_timer.start()
+
+    def _load_timeline_detail(self) -> None:
+        """Read only the visible overview region in a replaceable worker."""
+        if (
+            self._info is None
+            or self._item is None
+            or not self.timeline.extent
+        ):
+            return
+        name = self._info.name
+        item = self._item if self._info.batched else None
+        start, end = self.timeline.visible_range
+        coordinates = {
+            key: control.value() for key, control in self._coordinates.items()
+        }
+
+        def work(stop: Event, report: Progress) -> npt.NDArray[np.float64]:
+            """Read a bounded envelope for the requested overview interval.
+
+            Args:
+                stop: Cooperative cancellation flag.
+                report: Unused progress callback.
+
+            Returns:
+                Peak magnitudes for the visible interval.
+            """
+            return self.source.read_peaks(
+                name,
+                item=item,
+                start=start,
+                count=end - start,
+                coordinates=coordinates,
+                cancelled=stop.is_set,
+            )
+
+        def ready(result: object) -> None:
+            """Install peaks for the current viewport.
+
+            Args:
+                result: Peak magnitudes from the current worker.
+            """
+            self.timeline.set_overview(
+                cast(npt.NDArray[np.float64], result), start=start, stop=end
+            )
+
+        self._tasks.submit("timeline", work, ready)
 
     def step_item(self, step: int) -> None:
         """Step through individual items in the filtered selection.
@@ -2363,8 +2445,38 @@ class DatasetViewer(QWidget):
             event: Qt close event.
         """
         self._window_timer.stop()
+        self._timeline_timer.stop()
         self._tasks.close()
         super().closeEvent(event)
+
+
+def launch(store: str) -> int:
+    """Launch the standalone viewer using the reusable DatasetViewer widget.
+
+    Args:
+        store: SigMF-Zarr store path or URL.
+
+    Returns:
+        Qt application exit code.
+
+    Raises:
+        RuntimeError: If a Qt application already exists. Embed DatasetViewer
+            directly when another application owns the event loop.
+    """
+    if QApplication.instance() is not None:
+        raise RuntimeError(
+            "Embed DatasetViewer in the existing Qt application"
+        )
+    app = QApplication([])
+    app.setApplicationName("SigMF-Zarr viewer")
+    window = QMainWindow()
+    window.setWindowTitle(f"SigMF-Zarr viewer - {store}")
+    viewer = DatasetViewer(DatasetSource(store))
+    app.aboutToQuit.connect(viewer._tasks.close)
+    window.setCentralWidget(viewer)
+    window.resize(1280, 900)
+    window.show()
+    return app.exec()
 
 
 __all__ = [
@@ -2374,4 +2486,5 @@ __all__ = [
     "MetadataText",
     "Metric",
     "SpectrogramPanel",
+    "launch",
 ]

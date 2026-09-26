@@ -6,6 +6,7 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from typing import Any, NoReturn
 
 import numpy as np
@@ -432,6 +433,201 @@ def test_full_signal_and_selected_range(
         widget.tree.setCurrentItem(tree_item(widget.tree, 1))
         assert not widget.timeline_controls.isVisible()
         assert widget.timeline.extent == 0
+    finally:
+        widget.close()
+        app.processEvents()
+
+
+def test_narrow_selection_while_overview_loads(
+    app: QApplication, source: DatasetSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow overview must neither move the selection nor replace raw data.
+
+    Args:
+        app: Qt application.
+        source: Long test signal.
+        monkeypatch: Controlled slow read.
+    """
+    started, release = Event(), Event()
+    read = source.read_overview
+
+    def delayed(*args: Any, **kwargs: Any) -> OverviewWindow:
+        """Wait for the test to release the full-signal scan.
+
+        Args:
+            *args: Positional arguments supplied by the caller.
+            **kwargs: Keyword arguments supplied by the caller.
+
+        Returns:
+            Overview returned by the original reader.
+        """
+        started.set()
+        assert release.wait(10)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(source, "read_overview", delayed)
+    widget = DatasetViewer(source)
+    widget.resize(1200, 850)
+    widget.show()
+    try:
+        wait_for(app, started.is_set)
+        widget.timeline.set_range(2000, 3000)
+        wait_for(app, lambda: "Samples [2000, 3000)" in widget.status.text())
+        widget.timeline.set_visible_range(1800, 3200)
+        wait_for(app, lambda: widget.timeline._overview_range == (1800, 3200))
+        release.set()
+        wait_for(app, lambda: widget._full_view is not None)
+        assert widget.timeline.selection == (2000, 3000)
+        assert widget.timeline._overview_range == (1800, 3200)
+        assert "Samples [2000, 3000)" in widget.status.text()
+        window = spectrogram_panel(widget)._window
+        assert window is not None
+        assert window.start == 2000
+    finally:
+        release.set()
+        widget.close()
+        app.processEvents()
+
+
+def test_overview_detail_is_independent_and_discards_stale_results(
+    app: QApplication, source: DatasetSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Viewport reads must preserve panels and ignore superseded results.
+
+    Args:
+        app: Qt application.
+        source: Long and short test signals.
+        monkeypatch: Controlled detail reader.
+    """
+    started, release, finished = Event(), Event(), Event()
+    calls: list[tuple[int, int]] = []
+    read = source.read_peaks
+
+    def delayed(name: str, **kwargs: Any) -> Any:
+        """Delay one envelope while allowing a newer request to complete.
+
+        Args:
+            name: Recording name.
+            **kwargs: Envelope selection and cancellation arguments.
+
+        Returns:
+            Requested peak magnitudes.
+        """
+        calls.append((kwargs["start"], kwargs["count"]))
+        if kwargs["start"] == 1000:
+            started.set()
+            assert release.wait(10)
+            # Simulate an I/O backend that completes despite cancellation.
+            kwargs.pop("cancelled")
+        result = read(name, **kwargs)
+        if kwargs["start"] == 1000:
+            finished.set()
+        return result
+
+    widget = DatasetViewer(source)
+    widget.resize(1200, 850)
+    widget.show()
+    monkeypatch.setattr(source, "read_peaks", delayed)
+    try:
+        wait_for(app, lambda: "Reduced overview" in widget.status.text())
+        selection = widget.timeline.selection
+        status = widget.status.text()
+        panel_view = spectrogram_panel(widget)._overview
+        full_peaks = widget.timeline._overview.copy()
+        widget.timeline.set_visible_range(1000, 2000)
+        wait_for(app, started.is_set)
+        widget.timeline.set_visible_range(70000, 71000)
+        wait_for(
+            app, lambda: widget.timeline._overview_range == (70000, 71000)
+        )
+        release.set()
+        wait_for(app, finished.is_set)
+        widget._tasks.poll()
+        assert widget.timeline._overview_range == (70000, 71000)
+        assert len(widget.timeline._overview) == 1000
+        assert calls == [(1000, 1000), (70000, 1000)]
+        assert widget.timeline.selection == selection
+        assert widget.status.text() == status
+        assert spectrogram_panel(widget)._overview is panel_view
+        widget.timeline.fit_view()
+        np.testing.assert_array_equal(widget.timeline._overview, full_peaks)
+        assert calls == [(1000, 1000), (70000, 1000)]
+        started.clear()
+        release.clear()
+        finished.clear()
+        widget.timeline.set_visible_range(1000, 2000)
+        wait_for(app, started.is_set)
+        widget.tree.setCurrentItem(tree_item(widget.tree, 1, 1))
+        wait_for(app, lambda: "short | Samples" in widget.status.text())
+        release.set()
+        wait_for(app, finished.is_set)
+        widget._tasks.poll()
+        assert widget.timeline.visible_range == (0, 4096)
+        assert widget.timeline._overview_range == (0, 4096)
+    finally:
+        release.set()
+        widget.close()
+        app.processEvents()
+
+
+def test_revisited_overview_is_immediate_without_sample_reads(
+    app: QApplication, source: DatasetSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A completed detail summary must reappear before timers or I/O run.
+
+    Args:
+        app: Qt application.
+        source: Long and short test signals.
+        monkeypatch: Read guard for the cached navigation path.
+    """
+    widget = DatasetViewer(source)
+    widget.resize(1200, 850)
+    widget.show()
+    try:
+        wait_for(app, lambda: "Reduced overview" in widget.status.text())
+        selected = widget.timeline.selection
+        panel = spectrogram_panel(widget)._overview
+        for start in (1000, 70000):
+            widget.timeline.set_visible_range(start, start + 1000)
+
+            def loaded(start: int = start) -> bool:
+                """Return whether the requested detail interval is shown.
+
+                Args:
+                    start: First sample of the expected interval.
+
+                Returns:
+                    Whether the viewer displays the requested selection.
+                """
+                return widget.timeline._overview_range == (start, start + 1000)
+
+            wait_for(app, loaded)
+        cached = widget.timeline._overview_cache[(1000, 2000)]
+
+        def unexpected_read(*args: Any, **kwargs: Any) -> NoReturn:
+            """Fail if returning to a cached interval touches sample storage.
+
+            Args:
+                *args: Positional read arguments.
+                **kwargs: Keyword read arguments.
+
+            Raises:
+                AssertionError: Always, because cached navigation needs no I/O.
+            """
+            raise AssertionError("Cached overview performed a sample read")
+
+        monkeypatch.setattr(source, "read_peaks", unexpected_read)
+        monkeypatch.setattr(source, "read_window", unexpected_read)
+        monkeypatch.setattr(source, "read_overview", unexpected_read)
+        widget.timeline.set_visible_range(1000, 2000)
+        assert widget.timeline._overview is cached
+        assert widget.timeline._overview_range == (1000, 2000)
+        assert not widget._timeline_timer.isActive()
+        assert "timeline" not in widget._tasks._pending
+        QTest.qWait(150)
+        assert "Error:" not in widget.status.text()
+        assert widget.timeline.selection == selected
+        assert spectrogram_panel(widget)._overview is panel
     finally:
         widget.close()
         app.processEvents()
