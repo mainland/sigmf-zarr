@@ -2,13 +2,422 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
 import numpy as np
 import pytest
+from sigmf import SHA512_KEY
+from sigmf.sigmffile import SigMFFile
 
 import sigmf_zarr.sigmf as sigmf_module
 from sigmf_zarr.json import (
     JSONObject,
+    json_object,
+    json_object_list,
+    json_value,
 )
+from sigmf_zarr.store import SigMFRecording
+from tests.testdata import (
+    TEST_FLOAT32_DATA,
+    TEST_METADATA,
+)
+
+
+def as_recording(recording: FakeRecording) -> SigMFRecording:
+    """Pass a fake recording to an API that expects a recording.
+
+    Args:
+        recording: Fake recording implementing the subset of the API in use.
+
+    Returns:
+        The same object, typed as a recording.
+    """
+    # The fake only duck-types the recording, so no runtime check can apply.
+    return cast(SigMFRecording, recording)
+
+
+def copy_test_global() -> JSONObject:
+    """Return a validated copy of the shared global test metadata.
+
+    Returns:
+        Global metadata object.
+    """
+    return json_object(TEST_METADATA[SigMFFile.GLOBAL_KEY], name="global")
+
+
+def global_metadata_of(metadata: JSONObject) -> JSONObject:
+    """Return the global object of SigMF metadata without copying it.
+
+    Args:
+        metadata: SigMF metadata object.
+
+    Returns:
+        Global metadata object, which callers may update in place.
+    """
+    global_metadata = metadata[SigMFFile.GLOBAL_KEY]
+    assert isinstance(global_metadata, dict)
+    return global_metadata
+
+
+def metadata_without_hash() -> JSONObject:
+    """Return shared SigMF metadata without the fixed test hash.
+
+    Returns:
+        Test metadata with the fixed hash removed.
+    """
+    global_metadata = copy_test_global()
+    global_metadata.pop(SHA512_KEY, None)
+    return {
+        SigMFFile.GLOBAL_KEY: global_metadata,
+        SigMFFile.CAPTURE_KEY: json_value(
+            TEST_METADATA[SigMFFile.CAPTURE_KEY], name="captures"
+        ),
+        SigMFFile.ANNOTATION_KEY: json_value(
+            TEST_METADATA[SigMFFile.ANNOTATION_KEY], name="annotations"
+        ),
+    }
+
+
+def multichannel_metadata(
+    *,
+    datatype: str,
+    num_channels: int,
+    sample_count: int,
+) -> dict[str, object]:
+    """Return SigMF metadata for a multi-channel test recording.
+
+    Args:
+        datatype: SigMF datatype string.
+        num_channels: Number of interleaved standard SigMF channels.
+        sample_count: Number of time samples per channel.
+
+    Returns:
+        Standard SigMF metadata object.
+    """
+    return {
+        SigMFFile.GLOBAL_KEY: {
+            "core:datatype": datatype,
+            "core:num_channels": num_channels,
+            "core:version": "1.2.0",
+        },
+        SigMFFile.CAPTURE_KEY: [{"core:sample_start": 0}],
+        SigMFFile.ANNOTATION_KEY: [
+            {
+                "core:sample_start": 0,
+                "core:sample_count": sample_count,
+            }
+        ],
+    }
+
+
+def write_standard_sigmf(
+    meta_path: str | Path,
+    samples: np.ndarray,
+    metadata: Mapping[str, object],
+) -> None:
+    """Create one small standard SigMF recording on disk.
+
+    Args:
+        meta_path: Target metadata path.
+        samples: Sample array to write.
+        metadata: SigMF metadata object.
+    """
+    meta_file = Path(meta_path)
+    data_file = meta_file.with_suffix(".sigmf-data")
+    data_file.write_bytes(np.ascontiguousarray(samples).tobytes())
+
+    sigmf_file = SigMFFile(metadata=metadata)
+    sigmf_file.set_data_file(data_file=data_file)
+    sigmf_file.tofile(str(meta_file), overwrite=True)
+
+
+@dataclass
+class FakeRecording:
+    """Simple fake recording used by the module tests."""
+
+    name: str
+    """Name used to identify the recording."""
+    batched: bool = False
+    """Whether the sample array has an item dimension."""
+    global_metadata: JSONObject = field(default_factory=dict)
+    """Global SigMF metadata."""
+    captures: list[JSONObject] = field(default_factory=list)
+    """Recording capture segments."""
+    annotations: list[JSONObject] = field(default_factory=list)
+    """Recording annotations."""
+    samples: np.ndarray | ChunkTrackingSamples = field(
+        default_factory=lambda: np.empty((0,), dtype=np.float32)
+    )
+    """Array supplying sample values."""
+    sample_axes: tuple[str, ...] = ("time",)
+    """Axis names in storage order."""
+    sample_sha512: str | None = None
+    """Stored sample digest, when available."""
+    metadata_sha512: str | None = None
+    """Stored metadata digest, when available."""
+    integrity: dict[str, object] = field(default_factory=dict)
+    """Stored integrity attributes."""
+
+    def set_samples(self, samples: np.ndarray) -> None:
+        """Set fake recording samples.
+
+        Args:
+            samples: Sample array to store.
+        """
+        self.samples = np.asarray(samples)
+
+    def set_global_field(self, key: str, value: object) -> None:
+        """Set one fake global metadata field.
+
+        Args:
+            key: Metadata key to set.
+            value: Metadata value to store.
+        """
+        self.global_metadata[key] = json_value(value, name=key)
+
+    def update_integrity(self) -> dict[str, object]:
+        """Pretend to update internal integrity metadata.
+
+        Returns:
+            Empty fake integrity object.
+        """
+        return {}
+
+    def axis_index(self, axis_name: str) -> int:
+        """Return the fake runtime axis index.
+
+        Args:
+            axis_name: Axis name to locate.
+
+        Returns:
+            Runtime axis index.
+        """
+        return self.sample_axes.index(axis_name)
+
+    @property
+    def sample_count(self) -> int:
+        """Return the fake time-axis size.
+
+        Returns:
+            Number of samples along the fake time axis.
+        """
+        return int(self.samples.shape[self.axis_index("time")])
+
+    @property
+    def num_channels(self) -> int:
+        """Return the fake recording's channel count.
+
+        Returns:
+            Explicit channel-axis length, or one when it is absent.
+        """
+        if "channel" not in self.sample_axes:
+            return 1
+        return int(self.samples.shape[self.axis_index("channel")])
+
+
+class FakeRecordings:
+    """Simple recordings view with create/open behavior."""
+
+    def __init__(
+        self, recordings: dict[str, FakeRecording] | None = None
+    ) -> None:
+        """Initialize a fake recordings view.
+
+        Args:
+            recordings: Optional initial recordings.
+        """
+        self._recordings = {} if recordings is None else recordings
+
+    def __getitem__(self, recording_name: str) -> FakeRecording:
+        """Open an existing fake recording.
+
+        Args:
+            recording_name: Recording name.
+
+        Returns:
+            Fake recording.
+        """
+        return self.open(recording_name)
+
+    def open(self, recording_name: str, **kwargs: object) -> FakeRecording:
+        """Open or create a fake recording.
+
+        Args:
+            recording_name: Recording name.
+            **kwargs: Open/create options.
+
+        Returns:
+            Fake recording.
+        """
+        if kwargs.get("create"):
+            sample_axes = kwargs.get("sample_axes", ("time",))
+            assert isinstance(sample_axes, tuple)
+            recording = FakeRecording(
+                name=recording_name,
+                batched=bool(kwargs.get("batched", False)),
+                global_metadata=json_object(
+                    kwargs.get("global_metadata", {}), name="global_metadata"
+                ),
+                captures=json_object_list(
+                    kwargs.get("captures", []), name="captures"
+                ),
+                annotations=json_object_list(
+                    kwargs.get("annotations", []), name="annotations"
+                ),
+                sample_axes=sample_axes,
+            )
+            self._recordings[recording_name] = recording
+            return recording
+        return self._recordings[recording_name]
+
+
+@dataclass
+class FakeCollection:
+    """Simple fake collection used by archive helpers."""
+
+    name: str
+    """Name used to identify the collection."""
+    metadata: JSONObject
+    """Collection metadata used by the export fixture."""
+    recording_ids: tuple[str, ...]
+    """Recording identifiers in collection order."""
+    metadata_sha512: str | None = None
+    """Stored metadata digest, when available."""
+    integrity: dict[str, object] = field(default_factory=dict)
+    """Stored integrity attributes."""
+
+    def update_integrity(self) -> dict[str, object]:
+        """Pretend to update internal integrity metadata.
+
+        Returns:
+            Empty fake integrity object.
+        """
+        return {}
+
+
+class FakeCollections:
+    """Simple collections view with create/open behavior."""
+
+    def __init__(
+        self, collections: dict[str, FakeCollection] | None = None
+    ) -> None:
+        """Initialize a fake collections view.
+
+        Args:
+            collections: Optional initial collections.
+        """
+        self._collections = {} if collections is None else collections
+
+    def open(self, collection_name: str, **kwargs: object) -> FakeCollection:
+        """Open or create a fake collection.
+
+        Args:
+            collection_name: Collection name.
+            **kwargs: Open/create options.
+
+        Returns:
+            Fake collection.
+        """
+        if kwargs.get("create"):
+            recording_ids = kwargs.get("recording_ids", ())
+            assert isinstance(recording_ids, list | tuple)
+            collection = FakeCollection(
+                name=collection_name,
+                metadata=json_object(
+                    kwargs.get("metadata", {}), name="metadata"
+                ),
+                recording_ids=tuple(recording_ids),
+            )
+            self._collections[collection_name] = collection
+            return collection
+        return self._collections[collection_name]
+
+
+@dataclass
+class FakeStore:
+    """Simple fake store exposing the subset used by the module."""
+
+    recordings: FakeRecordings = field(default_factory=FakeRecordings)
+    """Recording registry exposed by the store."""
+    collections: FakeCollections = field(default_factory=FakeCollections)
+    """Collection registry exposed by the store."""
+
+    def update_metadata_integrity(self) -> dict[str, object]:
+        """Pretend to update store metadata integrity.
+
+        Returns:
+            Empty fake integrity object.
+        """
+        return {}
+
+    def list_recordings(self) -> tuple[str, ...]:
+        """Return fake recording names.
+
+        Returns:
+            Sorted fake recording names.
+        """
+        return tuple(sorted(self.recordings._recordings))
+
+
+class ChunkTrackingSamples:
+    """Small Zarr-like sample array that records read slices."""
+
+    shape: tuple[int, ...]
+    """Sample array shape."""
+
+    chunks: tuple[int, ...]
+    """Sample array chunk shape."""
+
+    reads: list[slice]
+    """Sample-axis slices requested by the export path."""
+
+    def __init__(
+        self,
+        samples: np.ndarray,
+        *,
+        chunks: tuple[int, ...],
+    ) -> None:
+        """Initialize a chunk-tracking sample array.
+
+        Args:
+            samples: Sample data to expose.
+            chunks: Chunk shape to report.
+        """
+        self._samples = samples
+        self.shape = tuple(int(dim) for dim in samples.shape)
+        self.chunks = chunks
+        self.reads = []
+
+    def __getitem__(self, key: slice | tuple[slice | int, ...]) -> np.ndarray:
+        """Return a sample slice and record the requested sample span.
+
+        Args:
+            key: Index or slice requested by the export path.
+
+        Returns:
+            Sliced sample array.
+        """
+        if isinstance(key, slice):
+            self.reads.append(key)
+        elif isinstance(key, tuple):
+            for item in key:
+                if isinstance(item, slice) and item != slice(None):
+                    self.reads.append(item)
+                    break
+        return self._samples[key]
+
+    @property
+    def dtype(self) -> np.dtype[Any]:
+        """Return the sample dtype.
+
+        Returns:
+            Sample array dtype.
+        """
+        return self._samples.dtype
 
 
 def test_coerce_sigmf_samples_rejects_channel_remainder() -> None:
@@ -20,6 +429,33 @@ def test_coerce_sigmf_samples_rejects_channel_remainder() -> None:
             np.arange(15, dtype=np.float32),
             num_channels=2,
         )
+
+
+def test_calculate_and_verify_sha512_stream_sample_chunks() -> None:
+    """Whole-recording hashing should use exported bytes and chunked reads."""
+    samples = ChunkTrackingSamples(TEST_FLOAT32_DATA.copy(), chunks=(5,))
+    recording = FakeRecording(
+        name="rec",
+        global_metadata=global_metadata_of(metadata_without_hash()),
+        samples=samples,
+    )
+    expected = hashlib.sha512(TEST_FLOAT32_DATA.tobytes()).hexdigest()
+
+    assert sigmf_module.calculate_sha512(as_recording(recording)) == expected
+    assert sigmf_module.verify_sha512(as_recording(recording)) is False
+
+    recording.global_metadata[SHA512_KEY] = expected
+    assert sigmf_module.verify_sha512(as_recording(recording)) is True
+    assert samples.reads == [
+        slice(0, 5),
+        slice(5, 10),
+        slice(10, 15),
+        slice(15, 16),
+        slice(0, 5),
+        slice(5, 10),
+        slice(10, 15),
+        slice(15, 16),
+    ]
 
 
 def test_strip_zarr_metadata_preserves_unrelated_extensions() -> None:

@@ -2302,6 +2302,45 @@ class SigMFRecording:
             self._invalidate_integrity(metadata=True)
             self._raw_group.attrs["global"] = metadata
 
+    def calculate_sha512(self) -> str:
+        """Calculate SHA-512 over the standard SigMF dataset byte stream.
+
+        This operation raises `ValueError` if the recording cannot be encoded
+        as standard SigMF.
+
+        Returns:
+            Lowercase SHA-512 hexadecimal digest.
+        """
+        from sigmf_zarr.sigmf import calculate_sha512
+
+        return calculate_sha512(self)
+
+    def update_sha512(self) -> str:
+        """Calculate and store ``core:sha512`` for the current samples.
+
+        This operation raises `ValueError` if the recording cannot be encoded
+        as standard SigMF.
+
+        Returns:
+            Stored lowercase SHA-512 hexadecimal digest.
+        """
+        value = self.calculate_sha512()
+        self.set_global_field(SHA512_KEY, value)
+        return value
+
+    def verify_sha512(self) -> bool:
+        """Verify the current samples against declared ``core:sha512``.
+
+        This operation raises `ValueError` if the recording cannot be encoded
+        as standard SigMF.
+
+        Returns:
+            True only when a valid declared digest is present and matches.
+        """
+        from sigmf_zarr.sigmf import verify_sha512
+
+        return verify_sha512(self)
+
     @property
     def captures(self) -> list[JSONObject]:
         """SigMF-like captures array for the recording.
