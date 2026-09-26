@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from types import MappingProxyType
 from typing import Any
 
 from sigmf_zarr._text import escape_text
@@ -11,6 +12,7 @@ from sigmf_zarr.cli.group import CommandGroup
 from sigmf_zarr.cli.output import OutputCommand
 from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFCollection, SigMFRecording, SigMFZarrStore
+from sigmf_zarr.validation import validate_store
 
 
 def store_result(store: SigMFZarrStore) -> dict[str, Any]:
@@ -138,6 +140,155 @@ class StoreInfoCommand(StoreOutputCommand):
         store = self.context.open(args.store)
         self.write_output(args, text=store.info(), value=store_result(store))
         return 0
+
+
+class StoreValidateCommand(StoreOutputCommand):
+    """Validate a complete SigMF-Zarr store."""
+
+    name = "validate"
+    """Subcommand name used by the argument parser."""
+    help = "Validate structure, metadata, indexes, and integrity"
+    """Short description shown in the subcommand listing."""
+    parameter_options = MappingProxyType(
+        {"max_array_bytes": "--max-array-bytes"}
+    )
+    """Library parameter names mapped to command-line options."""
+
+    def __init__(self, context: StoreContext) -> None:
+        """Initialize the validation command.
+
+        Args:
+            context: Shared store context.
+        """
+        super().__init__(context, "Validate a complete SigMF-Zarr store.")
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        """Add validation policy arguments.
+
+        Args:
+            parser: Argument parser to extend.
+        """
+        super().add_arguments(parser)
+        parser.add_argument(
+            "--skip-integrity",
+            action="store_true",
+            help="Validate structure without checking declared hashes.",
+        )
+        parser.add_argument(
+            "--require-integrity",
+            action="store_true",
+            help="Require hashes for the store and every resource.",
+        )
+
+    def handle(self, args: argparse.Namespace) -> int:
+        """Validate the selected store.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            Zero for a valid store and one when issues are found.
+        """
+        report = validate_store(
+            self.context.open(args.store),
+            verify_integrity=not args.skip_integrity,
+            require_integrity=args.require_integrity,
+        )
+        self.write_output(args, text=report.format(), value=report.as_dict())
+        return 0 if report.valid else 1
+
+
+class StoreIntegrityVerifyCommand(StoreOutputCommand):
+    """Verify all internal integrity hashes."""
+
+    name = "verify"
+    """Subcommand name used by the argument parser."""
+    help = "Verify all internal integrity hashes"
+    """Short description shown in the subcommand listing."""
+
+    def __init__(self, context: StoreContext) -> None:
+        """Initialize the integrity verification command.
+
+        Args:
+            context: Shared store context.
+        """
+        super().__init__(context, "Verify all internal integrity hashes.")
+
+    def handle(self, args: argparse.Namespace) -> int:
+        """Verify all hashes in the selected store.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            Zero when every required hash matches and one otherwise.
+        """
+        report = validate_store(
+            self.context.open(args.store),
+            require_integrity=True,
+        )
+        self.write_output(args, text=report.format(), value=report.as_dict())
+        return 0 if report.valid else 1
+
+
+class StoreIntegrityUpdateCommand(StoreOutputCommand):
+    """Recalculate all internal integrity hashes."""
+
+    name = "update"
+    """Subcommand name used by the argument parser."""
+    help = "Recalculate all internal integrity hashes"
+    """Short description shown in the subcommand listing."""
+
+    def __init__(self, context: StoreContext) -> None:
+        """Initialize the integrity update command.
+
+        Args:
+            context: Shared store context.
+        """
+        super().__init__(context, "Recalculate all internal integrity hashes.")
+
+    def handle(self, args: argparse.Namespace) -> int:
+        """Update hashes in the selected store.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            Process exit status.
+        """
+        store = SigMFZarrStore.open(args.store, mode="r+")
+        store.update_integrity()
+        # The hashes were just calculated from current content. Check structure
+        # and hash presence without reading every sample again.
+        report = validate_store(
+            store, verify_integrity=False, require_integrity=True
+        )
+        self.write_output(args, text=report.format(), value=report.as_dict())
+        return 0 if report.valid else 1
+
+
+class StoreIntegrityCommand(CommandGroup):
+    """Group store integrity operations."""
+
+    name = "integrity"
+    """Subcommand name used by the argument parser."""
+    help = "Verify or update internal integrity hashes"
+    """Short description shown in the subcommand listing."""
+
+    def __init__(self, context: StoreContext) -> None:
+        """Initialize integrity commands.
+
+        Args:
+            context: Shared store context.
+        """
+        super().__init__(
+            "Verify or update internal integrity hashes.",
+            (
+                StoreIntegrityVerifyCommand(context),
+                StoreIntegrityUpdateCommand(context),
+            ),
+            destination="integrity_action",
+        )
 
 
 class RecordingsCommand(StoreOutputCommand):
@@ -353,6 +504,8 @@ class StoreCommand(CommandGroup):
             "Inspect a SigMF-Zarr store and its resources.",
             (
                 StoreInfoCommand(shared_context),
+                StoreValidateCommand(shared_context),
+                StoreIntegrityCommand(shared_context),
                 RecordingsCommand(shared_context),
                 RecordingCommand(shared_context),
                 CollectionsCommand(shared_context),
@@ -381,6 +534,10 @@ __all__ = [
     "RecordingsCommand",
     "StoreCommand",
     "StoreInfoCommand",
+    "StoreIntegrityCommand",
+    "StoreIntegrityUpdateCommand",
+    "StoreIntegrityVerifyCommand",
+    "StoreValidateCommand",
     "collection_result",
     "recording_result",
     "store_result",

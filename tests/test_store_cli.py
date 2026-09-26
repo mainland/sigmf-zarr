@@ -98,3 +98,33 @@ def test_missing_recording_is_reported_by_name(
         run(["store", str(store_path), "recording", "missing", "info"])
     assert exit_info.value.code == 2
     assert "not found: 'missing'" in capsys.readouterr().err
+
+
+def test_integrity_commands_update_and_verify(
+    store_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verification fails before an update and succeeds after it.
+
+    Args:
+        store_path: Example store path.
+        capsys: Pytest capture fixture.
+    """
+    assert run(["store", str(store_path), "integrity", "verify"]) == 1
+    assert "integrity metadata is required" in capsys.readouterr().out
+    assert run(["store", str(store_path), "integrity", "update"]) == 0
+    assert run(["store", str(store_path), "integrity", "verify"]) == 0
+    assert capsys.readouterr().out.startswith("valid=True")
+
+
+def test_validate_skip_integrity_ignores_declared_hashes(
+    store_path: Path,
+) -> None:
+    """Structural validation does not verify a stale `core:sha512`.
+
+    Args:
+        store_path: Example store path.
+    """
+    store = SigMFZarrStore.open(store_path, mode="r+")
+    store.recordings["a"].set_global_field("core:sha512", "0" * 128)
+    assert run(["store", str(store_path), "validate"]) == 1
+    assert run(["store", str(store_path), "validate", "--skip-integrity"]) == 0
