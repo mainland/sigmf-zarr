@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -11,6 +12,7 @@ from sigmf_zarr.cli.context import StoreContext
 from sigmf_zarr.cli.group import CommandGroup
 from sigmf_zarr.cli.output import OutputCommand
 from sigmf_zarr.readonly import ReadOnlyArray
+from sigmf_zarr.sigmf import export_sigmf, export_sigmf_archive
 from sigmf_zarr.store import SigMFCollection, SigMFRecording, SigMFZarrStore
 from sigmf_zarr.validation import validate_store
 
@@ -359,6 +361,71 @@ class RecordingInfoCommand(StoreOutputCommand):
         return 0
 
 
+class RecordingExportCommand(StoreOutputCommand):
+    """Export one recording as standard SigMF."""
+
+    name = "export"
+    """Subcommand name used by the argument parser."""
+    help = "Export the recording"
+    """Short description shown in the subcommand listing."""
+
+    def __init__(self, context: StoreContext) -> None:
+        """Initialize the recording export command.
+
+        Args:
+            context: Shared store context.
+        """
+        super().__init__(context, "Export one recording as standard SigMF.")
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        """Add export arguments.
+
+        Args:
+            parser: Argument parser to extend.
+        """
+        super().add_arguments(parser)
+        parser.add_argument("output", type=Path, help="Output SigMF path.")
+        parser.add_argument(
+            "--overwrite",
+            action="store_true",
+            help="Replace existing target files.",
+        )
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help="Export even when sample-indexed metadata appears stale.",
+        )
+        parser.add_argument(
+            "--compact",
+            action="store_true",
+            help="Write compact JSON metadata.",
+        )
+
+    def handle(self, args: argparse.Namespace) -> int:
+        """Export one recording.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            Process exit status.
+        """
+        path = export_sigmf(
+            self.context.open(args.store),
+            args.name,
+            args.output,
+            overwrite=args.overwrite,
+            pretty=not args.compact,
+            force=args.force,
+        )
+        self.write_output(
+            args,
+            text=f"exported recording: {path}",
+            value={"recording": args.name, "output": str(path)},
+        )
+        return 0
+
+
 class RecordingCommand(CommandGroup):
     """Group commands that operate on one recording."""
 
@@ -375,7 +442,7 @@ class RecordingCommand(CommandGroup):
         """
         super().__init__(
             "Inspect or export one recording.",
-            (RecordingInfoCommand(context),),
+            (RecordingInfoCommand(context), RecordingExportCommand(context)),
             destination="recording_action",
         )
 
@@ -456,6 +523,71 @@ class CollectionInfoCommand(StoreOutputCommand):
         return 0
 
 
+class CollectionExportCommand(StoreOutputCommand):
+    """Export one collection as a standard SigMF archive."""
+
+    name = "export"
+    """Subcommand name used by the argument parser."""
+    help = "Export the collection"
+    """Short description shown in the subcommand listing."""
+
+    def __init__(self, context: StoreContext) -> None:
+        """Initialize the collection export command.
+
+        Args:
+            context: Shared store context.
+        """
+        super().__init__(context, "Export one collection as a SigMF archive.")
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        """Add archive export arguments.
+
+        Args:
+            parser: Argument parser to extend.
+        """
+        super().add_arguments(parser)
+        parser.add_argument("output", type=Path, help="Output archive path.")
+        parser.add_argument(
+            "--overwrite",
+            action="store_true",
+            help="Replace an existing archive.",
+        )
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help="Export even when sample-indexed metadata appears stale.",
+        )
+        parser.add_argument(
+            "--compact",
+            action="store_true",
+            help="Write compact JSON metadata.",
+        )
+
+    def handle(self, args: argparse.Namespace) -> int:
+        """Export one collection.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            Process exit status.
+        """
+        path = export_sigmf_archive(
+            self.context.open(args.store),
+            args.output,
+            collection_name=args.name,
+            overwrite=args.overwrite,
+            pretty=not args.compact,
+            force=args.force,
+        )
+        self.write_output(
+            args,
+            text=f"exported collection: {path}",
+            value={"collection": args.name, "output": str(path)},
+        )
+        return 0
+
+
 class CollectionCommand(CommandGroup):
     """Group commands that operate on one collection."""
 
@@ -472,7 +604,7 @@ class CollectionCommand(CommandGroup):
         """
         super().__init__(
             "Inspect or export one collection.",
-            (CollectionInfoCommand(context),),
+            (CollectionInfoCommand(context), CollectionExportCommand(context)),
             destination="collection_action",
         )
 
@@ -527,9 +659,11 @@ class StoreCommand(CommandGroup):
 
 __all__ = [
     "CollectionCommand",
+    "CollectionExportCommand",
     "CollectionInfoCommand",
     "CollectionsCommand",
     "RecordingCommand",
+    "RecordingExportCommand",
     "RecordingInfoCommand",
     "RecordingsCommand",
     "StoreCommand",
