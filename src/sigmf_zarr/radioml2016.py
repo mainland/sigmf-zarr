@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import _codecs
+import codecs
 import io
 import math
+import os
+import pickle
+import pickletools
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from os import PathLike
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -21,6 +27,16 @@ RadioML2016Value = npt.NDArray[np.floating[Any]]
 RadioML2016Dict = Mapping[RadioML2016Key, RadioML2016Value]
 """Canonical in-memory RadioML 2016 pickle mapping."""
 
+_PLAIN_DTYPE_CODES = frozenset(
+    {"f2", "f4", "f8", "i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8"}
+)
+"""NumPy type codes accepted in pickled dtypes."""
+
+_MAX_OPCODES = 1 << 20
+"""Maximum number of opcodes in a pickle."""
+
+_MAX_MARK_DEPTH = 16
+"""Maximum number of open `MARK` opcodes."""
 
 _MAX_TUPLE_DEPTH = 2
 """Maximum tuple nesting, as in `(1, (N, 2, T), dtype, False, data)`."""
@@ -31,6 +47,8 @@ _MAX_TUPLE_LENGTH = 32
 _MAX_NUMBER_LINE = 32
 """Maximum length of a text integer or memo index argument."""
 
+_MAX_GLOBAL_LINE = 128
+"""Maximum length of a text module or global name argument."""
 
 _MAX_LONG_BYTES = 8
 """Maximum length of a binary integer argument."""
@@ -42,6 +60,12 @@ Text integers are limited to the same range. Python does not randomize
 integer hashes, and a wider range would let a pickle choose many distinct
 integers with one hash value.
 """
+
+_MEMO_RANGE = range(1 << 32)
+"""Memo indexes that the 4-byte `LONG_BINPUT` argument can hold."""
+
+_MAX_ENTRIES = 1 << 16
+"""Maximum number of entries in a pickled dictionary."""
 
 
 _MAX_LABEL_LENGTH = 256
@@ -57,6 +81,11 @@ An array then uses the buffer as its storage instead of a copy, as NumPy does
 when it unpickles an array from a byte string.
 """
 
+_OPCODE_NAMES = {
+    ord(opcode.code): opcode.name for opcode in pickletools.opcodes
+}
+"""Pickle opcode names for error messages."""
+
 
 class _Global:
     """Inert placeholder for a global that NumPy array pickles name."""
@@ -70,6 +99,24 @@ class _Global:
             name: Qualified global name for error messages.
         """
         self.name = name
+
+
+_NDARRAY = _Global("numpy.ndarray")
+_DTYPE = _Global("numpy.dtype")
+_RECONSTRUCT = _Global("numpy.core.multiarray._reconstruct")
+_FROMBUFFER = _Global("numpy.core.numeric._frombuffer")
+_ENCODE = _Global("_codecs.encode")
+
+_PICKLE_GLOBALS = {
+    ("_codecs", "encode"): _ENCODE,
+    ("numpy", "dtype"): _DTYPE,
+    ("numpy", "ndarray"): _NDARRAY,
+    ("numpy.core.multiarray", "_reconstruct"): _RECONSTRUCT,
+    ("numpy._core.multiarray", "_reconstruct"): _RECONSTRUCT,
+    ("numpy.core.numeric", "_frombuffer"): _FROMBUFFER,
+    ("numpy._core.numeric", "_frombuffer"): _FROMBUFFER,
+}
+"""Globals that NumPy array pickles name, including Python 2 module names."""
 
 
 class _Tuple:
@@ -181,8 +228,49 @@ def _describe(value: object) -> str:
     return names.get(type(value), f"a {type(value).__name__}")
 
 
+def _text(value: object) -> str | None:
+    """Return a short pickled string as text.
+
+    Python 2 pickles store strings that the unpickler may leave as bytes.
+
+    Args:
+        value: Value built by the pickle.
+
+    Returns:
+        String value, or `None` if the value is not a string.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("latin1")
+    return None
+
+
+def _is_int(value: object, *allowed: int) -> bool:
+    """Return whether a value is an integer or Boolean from a set.
+
+    Args:
+        value: Value built by the pickle.
+        *allowed: Accepted values.
+
+    Returns:
+        Whether the value is accepted.
+    """
+    return isinstance(value, int) and value in allowed
+
+
 class _RestrictedUnpickler:
-    """Read numeric values from a RadioML byte stream."""
+    """Interpreter for the pickle opcodes that NumPy array mappings use.
+
+    The interpreter never calls a function that the file names. It builds
+    arrays from validated type codes, shapes, and data, and checks each
+    declared size against the file size before it allocates memory. Its other
+    allocations are values read from the file and at most one small object per
+    opcode, so memory use is at most a few times the file size plus about 120
+    bytes per opcode. Dictionary keys and memo indexes are integers and strings
+    from bounded ranges, so their hash values cannot be chosen to collide in
+    bulk.
+    """
 
     def __init__(
         self, handle: io.BufferedIOBase, size: int, encoding: str
@@ -199,7 +287,78 @@ class _RestrictedUnpickler:
         self._pos = 0
         self._encoding = encoding
         self._stack: list[object] = []
+        self._marks: list[list[object]] = []
+        self._memo: dict[int, object] = {}
         self._array_bytes = 0
+        self._encoded_bytes = 0
+        self._label_chars = 0
+        self._dispatch: dict[int, Callable[[], None]] = {
+            pickle.PROTO[0]: self._load_proto,
+            pickle.FRAME[0]: self._load_frame,
+            pickle.MARK[0]: self._load_mark,
+            pickle.NONE[0]: lambda: self._stack.append(None),
+            pickle.NEWTRUE[0]: lambda: self._stack.append(True),
+            pickle.NEWFALSE[0]: lambda: self._stack.append(False),
+            pickle.INT[0]: self._load_int,
+            pickle.BININT[0]: lambda: self._push_int(4, signed=True),
+            pickle.BININT1[0]: lambda: self._push_int(1),
+            pickle.BININT2[0]: lambda: self._push_int(2),
+            pickle.LONG[0]: self._load_long,
+            pickle.LONG1[0]: lambda: self._load_long_binary(1),
+            pickle.LONG4[0]: lambda: self._load_long_binary(4),
+            pickle.STRING[0]: self._load_string,
+            pickle.BINSTRING[0]: lambda: self._load_binstring(4),
+            pickle.SHORT_BINSTRING[0]: lambda: self._load_binstring(1),
+            pickle.UNICODE[0]: self._load_unicode,
+            pickle.BINUNICODE[0]: lambda: self._load_binunicode(4),
+            pickle.SHORT_BINUNICODE[0]: lambda: self._load_binunicode(1),
+            pickle.BINUNICODE8[0]: lambda: self._load_binunicode(8),
+            pickle.BINBYTES[0]: lambda: self._load_binbytes(4),
+            pickle.SHORT_BINBYTES[0]: lambda: self._load_binbytes(1),
+            pickle.BINBYTES8[0]: lambda: self._load_binbytes(8),
+            pickle.BYTEARRAY8[0]: self._load_bytearray8,
+            pickle.EMPTY_TUPLE[0]: lambda: self._stack.append(_Tuple(())),
+            pickle.TUPLE[0]: self._load_tuple,
+            pickle.TUPLE1[0]: lambda: self._load_short_tuple(1),
+            pickle.TUPLE2[0]: lambda: self._load_short_tuple(2),
+            pickle.TUPLE3[0]: lambda: self._load_short_tuple(3),
+            pickle.EMPTY_DICT[0]: lambda: self._stack.append(_Dict()),
+            pickle.DICT[0]: self._load_dict,
+            pickle.SETITEM[0]: self._load_setitem,
+            pickle.SETITEMS[0]: self._load_setitems,
+            pickle.PUT[0]: self._load_put,
+            pickle.BINPUT[0]: lambda: self._put(self._uint(1)),
+            pickle.LONG_BINPUT[0]: lambda: self._put(self._uint(4)),
+            pickle.MEMOIZE[0]: lambda: self._put(len(self._memo)),
+            pickle.GET[0]: self._load_get,
+            pickle.BINGET[0]: lambda: self._get(self._uint(1)),
+            pickle.LONG_BINGET[0]: lambda: self._get(self._uint(4)),
+            pickle.GLOBAL[0]: self._load_global,
+            pickle.STACK_GLOBAL[0]: self._load_stack_global,
+            pickle.REDUCE[0]: self._load_reduce,
+            pickle.BUILD[0]: self._load_build,
+        }
+
+    def load(self) -> dict[RadioML2016Key, npt.NDArray[Any]]:
+        """Interpret the pickle.
+
+        Returns:
+            Dictionary of arrays.
+
+        Raises:
+            ValueError: If the pickle is malformed, uses an unsupported opcode,
+                global, or value, or exceeds a limit.
+        """
+        for _ in range(_MAX_OPCODES):
+            code = self._read(1)[0]
+            if code == pickle.STOP[0]:
+                return self._finish(self._pop())
+            handler = self._dispatch.get(code)
+            if handler is None:
+                name = _OPCODE_NAMES.get(code, f"0x{code:02x}")
+                raise ValueError(f"unsupported pickle opcode {name}")
+            handler()
+        raise ValueError(f"the pickle has more than {_MAX_OPCODES} opcodes")
 
     def _read(self, count: int) -> bytes:
         """Read bytes that must be present in the file.
@@ -274,6 +433,47 @@ class _RestrictedUnpickler:
         """
         return int.from_bytes(self._read(size), "little")
 
+    def _pop(self) -> object:
+        """Pop a value from the stack.
+
+        Returns:
+            Top value.
+
+        Raises:
+            ValueError: If the stack is empty.
+        """
+        if not self._stack:
+            raise ValueError("an opcode needs a value on an empty stack")
+        return self._stack.pop()
+
+    def _top(self) -> object:
+        """Return the top of the stack.
+
+        Returns:
+            Top value.
+
+        Raises:
+            ValueError: If the stack is empty.
+        """
+        if not self._stack:
+            raise ValueError("an opcode needs a value on an empty stack")
+        return self._stack[-1]
+
+    def _pop_mark(self) -> list[object]:
+        """Pop the values above the innermost mark.
+
+        Returns:
+            Values pushed since the mark.
+
+        Raises:
+            ValueError: If there is no open mark.
+        """
+        if not self._marks:
+            raise ValueError("an opcode needs a MARK")
+        items = self._stack
+        self._stack = self._marks.pop()
+        return items
+
     def _decode_string(self, data: bytes) -> str:
         """Decode a Python 2 string.
 
@@ -290,6 +490,36 @@ class _RestrictedUnpickler:
             return data.decode(self._encoding)
         except LookupError as exc:
             raise ValueError(f"cannot decode strings: {exc}") from exc
+
+    def _load_proto(self) -> None:
+        """Check a protocol version.
+
+        Raises:
+            ValueError: If the pickle protocol is unsupported.
+        """
+        version = self._read(1)[0]
+        if version > pickle.HIGHEST_PROTOCOL:
+            raise ValueError(f"unsupported pickle protocol {version}")
+
+    def _load_frame(self) -> None:
+        """Skip a frame header, which only groups the following opcodes.
+
+        Raises:
+            ValueError: If the declared frame extends beyond the input.
+        """
+        if self._uint(8) > self._size - self._pos:
+            raise ValueError("the pickle is truncated")
+
+    def _load_mark(self) -> None:
+        """Open a mark.
+
+        Raises:
+            ValueError: If the nesting depth exceeds the limit.
+        """
+        if len(self._marks) >= _MAX_MARK_DEPTH:
+            raise ValueError(f"more than {_MAX_MARK_DEPTH} marks are open")
+        self._marks.append(self._stack)
+        self._stack = []
 
     @staticmethod
     def _text_int(text: bytes) -> int:
@@ -410,6 +640,12 @@ class _RestrictedUnpickler:
         """Push a length-prefixed byte array."""
         self._stack.append(self._read_buffer(self._uint(8)))
 
+    def _load_tuple(self) -> None:
+        """Push a tuple of the values above the innermost mark."""
+        # Pop before binding the append, which must target the outer stack.
+        result = _Tuple(tuple(self._pop_mark()))
+        self._stack.append(result)
+
     def _load_short_tuple(self, count: int) -> None:
         """Push a tuple of the top values.
 
@@ -424,6 +660,61 @@ class _RestrictedUnpickler:
         items = tuple(self._stack[-count:])
         del self._stack[-count:]
         self._stack.append(_Tuple(items))
+
+    def _load_dict(self) -> None:
+        """Push a dictionary of the pairs above the innermost mark."""
+        result = _Dict()
+        self._set_items(result, self._pop_mark())
+        self._stack.append(result)
+
+    def _load_setitem(self) -> None:
+        """Add the top key and value to the dictionary below them."""
+        value = self._pop()
+        key = self._pop()
+        self._set_items(self._top(), [key, value])
+
+    def _load_setitems(self) -> None:
+        """Add the pairs above the innermost mark to a dictionary."""
+        items = self._pop_mark()
+        self._set_items(self._top(), items)
+
+    def _set_items(self, target: object, items: list[object]) -> None:
+        """Add alternating keys and values to a dictionary.
+
+        Args:
+            target: Dictionary built by the pickle.
+            items: Alternating keys and values.
+
+        Raises:
+            ValueError: If the target is not a dictionary, a key or value is
+                not supported, the dictionary would hold more than
+                `_MAX_ENTRIES` entries, or the labels of all keys added so far
+                would hold more characters than the file has bytes.
+        """
+        if not isinstance(target, _Dict):
+            raise ValueError(f"cannot add items to {_describe(target)}")
+        if len(items) % 2:
+            raise ValueError("a dictionary has a key without a value")
+        entries = target.entries
+        for key, value in zip(items[::2], items[1::2], strict=True):
+            if not isinstance(value, _ArraySpec):
+                raise ValueError(
+                    f"a dictionary value is {_describe(value)}, not an array"
+                )
+            entry_key = self._key(key)
+            # The importer copies the label of every entry into its provenance,
+            # and a memoized label costs the file only once.
+            self._label_chars += len(entry_key[0])
+            if self._label_chars > self._size:
+                raise ValueError(
+                    "dictionary keys hold more label text than the file"
+                )
+            # As with pickle.load, a repeated key replaces the earlier value.
+            if len(entries) >= _MAX_ENTRIES and entry_key not in entries:
+                raise ValueError(
+                    f"a dictionary has more than {_MAX_ENTRIES} entries"
+                )
+            entries[entry_key] = value
 
     @staticmethod
     def _key(key: object) -> RadioML2016Key:
@@ -453,6 +744,203 @@ class _RestrictedUnpickler:
             "a dictionary key must be a (modulation, snr) pair of a string "
             f"of at most {_MAX_LABEL_LENGTH} characters and an int16 integer"
         )
+
+    def _memo_index(self) -> int:
+        """Read a text memo index in the range of the binary opcodes.
+
+        Returns:
+            Memo index.
+
+        Raises:
+            ValueError: If the index is not an integer, or does not fit in the
+                4-byte argument of `LONG_BINPUT`.
+        """
+        index = int(self._readline(_MAX_NUMBER_LINE))
+        if index not in _MEMO_RANGE:
+            raise ValueError(f"memo index {index} is out of range")
+        return index
+
+    def _load_put(self) -> None:
+        """Store the top value under a text memo index."""
+        self._put(self._memo_index())
+
+    def _put(self, index: int) -> None:
+        """Store the top value in the memo.
+
+        Each entry costs an opcode, so the opcode limit bounds the memo.
+
+        Args:
+            index: Memo index in `_MEMO_RANGE`.
+        """
+        self._memo[index] = self._top()
+
+    def _load_get(self) -> None:
+        """Push a value stored under a text memo index."""
+        self._get(self._memo_index())
+
+    def _get(self, index: int) -> None:
+        """Push a value from the memo.
+
+        Args:
+            index: Memo index.
+
+        Raises:
+            ValueError: If the index was never stored.
+        """
+        try:
+            self._stack.append(self._memo[index])
+        except KeyError:
+            raise ValueError(f"memo index {index} is undefined") from None
+
+    def _load_global(self) -> None:
+        """Push the placeholder for a global named by text arguments."""
+        module = self._readline(_MAX_GLOBAL_LINE).decode("utf-8")
+        name = self._readline(_MAX_GLOBAL_LINE).decode("utf-8")
+        self._stack.append(self._find_global(module, name))
+
+    def _load_stack_global(self) -> None:
+        """Push the placeholder for a global named by stack strings.
+
+        Raises:
+            ValueError: If the module and global names are not strings.
+        """
+        name = self._pop()
+        module = self._pop()
+        if not isinstance(module, str) or not isinstance(name, str):
+            raise ValueError("STACK_GLOBAL needs two strings")
+        self._stack.append(self._find_global(module, name))
+
+    @staticmethod
+    def _find_global(module: str, name: str) -> _Global:
+        """Return the placeholder for an allowed global.
+
+        Args:
+            module: Module named by the pickle.
+            name: Global name within the module.
+
+        Returns:
+            Placeholder.
+
+        Raises:
+            ValueError: If the global is not allowed.
+        """
+        try:
+            return _PICKLE_GLOBALS[module, name]
+        except KeyError:
+            raise ValueError(
+                f"unsupported global {module[:100]}.{name[:100]}"
+            ) from None
+
+    def _load_reduce(self) -> None:
+        """Apply an allowed global to its arguments.
+
+        Raises:
+            ValueError: If the callable or its arguments are unsupported.
+        """
+        args = self._pop()
+        function = self._pop()
+        if not isinstance(args, _Tuple):
+            raise ValueError(f"REDUCE arguments are {_describe(args)}")
+        items = args.items
+        result: object
+        if function is _RECONSTRUCT:
+            if (
+                len(items) != 3
+                or items[0] is not _NDARRAY
+                or not isinstance(items[1], _Tuple)
+                or items[1].items != (0,)
+                or _text(items[2]) != "b"
+            ):
+                raise ValueError("unsupported _reconstruct arguments")
+            result = _ArraySpec()
+        elif function is _DTYPE:
+            if (
+                len(items) != 3
+                or _text(items[0]) not in _PLAIN_DTYPE_CODES
+                or not _is_int(items[1], 0)
+                or not _is_int(items[2], 1)
+            ):
+                raise ValueError("unsupported dtype arguments")
+            result = _DTypeSpec(cast(str, _text(items[0])))
+        elif function is _ENCODE:
+            result = self._encode(items)
+        elif function is _FROMBUFFER:
+            if len(items) != 4 or _text(items[3]) not in {"C", "F"}:
+                raise ValueError("unsupported _frombuffer arguments")
+            result = _ArraySpec()
+            result.array = self._array(
+                items[2], items[1], _text(items[3]) == "F", items[0]
+            )
+        else:
+            raise ValueError(f"cannot call {_describe(function)}")
+        self._stack.append(result)
+
+    def _encode(self, items: tuple[object, ...]) -> bytes | bytearray:
+        """Return the Latin-1 bytes that Python 3 pickles encode as text.
+
+        Args:
+            items: `_codecs.encode` arguments.
+
+        Returns:
+            Encoded bytes, as a buffer if they are long.
+
+        Raises:
+            ValueError: If the arguments are unsupported, or the encoded
+                strings would exceed the file size.
+        """
+        # Check the type first, because an unhashable encoding cannot be looked
+        # up in a set.
+        if (
+            len(items) != 2
+            or not isinstance(items[0], str)
+            or not isinstance(items[1], str)
+            or items[1] not in {"latin1", "latin-1"}
+        ):
+            raise ValueError("unsupported _codecs.encode arguments")
+        # A memoized string can be encoded many times.
+        if len(items[0]) > self._size - self._encoded_bytes:
+            raise ValueError("encoded strings hold more data than the file")
+        self._encoded_bytes += len(items[0])
+        if len(items[0]) < _BUFFER_BYTES:
+            return items[0].encode("latin1")
+        return bytearray(items[0], "latin1")
+
+    def _load_build(self) -> None:
+        """Set the state of a dtype or array placeholder.
+
+        Raises:
+            ValueError: If the state is invalid for the dtype or array
+                placeholder.
+        """
+        state = self._pop()
+        target = self._top()
+        if not isinstance(state, _Tuple):
+            raise ValueError(f"BUILD state is {_describe(state)}")
+        items = state.items
+        if isinstance(target, _DTypeSpec) and target.byteorder is None:
+            byteorders = {"|"} if target.code[1] == "1" else {"<", ">"}
+            if (
+                len(items) != 8
+                or not _is_int(items[0], 3)
+                or _text(items[1]) not in byteorders
+                or items[2:] != (None, None, None, -1, -1, 0)
+            ):
+                raise ValueError(f"unsupported state for dtype {target.code}")
+            target.byteorder = cast(str, _text(items[1]))
+        elif isinstance(target, _ArraySpec) and target.array is None:
+            if (
+                len(items) != 5
+                or not _is_int(items[0], 1)
+                or not _is_int(items[3], 0, 1)
+            ):
+                raise ValueError("unsupported array state")
+            array = self._array(items[1], items[2], bool(items[3]), items[4])
+            # NumPy converts unpickled array state to native byte order.
+            if not array.dtype.isnative:
+                array = array.astype(array.dtype.newbyteorder("="))
+            target.array = array
+        else:
+            raise ValueError(f"cannot set the state of {_describe(target)}")
 
     def _array(
         self, shape: object, dtype: object, fortran: bool, data: object
@@ -501,6 +989,87 @@ class _RestrictedUnpickler:
             data = bytearray(data)
         array: npt.NDArray[Any] = np.frombuffer(data, dtype=array_dtype)
         return array.reshape(sizes, order="F" if fortran else "C")
+
+    def _finish(self, value: object) -> dict[RadioML2016Key, npt.NDArray[Any]]:
+        """Convert the final pickle value.
+
+        Args:
+            value: Value before `STOP`.
+
+        Returns:
+            Dictionary of arrays.
+
+        Raises:
+            ValueError: If the value is not a dictionary of arrays, or the
+                dictionary refers to more array data than the file holds.
+        """
+        if not isinstance(value, _Dict):
+            raise ValueError(f"the pickle holds {_describe(value)}")
+        result: dict[RadioML2016Key, npt.NDArray[Any]] = {}
+        for key, spec in value.entries.items():
+            if spec.array is None:
+                raise ValueError("an array has no recorded state")
+            result[key] = spec.array
+        # A dictionary can refer to one array many times.
+        array_bytes = sum(array.nbytes for array in result.values())
+        if array_bytes > self._size:
+            raise ValueError(
+                f"arrays hold {array_bytes} bytes, more than the "
+                f"{self._size}-byte file"
+            )
+        return result
+
+
+def load_radioml2016_pickle(
+    path: str | PathLike[str], *, encoding: str
+) -> object:
+    """Load a legacy RadioML 2016 pickle file.
+
+    The loader does not use `pickle.load`. It interprets only the opcodes that
+    pickles of NumPy array mappings use, in protocols 0 through 5, including
+    Python 2 pickles. It never calls a function that the file names, and
+    rejects any global other than those NumPy array pickles name. The result
+    must be a dictionary of at most 65,536 entries whose keys are
+    `(modulation, snr)` pairs and whose values are arrays. Each modulation
+    label must be a string of at most 256 characters, and each SNR an integer
+    in the `int16` range other than a Boolean. Each array must have a little-
+    or big-endian integer or floating-point dtype of 1, 2, 4, or 8 bytes. The
+    loader builds each dtype itself from a validated type code and byte order,
+    and places validated data in a new writable array. As with `pickle.load`,
+    arrays have native byte order unless a protocol 5 pickle records another.
+
+    A pickle stores array bytes verbatim, so the arrays cannot hold more data
+    than the file. The loader checks each array against this bound before
+    allocating it, and rejects a dictionary that refers to the same array more
+    than once if the total exceeds the file size. The labels of all keys have
+    the same bound in characters, because a pickle can refer to one stored
+    label many times. The loader also limits the number of opcodes, open marks,
+    and tuple length and nesting. Text integers and memo indexes must lie in
+    the ranges that the binary opcodes can encode.
+
+    Args:
+        path: Pickle file path.
+        encoding: String encoding for Python 2 pickle compatibility.
+
+    Returns:
+        Dictionary of NumPy arrays.
+
+    Raises:
+        ValueError: If the encoding is unknown, or if the pickle is malformed,
+            references an unsupported global, opcode, or value, exceeds a
+            limit, or holds arrays with more data than the file.
+    """
+    path = Path(path)
+    try:
+        codecs.lookup(encoding)
+    except LookupError as exc:
+        raise ValueError(f"Unknown pickle encoding {encoding!r}") from exc
+    with path.open("rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        try:
+            return _RestrictedUnpickler(handle, size, encoding).load()
+        except ValueError as exc:
+            raise ValueError(f"Invalid RadioML pickle {path}: {exc}") from exc
 
 
 def as_radioml2016_dict(obj: object) -> RadioML2016Dict:
@@ -625,4 +1194,5 @@ __all__ = [
     "RadioML2016Value",
     "as_radioml2016_dict",
     "flatten_radioml2016_dataset",
+    "load_radioml2016_pickle",
 ]
