@@ -10,6 +10,7 @@ import pytest
 
 import sigmf_zarr._hdf5 as hdf5
 from sigmf_zarr._import_limits import IMPORT_BATCH_BYTES, batch_items
+from sigmf_zarr.radioml2018 import load_modulation_classes
 
 
 @pytest.mark.parametrize("size", [1, 2, 359, 360, 361, 721, 3_000_001])
@@ -40,3 +41,14 @@ def test_batch_respects_byte_and_item_limits() -> None:
     """Apply both bounds while allowing at least one item per read."""
     assert batch_items(1, 3) == 3
     assert batch_items(IMPORT_BATCH_BYTES, 3) == 1
+
+
+def test_modulation_class_order(tmp_path: Path) -> None:
+    """Preserve the source class order when reading the label table.
+
+    Args:
+        tmp_path: Temporary class list directory.
+    """
+    names = tmp_path / "classes.json"
+    names.write_text('["QPSK", "BPSK"]')
+    assert list(load_modulation_classes(names)) == ["QPSK", "BPSK"]
