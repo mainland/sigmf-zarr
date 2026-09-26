@@ -89,6 +89,14 @@
    :undoc-members:
 ```
 
+## CSPB datasets and TIM files
+
+```{eval-rst}
+.. automodule:: sigmf_zarr.tim
+   :members:
+   :undoc-members:
+```
+
 ## Command line
 
 ```{eval-rst}
