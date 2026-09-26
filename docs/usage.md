@@ -788,8 +788,13 @@ SigMF-Zarr `channel` axis. A real two-channel SigMF stream imports as
 
 Complex floating-point precision is preserved: `cf32_le` and `cf32_be` use
 32-bit I/Q components, while `cf64_le` and `cf64_be` use 64-bit components.
-Export restores the endianness declared by `core:datatype` rather than using
-the host machine's native byte order.
+Complex integer datatypes retain integer I/Q components. Import stores
+components in little-endian byte order. Export interleaves these components
+using the width and byte order declared by `core:datatype`. Export also
+restores the declared byte order for floating-point samples.
+
+Standard SigMF import reads sample data in bounded blocks. Sample conversion
+does not require materializing the complete dataset.
 
 Sample starts use absolute indices. For a recording with `core:offset` equal to
 1000 and four samples, export validates metadata against the interval from 1000
@@ -886,11 +891,18 @@ already have replaced sample values. It therefore leaves the sample hashes and
 `core:sha512` absent. `mutate_samples()` restores the original sample array
 shape if the caller resizes it, then raises `ValueError`.
 
-If nothing existed at a local target path before a failed import, the importer
-removes the directory that it created there. It records the device and inode
-numbers of that directory when it creates it, and removes the directory only
-while the path still names the same directory. Import never removes a store or
-directory that existed before the import or that another process created.
+Import rejects an existing recording unless replacement is explicitly enabled.
+Replacing a recording through an importer requires a local directory store.
+The importer keeps a temporary backup and restores the recording if creation,
+conversion, or integrity calculation fails. If restoration itself fails, the
+error identifies a retained backup for recovery. Import cleanup removes a
+partially created new recording. A failed import of a new recording may leave
+the root integrity hash absent, requiring recalculation. If nothing existed at
+a local target path before a failed import, the importer also removes the
+directory that it created there. It records the device and inode numbers of
+that directory when it creates it, and removes the directory only while the
+path still names the same directory. Import never removes a store or directory
+that existed before the import or that another process created.
 
 An explicit `overwrite_store=True` replaces an existing SigMF-Zarr store at the
 destination and does not preserve its previous contents. The destination must

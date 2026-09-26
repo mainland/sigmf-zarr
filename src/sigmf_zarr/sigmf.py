@@ -49,6 +49,7 @@ from sigmf_zarr.store import (
     ZarrFormat,
 )
 from sigmf_zarr.store._transaction import (
+    recording_import_transaction,
     retained_backup_directory,
 )
 
@@ -127,41 +128,49 @@ def sigmf_sample_axes(
     return ("time",)
 
 
-def _read_sigmf_samples(sigmf_file: SigMFFile) -> npt.NDArray[Any]:
-    """Read SigMF samples without narrowing floating complex precision.
-
-    sigmf-python intentionally returns all floating complex data as
-    `complex64`. Read floating complex files directly so `cf64_*` values retain
-    their 64-bit components. Other datatypes continue to use sigmf-python's
-    conversion and autoscaling behavior.
+def _iter_import_sample_chunks(
+    sigmf_file: SigMFFile,
+    *,
+    chunk_size: int,
+) -> Iterator[npt.NDArray[Any]]:
+    """Read bounded sample chunks without scaling or narrowing components.
 
     Args:
         sigmf_file: Open standard SigMF recording.
+        chunk_size: Maximum number of time samples per chunk.
 
-    Returns:
-        Source samples in their supported logical dtype.
+    Yields:
+        Logical sample tensors with time as the final axis.
+
+    Raises:
+        ValueError: If the source has no dataset or ends before its declared
+            sample count.
     """
     datatype = sigmf_file.get_global_field("core:datatype")
-    if not isinstance(datatype, str):
-        return np.asarray(sigmf_file.read_samples())
     info = dtype_info(datatype)
-    if not info["is_complex"] or info["is_fixedpoint"]:
-        return np.asarray(sigmf_file.read_samples())
     if sigmf_file.data_file is None:
-        return np.asarray(sigmf_file.read_samples())
-
+        raise ValueError("SigMF import requires a dataset file")
     num_channels = int(sigmf_file.num_channels)
-    count = int(sigmf_file.sample_count) * num_channels
+    sample_count = int(sigmf_file.sample_count)
+    integer_iq = info["is_complex"] and info["is_fixedpoint"]
     storage_dtype = np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
-    samples = np.fromfile(
-        sigmf_file.data_file,
-        dtype=storage_dtype,
-        count=count,
-        offset=int(getattr(sigmf_file, "data_offset", 0)),
-    )
-    if num_channels > 1:
-        return samples.reshape((-1, num_channels))
-    return samples
+    with Path(sigmf_file.data_file).open("rb") as handle:
+        handle.seek(int(getattr(sigmf_file, "data_offset", 0)))
+        for start in range(0, sample_count, chunk_size):
+            length = min(chunk_size, sample_count - start)
+            count = length * num_channels * (2 if integer_iq else 1)
+            raw = np.fromfile(handle, dtype=storage_dtype, count=count)
+            if raw.size != count:
+                raise ValueError("SigMF dataset ended before its sample count")
+            if integer_iq:
+                if num_channels > 1:
+                    yield raw.reshape(length, num_channels, 2).transpose(
+                        1, 2, 0
+                    )
+                else:
+                    yield raw.reshape(length, 2).T
+            else:
+                yield coerce_sigmf_samples(raw, num_channels=num_channels)
 
 
 def sigmf_dtype_to_zarr(
@@ -237,49 +246,6 @@ def coerce_samples_for_sigmf(
     if time_axis != 0:
         array = np.moveaxis(array, time_axis, 0)
     return array
-
-
-def _sigmf_storage_dtype_from_metadata(
-    global_metadata: JSONObject,
-) -> np.dtype[Any] | None:
-    """Return the standard on-disk dtype declared by global metadata.
-
-    Args:
-        global_metadata: Standard SigMF global metadata.
-
-    Returns:
-        Declared raw dataset dtype, or None when no direct mapping is safe.
-    """
-    datatype = global_metadata.get("core:datatype")
-    if not isinstance(datatype, str):
-        return None
-    info = dtype_info(datatype)
-    if info["is_complex"] and info["is_fixedpoint"]:
-        return None
-    return np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
-
-
-def _array_sigmf_sha512(
-    samples: npt.ArrayLike,
-    *,
-    sample_axes: tuple[str, ...],
-    global_metadata: JSONObject,
-) -> str:
-    """Hash an in-memory array in its declared standard SigMF encoding.
-
-    Args:
-        samples: SigMF-Zarr logical sample tensor.
-        sample_axes: Semantic axes for the sample tensor.
-        global_metadata: Standard SigMF global metadata.
-
-    Returns:
-        Lowercase SHA-512 digest of the encoded dataset bytes.
-    """
-    encoded = coerce_samples_for_sigmf(samples, sample_axes=sample_axes)
-    storage_dtype = _sigmf_storage_dtype_from_metadata(global_metadata)
-    if storage_dtype is not None:
-        encoded = np.asarray(encoded, dtype=storage_dtype)
-    return hashlib.sha512(np.ascontiguousarray(encoded).tobytes()).hexdigest()
 
 
 def _encode_sigmf_samples(
@@ -1065,13 +1031,13 @@ def import_sigmf(
         Imported recording wrapper.
 
     Raises:
-        ValueError: If the SigMF data has no sample axis, a sample chunk or
-            shard shape is invalid, `overwrite_store` names a target that it
-            may not replace, the recording exists without overwrite permission,
-            or replacement uses a backend other than a local directory store.
-        Exception: If importing the recording fails. The original exception
-            propagates after cleanup.
+        ValueError: If source bytes cannot be represented losslessly, a sample
+            chunk or shard shape is invalid, `overwrite_store` names a target
+            that it may not replace, the recording exists without overwrite
+            permission, or replacement uses a backend other than a local
+            directory store.
     """
+    # sigmf-python inserts defaults and rewrites core:version while reading.
     meta_path = get_sigmf_filenames(str(sigmf_path))["meta_fn"]
     sigmf_file = fromfile(str(sigmf_path))
     metadata = cast(dict[str, object], sigmf_file.get_global_info())
@@ -1081,26 +1047,39 @@ def import_sigmf(
         sigmf_file.get_annotations(), name="annotations"
     )
     num_channels = _sigmf_num_channels(global_metadata)
-    sigmf_samples = _read_sigmf_samples(sigmf_file)
-    samples = coerce_sigmf_samples(
-        sigmf_samples,
-        num_channels=num_channels,
+    datatype = cast(str, global_metadata["core:datatype"])
+    sample_dtype, component_shape = sigmf_dtype_to_zarr(datatype)
+    sample_shape = (
+        *((num_channels,) if num_channels > 1 else ()),
+        *component_shape,
+        int(sigmf_file.sample_count),
     )
-    sample_axes = sigmf_sample_axes(
-        sigmf_samples,
-        num_channels=num_channels,
+    sample_axes = (
+        *(("channel",) if num_channels > 1 else ()),
+        *(("iq",) if component_shape else ()),
+        "time",
     )
-    if samples.ndim == 0:
-        raise ValueError("SigMF sample data must have at least one axis")
+    # Limit conversion buffers to approximately eight MiB of source samples.
+    bytes_per_time_sample = (
+        sample_dtype.itemsize * num_channels * (2 if component_shape else 1)
+    )
+    chunk_size = max(1, (8 * 1024 * 1024) // bytes_per_time_sample)
 
     # Verify representability before changing the target store. Conversion of a
     # source datatype must reproduce the exact standard SigMF byte stream.
     source_sha512 = global_metadata.get(SHA512_KEY)
-    imported_sha512 = _array_sigmf_sha512(
-        samples,
-        sample_axes=sample_axes,
-        global_metadata=global_metadata,
-    )
+    digest = hashlib.sha512()
+    for samples in _iter_import_sample_chunks(
+        sigmf_file, chunk_size=chunk_size
+    ):
+        digest.update(
+            _encode_sigmf_samples(
+                samples,
+                sample_axes=sample_axes,
+                global_metadata=global_metadata,
+            ).tobytes()
+        )
+    imported_sha512 = digest.hexdigest()
     if isinstance(source_sha512, str) and not hmac.compare_digest(
         source_sha512.lower(), imported_sha512
     ):
@@ -1120,8 +1099,8 @@ def import_sigmf(
             if sigmf_file.data_file is not None
             else (meta_path,),
             resolve_storage=lambda fmt: resolve_import_sample_storage(
-                samples.dtype,
-                tuple(int(dim) for dim in samples.shape),
+                sample_dtype,
+                sample_shape,
                 1,
                 batched=False,
                 zarr_format=fmt,
@@ -1131,12 +1110,14 @@ def import_sigmf(
             ),
         )
     )
-    try:
+    with recording_import_transaction(
+        store, target_name, overwrite=overwrite_recording
+    ):
         recording = store.recordings.create(
             target_name,
             batched=False,
-            sample_dtype=samples.dtype,
-            sample_shape=tuple(int(dim) for dim in samples.shape),
+            sample_dtype=sample_dtype,
+            sample_shape=sample_shape,
             sample_axes=sample_axes,
             global_metadata=global_metadata,
             captures=captures,
@@ -1145,15 +1126,29 @@ def import_sigmf(
             sample_shards=resolved_sample_shards,
             overwrite=overwrite_recording,
         )
-        recording.set_samples(samples)
+        written_digest = hashlib.sha512()
+        with recording.mutate_samples() as destination:
+            start = 0
+            for samples in _iter_import_sample_chunks(
+                sigmf_file, chunk_size=chunk_size
+            ):
+                stop = start + samples.shape[-1]
+                destination[..., start:stop] = samples
+                written_digest.update(
+                    _encode_sigmf_samples(
+                        samples,
+                        sample_axes=sample_axes,
+                        global_metadata=global_metadata,
+                    ).tobytes()
+                )
+                start = stop
+        if not hmac.compare_digest(
+            imported_sha512, written_digest.hexdigest()
+        ):
+            raise ValueError("SigMF source data changed during import")
         recording.set_global_field(SHA512_KEY, imported_sha512)
         recording.update_integrity()
         store._update_metadata_integrity_when_complete()
-    except Exception:
-        # Import is resource-atomic even when the containing store predates it.
-        if target_name in store.recordings:
-            store.recordings.remove(target_name)
-        raise
     return recording
 
 
