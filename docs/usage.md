@@ -565,6 +565,21 @@ NumPy object array must be a `str`. `add_index()` raises `ValueError` for other
 objects, including `None`, rather than storing their `str()` text. Encode JSON
 values as strings with `json.dumps()` before storing them.
 
+JSON metadata and indexes are independent. The `field` attribute supports
+discovery without making the index the owner of a JSON field. Find matching
+indexes and select one explicitly:
+
+```python
+names = recording.find_indexes("radioml:mod_class", axis="item")
+print(names)
+raw_ids = recording.index("mod_class_id")[[2, 0, 2]]
+print(raw_ids)
+```
+
+`find_indexes()` returns sorted names, including nested names, without reading
+array values. It includes invalid indexes so they remain discoverable. Opening
+the selected index checks its structure. No first match is chosen as a default.
+
 For consumers that need raw IDs with checked lookup metadata,
 `sigmf_zarr.indexes.validate_categorical_values(values, labels=labels)` validates
 the supplied vector and returns a detached JSON lookup table. It does not read

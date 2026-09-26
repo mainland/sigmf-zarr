@@ -3769,3 +3769,28 @@ class SigMFRecording:
         if error is not None:
             raise ValueError(error)
         return ReadOnlyArray(index)
+
+    def find_indexes(
+        self, field: str, *, axis: str | None = None
+    ) -> tuple[str, ...]:
+        """Find every index describing a field without reading its values.
+
+        Args:
+            field: Exact metadata field key to match.
+            axis: Optional runtime axis to match.
+
+        Returns:
+            Sorted names relative to `indexes/`, including nested names.
+            Results may include invalid indexes. No default is selected.
+        """
+        return tuple(
+            sorted(
+                name
+                for name, member in members(
+                    self._indexes_group, max_depth=None
+                )
+                if isinstance(member, Array)
+                and member.attrs.get("field") == field
+                and (axis is None or member.attrs.get("axis") == axis)
+            )
+        )
