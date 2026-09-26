@@ -8,6 +8,7 @@ import os
 import re
 import zlib
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -16,10 +17,22 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
 import numpy.typing as npt
+from zarr.core.array import CompressorLike, ShardsLike
 
-from sigmf_zarr._import_limits import check_item_bytes
+from sigmf_zarr._import_limits import batch_items, check_item_bytes
+from sigmf_zarr._import_target import (
+    open_import_store,
+    remove_new_store_on_failure,
+)
 from sigmf_zarr.json import JSONObject, JSONValue
-from sigmf_zarr.store import SigMFRecording
+from sigmf_zarr.provenance import (
+    file_identity,
+    file_manifest_identity,
+    import_metadata,
+)
+from sigmf_zarr.sample_storage import _resolve_import_layout
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
+from sigmf_zarr.store._transaction import recording_import_transaction
 from sigmf_zarr.tim import TimSamples, _tim_file_size, decode_tim
 
 logger = logging.getLogger(__name__)
@@ -44,12 +57,15 @@ CSPB_MODULATION_CLASSES: tuple[str, ...] = (
 _SIGNAL_INDEX_PATTERN = re.compile(r"([0-9]+)\.tim$", re.IGNORECASE)
 
 _INTEGER_PATTERN = re.compile(r"[+-]?[0-9]+")
+"""ASCII decimal integer with an optional sign."""
 
 _FLOAT_PATTERN = re.compile(
     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
 )
+"""ASCII decimal number, optionally with a fraction and an exponent."""
 
 _INT64 = np.iinfo(np.int64)
+"""Range of integer truth fields, which are stored as `int64` indexes."""
 
 _MAX_MODULATION_CLASSES = int(np.iinfo(np.int16).max) + 1
 """Largest label count whose identifiers fit the `int16` class index."""
@@ -878,6 +894,28 @@ def _read_tim_file(path: Path) -> bytes:
         return header + handle.read(expected - 8 + 1)
 
 
+def _read_entry(
+    entry: _TimEntry,
+    *,
+    archives: dict[Path, ZipFile],
+) -> TimSamples:
+    """Read one discovered ``.tim`` entry.
+
+    Args:
+        entry: Direct or archived entry.
+        archives: Open ZIP archives keyed by path.
+
+    Returns:
+        Decoded signal.
+    """
+    data = (
+        _read_tim_file(entry.container)
+        if entry.member is None
+        else _read_zip_member(archives[entry.container], entry.member)
+    )
+    return decode_tim(data)
+
+
 def _zarr_sample(samples: npt.NDArray[np.generic]) -> npt.NDArray[np.float32]:
     """Convert one decoded signal to the SigMF-Zarr axis convention.
 
@@ -924,6 +962,35 @@ def cspb_sample_shape(
     if sample.size == 0:
         raise ValueError("CSPB .tim files must contain samples")
     return tuple(int(dim) for dim in sample.shape)
+
+
+def _merge_truth_files(
+    truth_paths: Sequence[str | PathLike[str]],
+) -> tuple[dict[int, CSPBTruthRecord], tuple[CSPBTruthFormat, ...]]:
+    """Load and merge one or more truth files.
+
+    Args:
+        truth_paths: Truth text files to merge.
+
+    Returns:
+        Records keyed by signal index and the encountered layout names.
+
+    Raises:
+        ValueError: If files contain duplicate signal indexes.
+    """
+    records: dict[int, CSPBTruthRecord] = {}
+    formats: list[CSPBTruthFormat] = []
+    for path in truth_paths:
+        truth = load_cspb_truth(path)
+        if truth.format not in formats:
+            formats.append(truth.format)
+        for signal_index, record in truth.records.items():
+            if signal_index in records:
+                raise ValueError(
+                    f"Truth files repeat signal index {signal_index}"
+                )
+            records[signal_index] = record
+    return records, tuple(formats)
 
 
 def _single_signal_values(
@@ -1218,6 +1285,297 @@ def _cspb_global_metadata(
     return metadata
 
 
+def _validate_sample(
+    entry: _TimEntry,
+    samples: TimSamples,
+    sample: npt.NDArray[np.float32],
+    *,
+    sample_spec: _CSPBSampleSpec,
+) -> None:
+    """Validate one CSPB sample against the first input file.
+
+    Args:
+        entry: Source entry for error reporting.
+        samples: Decoded source samples.
+        sample: Converted sample array.
+        sample_spec: Expected sample specification.
+
+    Raises:
+        ValueError: If sample complexity or shape changes.
+    """
+    if np.iscomplexobj(samples) != sample_spec.complex_samples:
+        raise ValueError(
+            f"CSPB file {entry.source_name!r} changes between real and "
+            "complex samples"
+        )
+    if sample.shape != sample_spec.first_sample.shape:
+        raise ValueError(
+            f"CSPB file {entry.source_name!r} has sample shape "
+            f"{sample.shape}. Expected {sample_spec.first_sample.shape}"
+        )
+
+
+def _append_cspb_batches(
+    recording: SigMFRecording,
+    entries: Sequence[_TimEntry],
+    *,
+    archives: dict[Path, ZipFile],
+    batch_size: int,
+    sample_spec: _CSPBSampleSpec,
+    selected_truth: Sequence[CSPBTruthRecord],
+) -> None:
+    """Read, validate, and append CSPB files in bounded batches.
+
+    Each batch holds at most `batch_size` files and at most the importer's
+    batch byte budget, but always at least one file.
+
+    Args:
+        recording: Target recording.
+        entries: Item-aligned source entries.
+        archives: Open ZIP archives keyed by path.
+        batch_size: Maximum number of files per Zarr write.
+        sample_spec: Expected sample specification.
+        selected_truth: Optional item-aligned truth records.
+    """
+    # Dense indexes require a value for every item. Preserve complete bundles
+    # when mixtures or heterogeneous fields prevent lossless dense storage.
+    use_item_metadata = any(
+        len(record.signals) > 1 for record in selected_truth
+    )
+    if selected_truth and not use_item_metadata:
+        field_sets = {
+            frozenset(record.signals[0].to_json()) for record in selected_truth
+        }
+        use_item_metadata = len(field_sets) > 1 or any(
+            record.signals[0].source_signal_index
+            not in (None, record.signal_index)
+            for record in selected_truth
+        )
+    logger.info("Importing %d CSPB .tim files", len(entries))
+    step = batch_items(sample_spec.first_sample.nbytes, batch_size)
+    for start in range(0, len(entries), step):
+        stop = min(start + step, len(entries))
+        batch_samples: list[npt.NDArray[np.float32]] = []
+        batch_metadata: list[JSONObject] = []
+        for position, entry in enumerate(entries[start:stop], start=start):
+            if position == 0:
+                # The first entry established the layout before recording
+                # creation, so reuse it instead of reading it twice.
+                sample = sample_spec.first_sample
+            else:
+                samples = _read_entry(entry, archives=archives)
+                sample = _zarr_sample(samples)
+                _validate_sample(
+                    entry,
+                    samples,
+                    sample,
+                    sample_spec=sample_spec,
+                )
+            batch_samples.append(sample)
+            if use_item_metadata:
+                batch_metadata.append(
+                    selected_truth[position].to_item_metadata()
+                )
+        recording.append_samples(
+            np.stack(batch_samples, axis=0),
+            item_metadata=batch_metadata if use_item_metadata else None,
+        )
+        batch_number = start // step + 1
+        if batch_number % 100 == 0 or stop == len(entries):
+            logger.info("Imported %d/%d CSPB files", stop, len(entries))
+
+
+def _add_source_indexes(
+    recording: SigMFRecording,
+    entries: Sequence[_TimEntry],
+) -> None:
+    """Add source identity indexes for imported CSPB items.
+
+    Args:
+        recording: Target recording.
+        entries: Item-aligned source entries.
+    """
+    recording.add_index(
+        "signal_id",
+        np.asarray([entry.signal_index for entry in entries], dtype=np.int64),
+        axis="item",
+        field="cspb:signal_index",
+    )
+    recording.add_index(
+        "source_file",
+        np.asarray([entry.source_name for entry in entries], dtype=object),
+        axis="item",
+        field="cspb:source_file",
+    )
+
+
+@remove_new_store_on_failure
+def import_cspb_dataset(
+    store_path: str | PathLike[str],
+    source_path: str | PathLike[str],
+    *,
+    truth_paths: Sequence[str | PathLike[str]] = (),
+    source_dataset: str | None = None,
+    recording_name: str = "cspb",
+    overwrite_store: bool = False,
+    overwrite_recording: bool = False,
+    batch_size: int = 64,
+    global_metadata: JSONObject | None = None,
+    sample_chunks: tuple[int, ...] | None = None,
+    sample_shards: ShardsLike | None = None,
+    sample_compressor: CompressorLike = "auto",
+    zarr_format: ZarrFormat | None = None,
+) -> SigMFZarrStore:
+    """Stream Spooner ``.tim`` datasets into a SigMF-Zarr recording.
+
+    The source may be one ``.tim`` file, one ZIP batch, or a directory
+    containing extracted files, ZIP batches, or both. Truth files are optional.
+    CSPB.ML.2018/2022 and CSPB.ML.2023 layouts are detected automatically.
+
+    This operation raises `FileNotFoundError` if a source path does not exist.
+
+    Args:
+        store_path: Target SigMF-Zarr store.
+        source_path: Source ``.tim`` file, ZIP archive, or directory.
+        truth_paths: Optional truth/label text files.
+        source_dataset: Optional published dataset name.
+        recording_name: Recording name to create.
+        overwrite_store: Whether to recreate the target store.
+        overwrite_recording: Whether to replace an existing recording.
+        batch_size: Maximum number of files appended per Zarr write. Each write
+            also holds at most 64 MiB of samples, but always at least one file.
+        global_metadata: Optional SigMF global metadata to merge.
+        sample_chunks: Optional sample-array chunk shape.
+        sample_shards: Optional sample-array shard shape.
+        sample_compressor: Optional sample-array compressor.
+        zarr_format: Optional physical Zarr format requirement. Existing stores
+            are auto-detected when omitted. New stores default to Zarr format
+            3.
+
+    Returns:
+        Updated SigMF-Zarr store.
+
+    Raises:
+        ValueError: If files, truth rows, shapes, encodings, or options are
+            incompatible, or one file holds more than 64 MiB of samples.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    if zarr_format == 2 and sample_shards is not None:
+        raise ValueError(
+            "Sample sharding requires Zarr format 3. Omit sample_shards or "
+            "create a Zarr format 3 store"
+        )
+
+    source = Path(source_path)
+    entries, inputs = _discover_tim_entries(source)
+    truth, truth_formats = _merge_truth_files(truth_paths)
+    selected_truth = _select_truth_records(entries, truth)
+
+    with ExitStack() as stack:
+        # Keep each ZIP archive open across all batch reads and use the same
+        # stack to roll back a partial recording on any later failure.
+        archives = {
+            path: stack.enter_context(ZipFile(path))
+            for path in {entry.container for entry in entries if entry.member}
+        }
+        first_samples = _read_entry(
+            entries[0],
+            archives=archives,
+        )
+        sample_spec = _sample_spec(first_samples)
+        metadata = _cspb_global_metadata(
+            global_metadata,
+            source_dataset=source_dataset or source.stem,
+            sample_spec=sample_spec,
+            truth_formats=truth_formats,
+        )
+
+        metadata = import_metadata(
+            metadata,
+            sources=[
+                file_manifest_identity(
+                    [entry.container for entry in entries],
+                    root=source if source.is_dir() else source.parent,
+                    role="sample-files-or-containers",
+                ),
+                *[
+                    file_identity(Path(path), role="truth")
+                    for path in truth_paths
+                ],
+            ],
+            operation="import_cspb_dataset",
+            source_namespace="cspb",
+            parameters={
+                "order": "numeric-signal-index",
+                "items": len(entries),
+                "sample_conversion": "float32-components",
+                "sample_axes": list(sample_spec.sample_axes),
+                "source_indexes": ["signal_id", "source_file"],
+            },
+        )
+
+        requested_chunks = sample_chunks
+        if requested_chunks is None:
+            requested_chunks = SigMFZarrStore.default_sample_chunks(
+                np.float32,
+                sample_spec.sample_shape,
+                1 if sample_shards is not None else len(entries),
+                batched=True,
+                target_chunk_bytes=4 * 1024 * 1024,
+            )
+        store, (resolved_chunks, resolved_shards) = open_import_store(
+            store_path,
+            overwrite_store=overwrite_store,
+            zarr_format=zarr_format,
+            sources=(*inputs, *truth_paths),
+            resolve_storage=lambda fmt: _resolve_import_layout(
+                np.float32,
+                sample_spec.sample_shape,
+                sample_spec.sample_axes,
+                requested_chunks,
+                sample_shards,
+                fmt,
+            ),
+        )
+        if recording_name in store.recordings and not overwrite_recording:
+            raise ValueError(
+                f"Recording {recording_name!r} already exists. Pass "
+                "overwrite_recording=True to replace it"
+            )
+        stack.enter_context(
+            recording_import_transaction(
+                store, recording_name, overwrite=overwrite_recording
+            )
+        )
+        recording = store.recordings.create(
+            recording_name,
+            batched=True,
+            sample_dtype=np.float32,
+            sample_shape=sample_spec.sample_shape,
+            sample_axes=sample_spec.sample_axes,
+            global_metadata=metadata,
+            sample_chunks=resolved_chunks,
+            sample_shards=resolved_shards,
+            sample_compressor=sample_compressor,
+            overwrite=overwrite_recording,
+        )
+        _append_cspb_batches(
+            recording,
+            entries,
+            archives=archives,
+            batch_size=batch_size,
+            sample_spec=sample_spec,
+            selected_truth=selected_truth,
+        )
+        _add_source_indexes(recording, entries)
+        if selected_truth:
+            _add_truth_indexes(recording, selected_truth)
+        recording.update_integrity()
+        store._update_metadata_integrity_when_complete()
+        return store
+
+
 __all__ = [
     "CSPB_MODULATION_CLASSES",
     "CSPBSignalMetadata",
@@ -1225,5 +1583,6 @@ __all__ = [
     "CSPBTruthFormat",
     "CSPBTruthRecord",
     "cspb_sample_shape",
+    "import_cspb_dataset",
     "load_cspb_truth",
 ]
