@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -13,6 +14,8 @@ from zarr.storage import LocalStore
 from sigmf_zarr.json import JSONObject
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 from sigmf_zarr.viewer import DatasetSource
+from sigmf_zarr.viewer.overview import summarize_peaks
+from tests.chunk_reads import count_chunk_reads
 
 
 def nested(metadata: JSONObject | None, key: str) -> JSONObject:
@@ -99,6 +102,59 @@ def source(tmp_path: Path, request: pytest.FixtureRequest) -> DatasetSource:
         group.attrs["recording_ids"] = ["rec", "continuous", "rec", "missing"]
     store.collections.create("empty", recording_ids=[])
     return DatasetSource(path)
+
+
+@pytest.mark.parametrize(("chunk", "start"), [(140_000, 0), (1000, 500)])
+def test_interval_reads_decode_each_chunk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk: int, start: int
+) -> None:
+    """Envelope and overview scans must decode each time chunk once.
+
+    Args:
+        tmp_path: Temporary directory.
+        monkeypatch: Patch fixture.
+        chunk: Stored chunk length along the time axis.
+        start: Interval start.
+    """
+    path = tmp_path / "data.zarr"
+    store = SigMFZarrStore.create(path)
+    length = 140_000
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_dtype="float32",
+        sample_shape=(2, length),
+        sample_axes=("iq", "time"),
+        sample_chunks=(2, chunk),
+    )
+    values = np.arange(2 * length, dtype=np.float32).reshape(2, length)
+    recording.set_samples(values)
+    store.close()
+    source = DatasetSource(path)
+    count = length - start
+    stored = values.astype(np.float64)
+    expected = np.abs(stored[0, start:] + 1j * stored[1, start:])
+    reads = count_chunk_reads(monkeypatch)
+    peaks = source.read_peaks("rec", start=start, count=count, bins=4096)
+    blocks = (expected[i : i + 65536] for i in range(0, count, 65536))
+    np.testing.assert_allclose(
+        peaks, summarize_peaks(blocks, count, bins=4096)
+    )
+    chunk_reads = [n for k, n in reads.items() if "/samples/" in k]
+    assert chunk_reads == [1] * -(-length // chunk)
+    reads.clear()
+    progress: list[tuple[int, int]] = []
+    source.read_overview(
+        "rec",
+        start=start,
+        count=count,
+        progress=lambda done, total: progress.append((done, total)),
+    )
+    assert progress[-1] == (count, count)
+    assert all(a[0] < b[0] for a, b in pairwise(progress))
+    # The overview also reads one sample of context before its scan.
+    chunk_reads = [n for k, n in reads.items() if "/samples/" in k]
+    assert sum(chunk_reads) <= -(-length // chunk) + 1
 
 
 def test_path_location_is_never_parsed_as_url(tmp_path: Path) -> None:
@@ -229,6 +285,35 @@ def test_window_uses_named_axes_and_preserves_metadata(
     ).samples.shape == (1,)
 
 
+def test_overview_preserves_named_axes_and_metadata(
+    source: DatasetSource,
+) -> None:
+    """Reduced data must preserve item, channel, and index provenance.
+
+    Args:
+        source: Example source in each physical Zarr format.
+    """
+    view = source.read_overview(
+        "rec",
+        item=0,
+        start=2,
+        count=3,
+        coordinates={"channel": 1},
+        indexes=["class"],
+        fft_size=2,
+    )
+    np.testing.assert_array_equal(
+        view.signal.iq, [10 + 11j, 14 + 15j, 18 + 19j]
+    )
+    assert view.context.samples.size == 0
+    assert nested(view.context.metadata, "global")["test:class"] == "JSON"
+    context_global = nested(view.context.recording_metadata, "global")
+    assert context_global["test:class"] == "shared"
+    assert view.context.channel_metadata is not None
+    assert view.context.channel_metadata["test:receiver"] == "B"
+    assert view.context.indexes["class"]["label"] == "BPSK"
+
+
 def test_page_preserves_original_positions_and_avoids_json(
     source: DatasetSource, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -297,3 +382,30 @@ def test_unbatched_and_selection_errors(source: DatasetSource) -> None:
         source.read_window("continuous", start=8)
     with pytest.raises(ValueError, match="Select an item"):
         source.read_window("rec", coordinates={"channel": 0})
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_nonfinite_quadrature_preserves_in_phase(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Raw samples and extrema retain I when Q contains a NaN.
+
+    Args:
+        tmp_path: Temporary store directory.
+        zarr_format: Physical Zarr format.
+    """
+    path = tmp_path / "signal.zarr"
+    values = np.array([[1, 2, 3, 4], [0, np.nan, 0, 0]], dtype=np.float32)
+    with SigMFZarrStore.create(path, zarr_format=zarr_format) as store:
+        recording = store.recordings.create(
+            "rec", sample_shape=(2, 4), sample_axes=("iq", "time")
+        )
+        recording.set_samples(values)
+    source = DatasetSource(path)
+    raw = source.read_window("rec", start=0, count=4).samples
+    overview = source.read_overview("rec", count=4, fft_size=2).signal
+    np.testing.assert_array_equal(raw.real, values[0])
+    np.testing.assert_array_equal(raw.imag, values[1])
+    np.testing.assert_array_equal(overview.minimum.real, values[0])
+    np.testing.assert_array_equal(overview.maximum.real, values[0])
+    np.testing.assert_array_equal(overview.minimum.imag, values[1])

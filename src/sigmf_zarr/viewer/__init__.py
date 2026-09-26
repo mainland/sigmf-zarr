@@ -7,6 +7,7 @@ module requires neither Qt nor Matplotlib.
 from sigmf_zarr.viewer.data import (
     DatasetCatalog,
     DatasetSource,
+    OverviewWindow,
     RecordingInfo,
     SampleWindow,
 )
@@ -14,6 +15,7 @@ from sigmf_zarr.viewer.data import (
 __all__ = [
     "DatasetCatalog",
     "DatasetSource",
+    "OverviewWindow",
     "RecordingInfo",
     "SampleWindow",
 ]

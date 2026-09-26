@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -25,10 +25,13 @@ from sigmf_zarr.query import IndexQuery
 from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._common import store_location
-from sigmf_zarr.viewer.captures import item_capture_metadata
+from sigmf_zarr.viewer.captures import capture_segments, item_capture_metadata
 from sigmf_zarr.viewer.overview import (
+    SignalOverview,
     summarize_peaks,
+    summarize_signal,
 )
+from sigmf_zarr.viewer.windows import WindowFunction
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,17 @@ class SampleWindow:
             self.item_metadata,
             self.item,
         )
+
+
+@dataclass(frozen=True)
+class OverviewWindow:
+    """Explicit reduced data for a selected interval, without raw samples."""
+
+    context: SampleWindow
+    """Selection coordinates and metadata, with an empty sample vector."""
+
+    signal: SignalOverview
+    """Reduced data covering the entire selected interval."""
 
 
 def _index_values(
@@ -427,6 +441,99 @@ class DatasetSource:
                 ),
                 count,
                 bins=bins,
+            )
+
+    def read_overview(
+        self,
+        recording_name: str,
+        *,
+        item: int | None = None,
+        start: int = 0,
+        count: int,
+        coordinates: Mapping[str, int] | None = None,
+        indexes: Sequence[str] = (),
+        fft_size: int = 256,
+        overlap: float = 0.5,
+        window_function: WindowFunction = "hann",
+        cancelled: Callable[[], bool] | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> OverviewWindow:
+        """Scan an interval in bounded blocks to produce a reduced view.
+
+        Args:
+            recording_name: Recording name.
+            item: Original item position, required for batched recordings.
+            start: Nonnegative time-axis start.
+            count: Exact number of source samples, at least two.
+            coordinates: Positions for every additional sample axis.
+            indexes: Explicit indexes to include independently of JSON.
+            fft_size: FFT length, from 2 through 8192.
+            overlap: Frame overlap fraction, from zero through 0.875.
+            window_function: Periodic FFT window, defaulting to Hann.
+            cancelled: Cooperative cancellation callback, checked per block.
+            progress: Callback receiving examined and total sample counts.
+
+        Returns:
+            Metadata and a reduced representation of the entire interval.
+
+        Raises:
+            ValueError: If the settings or selection are invalid.
+            IndexError: If the interval extends outside the recording.
+            concurrent.futures.CancelledError: If cancellation is requested
+                between blocks.
+        """  # pydoclint noqa: DOC503
+        if cancelled is not None and cancelled():
+            raise CancelledError()
+        coordinates = dict(coordinates or {})
+        with self._recording(recording_name) as recording:
+            length = recording.samples.shape[
+                recording.runtime_axes.index("time")
+            ]
+            if type(count) is not int or count < 2:
+                raise ValueError(
+                    "Overview count must be an integer of at least two"
+                )
+            _selection(recording, item, start, count, coordinates)
+            if start + count > length:
+                raise IndexError("Overview interval is out of range")
+            context = self.read_window(
+                recording_name,
+                item=item,
+                start=start,
+                count=1,
+                coordinates=coordinates,
+                indexes=indexes,
+            )
+
+            signal = summarize_signal(
+                _blocks(
+                    recording,
+                    item,
+                    start,
+                    count,
+                    coordinates,
+                    cancelled=cancelled,
+                    progress=progress,
+                ),
+                count,
+                fft_size=fft_size,
+                window_function=window_function,
+                overlap=overlap,
+                # The reducer starts at zero for this read interval. Translate
+                # interior capture boundaries from recording coordinates.
+                boundaries=tuple(
+                    segment.start - start
+                    for segment in capture_segments(
+                        context.signal_metadata, length
+                    )
+                    if start < segment.start < start + count
+                ),
+            )
+            return OverviewWindow(
+                # Keep the metadata context but remove its probe sample so a
+                # consumer cannot mistake reduced data for a raw waveform.
+                replace(context, samples=context.samples[:0]),
+                signal,
             )
 
     def read_window(
