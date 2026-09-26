@@ -6,14 +6,69 @@ Run from the repository root with the PyTorch extra installed:
 
 from __future__ import annotations
 
+import argparse
 import json
+from collections import defaultdict
+from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
-from torch import nn
+import torch
+from torch import Tensor, nn
+from torch.utils.data import DataLoader
 
 from sigmf_zarr import SigMFZarrStore, capture_inputs
+from sigmf_zarr.cli.command import positive_int
+from sigmf_zarr.experiments import dataset_manifest
 from sigmf_zarr.indexes import validate_categorical_values
+from sigmf_zarr.json import json_object
+from sigmf_zarr.provenance import file_identity
+from sigmf_zarr.pytorch import RecordingDataset, RecordingItem
+
+
+@dataclass
+class Metrics:
+    """Item-weighted loss and classification counts for one epoch."""
+
+    loss_sum: float = 0.0
+    """Sum of per-item cross-entropy losses."""
+
+    count: int = 0
+    """Number of evaluated items."""
+
+    correct: int = 0
+    """Number of correctly classified items."""
+
+    by_snr: dict[int, list[int]] = field(
+        default_factory=lambda: defaultdict(lambda: [0, 0])
+    )
+    """Correct and total counts for each source SNR in dB."""
+
+    def report(self) -> dict[str, object]:
+        """Return JSON-compatible metrics without averaging batch averages.
+
+        Returns:
+            Mean loss, accuracy, count, and per-SNR validation statistics.
+
+        Raises:
+            ValueError: If no items were evaluated.
+        """
+        if not self.count:
+            raise ValueError("Cannot report metrics for an empty partition")
+        return {
+            "loss": self.loss_sum / self.count,
+            "accuracy": self.correct / self.count,
+            "count": self.count,
+            "by_snr_db": {
+                str(snr): {
+                    "correct": correct,
+                    "count": count,
+                    "accuracy": correct / count,
+                }
+                for snr, (correct, count) in sorted(self.by_snr.items())
+            },
+        }
 
 
 def create_split(
@@ -115,6 +170,90 @@ def create_split(
         )
 
 
+def class_id(value: Tensor) -> Tensor:
+    """Convert a stored class ID to the dtype required by cross-entropy loss.
+
+    Args:
+        value: Raw scalar index tensor.
+
+    Returns:
+        Scalar CPU int64 tensor with the same category ID.
+    """
+    return value.to(torch.int64)
+
+
+def samples_float32(value: Tensor) -> Tensor:
+    """Select float32 model inputs without normalization or axis conversion.
+
+    Args:
+        value: Stored I/Q tensor.
+
+    Returns:
+        CPU float32 tensor in stored axis order.
+    """
+    return value.to(torch.float32)
+
+
+def make_loader(
+    path: Path,
+    *,
+    recording: str,
+    split: str,
+    partition: str,
+    batch_size: int,
+    workers: int,
+    seed: int,
+    device: torch.device,
+) -> DataLoader[RecordingItem]:
+    """Build a loader with explicit targets and serializable CPU transforms.
+
+    Args:
+        path: Imported RadioML store.
+        recording: Source recording name.
+        split: Stored split index name.
+        partition: Train or validation label.
+        batch_size: Items per batch.
+        workers: Loader subprocess count. Zero selects the main process.
+        seed: Loader generator seed.
+        device: Model device used to select pinned memory.
+
+    Returns:
+        Loader with spawn workers and source class IDs converted to int64.
+
+    Raises:
+        ValueError: If the partition is empty or sample layout is unsupported.
+    """
+    dataset = RecordingDataset(
+        path,
+        recording_name=recording,
+        targets={"modulation": "mod_class_id", "snr_db": "snr_db"},
+        split=(split, partition),
+        sample_transform=samples_float32,
+        item_target_transforms={"modulation": class_id},
+    )
+    if not len(dataset):
+        raise ValueError(f"Partition {partition!r} is empty")
+    sample = dataset[0]["samples"]
+    if (
+        dataset.sample_axes != ("iq", "time")
+        or sample.ndim != 2
+        or sample.shape[0] != 2
+    ):
+        raise ValueError(
+            "Expected sample shape (2, time) with axes (iq, time)"
+        )
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=partition == "train",
+        num_workers=workers,
+        multiprocessing_context="spawn" if workers else None,
+        persistent_workers=workers > 0,
+        pin_memory=device.type == "cuda",
+        generator=torch.Generator().manual_seed(seed),
+    )
+
+
 def make_model(class_count: int, sample_count: int = 128) -> nn.Sequential:
     """Construct the RadioML VT-CNN2 architecture with raw-logit output.
 
@@ -161,3 +300,222 @@ def make_model(class_count: int, sample_count: int = 128) -> nn.Sequential:
         assert layer.bias is not None
         nn.init.zeros_(layer.bias)
     return model
+
+
+def run_epoch(
+    model: nn.Module,
+    loader: DataLoader[RecordingItem],
+    device: torch.device,
+    *,
+    optimizer: torch.optim.Optimizer | None = None,
+    max_batches: int | None = None,
+) -> Metrics:
+    """Train or evaluate one epoch and accumulate item-weighted metrics.
+
+    Args:
+        model: Classifier returning raw logits.
+        loader: Explicitly selected training or validation partition.
+        device: Model device. Loader tensors stay on CPU until this loop.
+        optimizer: Training optimizer, or None for evaluation.
+        max_batches: Optional training smoke-test limit. None reads all items.
+
+    Returns:
+        Loss and accuracy counts, including each observed source SNR.
+    """
+    model.train(optimizer is not None)
+    metrics = Metrics()
+    criterion = nn.CrossEntropyLoss()
+    with torch.set_grad_enabled(optimizer is not None):
+        for batch in islice(loader, max_batches):
+            samples = batch["samples"].to(device, non_blocking=True)
+            targets = batch["targets"]["modulation"].to(
+                device, non_blocking=True
+            )
+            if optimizer is not None:
+                optimizer.zero_grad(set_to_none=True)
+            logits = model(samples)
+            loss = criterion(logits, targets)
+            if optimizer is not None:
+                loss.backward()
+                optimizer.step()
+            correct = (logits.argmax(dim=1) == targets).detach().cpu()
+            count = targets.numel()
+            # CrossEntropyLoss returns a batch mean. Recover the loss sum so a
+            # short final batch has the same per-item weight as full batches.
+            metrics.loss_sum += loss.item() * count
+            metrics.count += count
+            metrics.correct += int(correct.sum())
+            snrs = batch["targets"]["snr_db"]
+            for snr in snrs.unique().tolist():
+                selected = snrs == snr
+                metrics.by_snr[snr][0] += int(correct[selected].sum())
+                metrics.by_snr[snr][1] += int(selected.sum())
+    return metrics
+
+
+def write_manifest(args: argparse.Namespace) -> None:
+    """Save explicit experiment inputs without replacing an existing manifest.
+
+    Args:
+        args: Training options including a new manifest path.
+    """
+    with SigMFZarrStore.open(args.store, mode="r") as store:
+        manifest = dataset_manifest(
+            store.recordings[args.recording],
+            targets={"modulation": "mod_class_id", "snr_db": "snr_db"},
+            split=args.split,
+            partitions=["train", "validation"],
+            transforms={
+                "samples": "float32; stored axes; no normalization",
+                "modulation": "int64; source class IDs",
+                "snr_db": "identity",
+            },
+            parameters=json_object(
+                {
+                    "arguments": {
+                        key: str(value) if isinstance(value, Path) else value
+                        for key, value in vars(args).items()
+                        if key != "manifest"
+                    },
+                    "model": "VT-CNN2",
+                    "optimizer": "Adam",
+                    "learning_rate": 1e-3,
+                    "example_code": file_identity(Path(__file__), role="code"),
+                },
+                name="experiment parameters",
+            ),
+        )
+    with args.manifest.open("x", encoding="utf-8") as output:
+        json.dump(manifest, output, indent=2, sort_keys=True)
+        output.write("\n")
+
+
+def train(args: argparse.Namespace) -> None:
+    """Run explicit training and validation partitions and print JSON metrics.
+
+    Args:
+        args: Parsed training options.
+
+    Raises:
+        ValueError: If workers, device, or class labels are unsupported.
+    """
+    if args.workers < 0:
+        raise ValueError("workers must be nonnegative")
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA was requested but is unavailable")
+    if args.manifest is not None:
+        write_manifest(args)
+    torch.manual_seed(args.seed)
+    loaders = [
+        make_loader(
+            args.store,
+            recording=args.recording,
+            split=args.split,
+            partition=partition,
+            batch_size=args.batch_size,
+            workers=args.workers,
+            seed=args.seed,
+            device=device,
+        )
+        for partition in ("train", "validation")
+    ]
+    training, validation = loaders
+    dataset = training.dataset
+    assert isinstance(dataset, RecordingDataset)
+    labels = dataset.labels("item", "modulation")
+    if labels is None:
+        raise ValueError("The modulation index must declare its labels")
+    sample_count = dataset[0]["samples"].shape[-1]
+    model = make_model(len(labels), sample_count).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    print(
+        json.dumps(
+            {
+                "model": "VT-CNN2",
+                "parameters": sum(
+                    value.numel() for value in model.parameters()
+                ),
+                "device": str(device),
+                "labels": labels,
+                "seed": args.seed,
+                "split": args.split,
+                "max_train_batches": args.max_train_batches,
+            }
+        ),
+        flush=True,
+    )
+    try:
+        for epoch in range(args.epochs):
+            trained = run_epoch(
+                model,
+                training,
+                device,
+                optimizer=optimizer,
+                max_batches=args.max_train_batches,
+            )
+            evaluated = run_epoch(model, validation, device)
+            print(
+                json.dumps(
+                    {
+                        "epoch": epoch + 1,
+                        "train": trained.report(),
+                        "validation": evaluated.report(),
+                    }
+                ),
+                flush=True,
+            )
+    finally:
+        for loader in loaders:
+            assert isinstance(loader.dataset, RecordingDataset)
+            loader.dataset.close()
+
+
+def main() -> None:
+    """Parse the example's split-creation or training command."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    split = commands.add_parser("split", help="Create a new stratified split")
+    training = commands.add_parser("train", help="Train and evaluate VT-CNN2")
+    for command in (split, training):
+        command.add_argument("store", type=Path)
+        command.add_argument("--recording", default="radioml2016")
+        command.add_argument(
+            "--split", required=True, help="Named split index"
+        )
+        command.add_argument("--seed", type=int, default=42)
+    split.add_argument("--validation-fraction", type=float, default=0.2)
+    training.add_argument("--epochs", type=positive_int, default=5)
+    training.add_argument("--batch-size", type=positive_int, default=256)
+    training.add_argument("--workers", type=int, default=2)
+    training.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    training.add_argument(
+        "--manifest",
+        type=Path,
+        help="Write a new JSON manifest after scanning and validating inputs",
+    )
+    training.add_argument(
+        "--max-train-batches",
+        type=positive_int,
+        help=(
+            "Limit training batches per epoch for smoke tests. "
+            "Validation remains complete."
+        ),
+    )
+    args = parser.parse_args()
+    if args.seed < 0:
+        parser.error("seed must be nonnegative")
+    if args.command == "split":
+        create_split(
+            args.store,
+            recording=args.recording,
+            name=args.split,
+            seed=args.seed,
+            validation_fraction=args.validation_fraction,
+        )
+    else:
+        train(args)
+
+
+if __name__ == "__main__":
+    main()
