@@ -29,7 +29,8 @@ followed by `://`, such as `s3://`, `http://`, `file://`, or `memory://`, or a
 chained scheme followed by `::`, such as `simplecache::s3://bucket/store.zarr`.
 Any other string, and every `pathlib.Path` or other path-like object, names a
 local directory. SigMF-Zarr does not parse a local path as a URL, so characters
-such as `#` and `?` are part of the directory name.
+such as `#` and `?` are part of the directory name. The command line applies
+the same rule to store arguments.
 
 Create a store with one unbatched real-valued recording:
 

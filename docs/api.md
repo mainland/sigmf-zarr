@@ -83,4 +83,8 @@
 .. automodule:: sigmf_zarr.cli.command
    :members:
    :undoc-members:
+
+.. automodule:: sigmf_zarr.cli.context
+   :members:
+   :undoc-members:
 ```

@@ -9,7 +9,8 @@ from typing import NoReturn
 
 import pytest
 
-from sigmf_zarr.cli import Command
+from sigmf_zarr import SigMFZarrStore
+from sigmf_zarr.cli import Command, StoreContext
 
 
 def test_command_base_class_is_abstract() -> None:
@@ -132,3 +133,17 @@ def test_command_run_reports_runtime_errors(
     assert "checksum do not match" in capsys.readouterr().err
     with pytest.raises(RuntimeError, match="checksum"):
         FailingCommand().run(["--debug"])
+
+
+def test_store_context_reuses_one_store(tmp_path: Path) -> None:
+    """Reuse a read-only handle across commands for the same store.
+
+    Args:
+        tmp_path: Temporary store directory.
+    """
+    path = tmp_path / "store"
+    SigMFZarrStore.create(path).close()
+    context = StoreContext()
+    store = context.open(path)
+    assert context.open(path) is store
+    store.close()
