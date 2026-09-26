@@ -304,6 +304,99 @@ def test_descriptive_attributes(recording: SigMFRecording) -> None:
     assert index.attrs["measurement"] == {"definition": "source"}
 
 
+def test_structural_open_defers_only_entry_validation(
+    recording: SigMFRecording, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open without JSON reads, then reject corrupt selected entries and scans.
+
+    Args:
+        recording: Example recording.
+        monkeypatch: Patch fixture.
+    """
+    recording._item_metadata_array[1] = "not JSON"
+    original = Array.__getitem__
+
+    def guarded_read(self: Array[Any], selection: Any) -> Any:
+        """Detect a metadata payload read during structural opening.
+
+        Args:
+            self: Zarr array being read.
+            selection: Slice or index requested from the array.
+
+        Returns:
+            Result of the original array read.
+        """
+        assert not self.path.endswith("item_metadata")
+        return original(self, selection)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Array, "__getitem__", guarded_read)
+        opened = recording._store.recordings.open(
+            "rec",
+            validation="structural",
+        )
+        assert opened.decode_index("class_id", selection=0).tolist() == [
+            "BPSK"
+        ]
+    assert opened.get_item_metadata(0)["global"] == {"example:class": "JSON"}
+    with pytest.raises(ValueError, match="not valid JSON"):
+        opened.get_item_metadata(1)
+    with pytest.raises(ValueError, match="not valid JSON"):
+        recording._store.recordings.open("rec", validation="full")
+    assert not validate_store(recording._store, verify_integrity=False).valid
+
+
+def test_structural_open_rejects_misaligned_metadata(
+    recording: SigMFRecording,
+) -> None:
+    """Skipping entry scans must retain structural checks.
+
+    Args:
+        recording: Example recording.
+    """
+    recording._item_metadata_array.resize((2,))
+    with pytest.raises(ValueError, match="item axis shape"):
+        recording._store.recordings.open("rec", validation="structural")
+
+
+@pytest.mark.parametrize("defect", ["dtype", "checksum"])
+def test_structural_open_validates_storage_descriptors(
+    recording: SigMFRecording, defect: str
+) -> None:
+    """Reject wrong string storage and missing checksums without a JSON scan.
+
+    Args:
+        recording: Example recording.
+        defect: Invalid metadata storage descriptor.
+    """
+    from zarr.core.dtype import VariableLengthUTF8, ZDTypeLike
+
+    group = recording._raw_group
+    del group["item_metadata"]
+    # zarr annotates create_array with invariant ZDType parameters that reject
+    # its own VariableLengthUTF8, so restate the accepted type.
+    dtype = (
+        "int32"
+        if defect == "dtype"
+        else cast(ZDTypeLike, VariableLengthUTF8())
+    )
+    group.create_array("item_metadata", shape=(3,), dtype=dtype)
+    message = "variable-length UTF-8" if defect == "dtype" else "CRC32C"
+    with pytest.raises(ValueError, match=message):
+        recording._store.recordings.open("rec", validation="structural")
+
+
+def test_invalid_mode_fails_before_creation(recording: SigMFRecording) -> None:
+    """Reject an unknown validation mode before any store mutation.
+
+    Args:
+        recording: Example recording.
+    """
+    with pytest.raises(ValueError, match="validation"):
+        recording._store.recordings.open("new", validation=cast(Any, "none"))
+    assert "new" not in recording._store.recordings
+
+
 def test_invalid_attributes_fail_before_replacement(
     recording: SigMFRecording,
 ) -> None:

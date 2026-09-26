@@ -393,6 +393,55 @@ def test_reserved_per_item_signal_fields_rejected(
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
+def test_reserved_field_before_duplicate_item_capture_start_is_rejected(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Validate raw item captures before projection drops duplicate starts.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical storage format.
+    """
+    path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(path, zarr_format=zarr_format)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    recording.append_samples(np.zeros((1, 2), dtype=np.float32))
+    entry: JSONObject = {
+        "captures": [
+            {"core:sample_start": 0, "sigmf-zarr:forbidden": "bad"},
+            {"core:sample_start": 0},
+        ]
+    }
+    with pytest.raises(ValueError, match="reserved"):
+        recording.set_item_metadata_entry(0, entry)
+
+    recording.set_item_metadata_entry(0, {})
+    array = zarr.open_array(
+        path, path="recordings/rec/item_metadata", mode="r+"
+    )
+    array[0] = json.dumps(entry)
+    report = validate_store(path, verify_integrity=False)
+    assert any("reserved" in issue.message for issue in report.issues)
+
+    from sigmf_zarr.sigmf import export_sigmf
+
+    with pytest.raises(ValueError, match="reserved"):
+        export_sigmf(
+            store,
+            "rec",
+            tmp_path / "export.sigmf-meta",
+            item_index=0,
+            force=True,
+        )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
 def test_item_export_rejects_hidden_reserved_shared_capture(
     tmp_path: Path, zarr_format: ZarrFormat
 ) -> None:
@@ -794,6 +843,64 @@ def _edit_array_document(
 
 
 # Zarr format 3 cannot represent a null string fill value.
+@pytest.mark.parametrize(
+    ("zarr_format", "fill_value"), [(2, "{}"), (3, "{}"), (2, None), (3, "x")]
+)
+def test_item_metadata_fill_value_must_be_empty(
+    tmp_path: Path, zarr_format: ZarrFormat, fill_value: str | None
+) -> None:
+    """A declared item axis cannot make missing chunks read as entries.
+
+    With the fill value `{}`, every missing chunk would decode as valid empty
+    objects, so a small store declaring 2**40 items would take hours to open.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        fill_value: Fill value written by another tool.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    recording = store.recordings.create(
+        "rec", batched=True, sample_shape=(4,), sample_chunks=(1, 4)
+    )
+    recording.append_samples(
+        np.zeros((1, 4), dtype=np.float32), item_metadata=[None]
+    )
+    recording_path = store_path / "recordings" / "rec"
+    for name, changes in (
+        ("samples", {"shape": [2**40, 4]}),
+        ("item_metadata", {"shape": [2**40], "fill_value": fill_value}),
+    ):
+        _edit_array_document(recording_path / name, zarr_format, **changes)
+
+    reopened = SigMFZarrStore.open(store_path)
+    for validation in ("full", "structural"):
+        with pytest.raises(ValueError, match="fill value must be the empty"):
+            reopened.recordings.open("rec", validation=cast(Any, validation))
+    report = validate_store(store_path)
+    assert [issue.path for issue in report.issues] == ["recordings/rec"]
+    assert "fill value" in report.issues[0].message
+
+
+def test_writer_item_metadata_fill_value_is_empty(tmp_path: Path) -> None:
+    """Writers produce the fill value that readers require.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    zarr_format: ZarrFormat
+    for zarr_format in (2, 3):
+        store = SigMFZarrStore.create(
+            tmp_path / f"v{zarr_format}.zarr", zarr_format=zarr_format
+        )
+        recording = store.recordings.create(
+            "rec", batched=True, sample_shape=(4,)
+        )
+        recording.append_samples(
+            np.zeros((2, 4), dtype=np.float32), item_metadata=[None, None]
+        )
+        assert recording.item_metadata_array.fill_value == ""
 
 
 def test_validation_reports_memory_error(

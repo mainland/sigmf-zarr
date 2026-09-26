@@ -51,12 +51,14 @@ Pass `--skip-integrity` to check structure only, or `--require-integrity` to
 also require hashes for the store and every recording and collection. For an
 untrusted store, pass `--max-array-bytes` to bound the data that validation
 decodes. Validation does not verify a hash that covers an array whose declared
-logical size, or whose decoded chunk or shard size, exceeds the limit.
-Validation reports each skipped array as an issue. Variable-length strings
-count 16 bytes per element. The limit therefore bounds the number of strings in
-one decoded chunk, but not their length, so a small compressed chunk of long
-strings can still decode to more than the limit. The limit also applies with
-`--skip-integrity`.
+logical size, or whose decoded chunk or shard size, exceeds the limit. It does
+not check per-item metadata entries in a chunk that exceeds the limit, and it
+stops checking entries once their decoded text exceeds the limit. Validation
+reports each skipped array and each unchecked set of entries as an issue.
+Variable-length strings count 16 bytes per element. The limit therefore bounds
+the number of strings in one decoded chunk, but not their length, so a small
+compressed chunk of long strings can still decode to more than the limit. The
+limit also applies with `--skip-integrity`.
 
 Before it reads a local store, `validate` lists the directory tree without
 following links. If it finds a symbolic link, an entry that is neither a
@@ -625,6 +627,30 @@ fields they are given. `signal()` raises `ValueError` and names the capture
 when a start is missing.
 
 ## Per-item metadata
+
+Recording opens use structural validation by default. Structural validation
+checks the recording and item-metadata storage descriptors, including array
+shape, UTF-8 dtype, and checksum configuration, without reading array chunks.
+The cost of an open therefore does not depend on the number of items. Metadata
+access validates the entries that it reads:
+
+```python
+recording = store.recordings.open("snippets")
+metadata = recording.get_item_metadata(0)
+```
+
+Structural opening does not certify the validity of unread entries or
+recalculate hashes. To check every entry when opening, select full
+validation:
+
+```python
+recording = store.recordings.open("snippets", validation="full")
+```
+
+Full validation decodes every entry, so its cost grows with the decoded size of
+the item metadata, which a small compressed store can make large. For an
+untrusted store, use `validate_store()` with `max_array_bytes`, which checks
+entries under that limit. Keep the source unchanged while readers use it.
 
 Use per-item metadata for irregular or nested metadata that cannot be
 represented efficiently as a typed index. Each entry can supplement shared

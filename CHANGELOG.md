@@ -48,6 +48,8 @@ complete.
   metadata before storage changes.
 - Derive per-item metadata presence from the array, protect its chunks with
   CRC32C, and provide validated entry and slice updates.
+- Support structural recording opens that defer per-item JSON validation
+  until access.
 - Require recording and collection names to identify immediate child groups.
   Require collection recording identifiers to name existing recordings, and
   reject removal of a referenced recording.
@@ -79,6 +81,10 @@ complete.
   recording that validation reports.
 - Restore the `item_metadata` shape when `mutate_item_metadata()` resizes it,
   as `mutate_samples()` does for samples.
+- Require the empty string as the `item_metadata` fill value, and reject any
+  other fill value when opening a recording. A missing chunk is therefore
+  invalid, and a small store cannot make a full open decode fill values for
+  every item that its shape declares.
 - Reject a Boolean `schema_version`, and reject a non-string index `unit` in
   `add_index()`.
 - Make an `append_samples()` call with zero items or samples a no-op that
@@ -146,16 +152,21 @@ complete.
   not cover.
 - Report every array whose stored chunk shape is not a list of positive
   integers. Some zarr releases read a zero chunk length as one.
+- Open recordings with structural validation by default. Per-item metadata
+  entries are validated when read, by `validation="full"`, and by
+  `validate_store()`.
 - Before reading a local store, walk it without following links. Report
   every symbolic link, every entry that is neither a regular file nor a
   directory, and every directory that cannot be listed, and read no content
   when any is found. Stores opened through an fsspec local file system count
   as local.
-- Make `max_array_bytes` also bound the decoded size of one chunk or shard,
-  and report each skipped check.
+- Make `max_array_bytes` also bound the decoded size of one chunk or shard
+  and the per-item metadata text that validation checks, and report each
+  skipped check.
 - Report permission errors, overflowing shapes, damaged store-wide index
   metadata, deeply nested groups, and failed remote reads as issues instead
-  of raising.
+  of raising. Report each invalid recording index at its own path and
+  continue with the remaining checks.
 - Check collection metadata against the SigMF collection schema, apart from
   `core:streams`, and report repeated recording identifiers and names under
   `recordings/` or `collections/` that have keys but no node metadata.

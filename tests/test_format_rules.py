@@ -300,6 +300,194 @@ def test_sample_dtype_must_be_canonical(
 
 
 @FORMATS
+@pytest.mark.parametrize(
+    ("attribute", "value", "message"),
+    [
+        (
+            "sigmf-zarr:valid",
+            1,
+            "Index 'snr' attribute 'sigmf-zarr:valid' must be a Boolean, "
+            "got 1",
+        ),
+        (
+            "sigmf-zarr:valid",
+            "true",
+            "Index 'snr' attribute 'sigmf-zarr:valid' must be a Boolean, "
+            "got 'true'",
+        ),
+        (
+            "sigmf-zarr:invalid-reason",
+            5,
+            "Index 'snr' attribute 'sigmf-zarr:invalid-reason' must be a "
+            "string, got 5",
+        ),
+    ],
+)
+def test_index_markers_must_have_their_types(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    attribute: str,
+    value: object,
+    message: str,
+) -> None:
+    """`sigmf-zarr:valid` is a Boolean and the reason is a string.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        attribute: Index marker attribute to replace.
+        value: Value of the wrong type.
+        message: Expected issue message.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    recording.add_index("snr", np.zeros(4), axis="time", field="x:snr")
+    store.add_index("snr", np.zeros(3))
+    for path in ("recordings/rec/indexes/snr", "indexes/snr"):
+        _raw_group(store_path, "")[path].attrs[attribute] = cast(Any, value)
+
+    report = validate_store(store_path, verify_integrity=False)
+
+    repair = ". Repair it with mutate_index() or replace it with add_index()"
+    assert _issues(report) == [
+        ("indexes/snr", message + repair),
+        ("recordings/rec/indexes/snr", message + repair),
+    ]
+
+
+def test_invalid_index_does_not_stop_recording_validation(
+    tmp_path: Path,
+) -> None:
+    """Each index is reported at its own path, and hashes are still checked.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path)
+    recording = store.recordings.create("rec", sample_shape=(8,))
+    recording.add_index("a", np.zeros(8), axis="time", field="x:a")
+    recording.add_index("b", np.zeros(8), axis="time", field="x:b")
+    store.update_integrity()
+    group = _raw_group(store_path, "recordings/rec")
+    group["indexes/a"].attrs["sigmf-zarr:valid"] = False
+    group["indexes/b"].attrs["axis"] = "nope"
+    cast(zarr.Array[Any], group["samples"])[:] = 1.0
+
+    report = validate_store(store_path)
+
+    assert _issues(report) == [
+        ("recordings/rec", "integrity hashes do not match current content"),
+        (
+            "recordings/rec/indexes/a",
+            "Index 'a' is invalid: unknown reason. Repair it with "
+            "mutate_index() or replace it with add_index()",
+        ),
+        ("recordings/rec/indexes/b", "Index 'b' has invalid axis 'nope'"),
+    ]
+    assert report.indexes_checked == 2
+
+
+def _damage(group: zarr.Group, damage: str) -> None:
+    """Make a `(channel, iq, time)` recording violate one format rule.
+
+    Args:
+        group: Recording group with shape `(2, 2, 4)`.
+        damage: Rule to violate.
+    """
+    if damage == "second-time-axis":
+        _set_global_field(
+            group, "sigmf-zarr:sample-axes", ["time", "iq", "time"]
+        )
+    elif damage == "iq-length":
+        _set_global_field(
+            group, "sigmf-zarr:sample-axes", ["channel", "time", "iq"]
+        )
+    elif damage == "duplicate-axes":
+        _set_global_field(
+            group, "sigmf-zarr:sample-axes", ["channel", "channel", "time"]
+        )
+    elif damage == "missing-channels":
+        del group["channels"]
+    elif damage == "num-channels":
+        _set_global_field(group, "sigmf-zarr:num-channels", 3)
+    elif damage == "unbatched-item-metadata":
+        group.create_array("item_metadata", shape=(2,), dtype=str)
+    elif damage == "multidimensional-index":
+        del group["indexes/snr"]
+        index = group.create_array("indexes/snr", shape=(4, 1), dtype="f8")
+        index.attrs.update({"axis": "time", "field": "x:snr", "kind": "x"})
+    elif damage == "missing-samples":
+        del group["samples"]
+    else:
+        assert damage == "dtype-mismatch"
+        _set_global_field(group, "sigmf-zarr:dtype", "<f8")
+
+
+@FORMATS
+@pytest.mark.parametrize(
+    ("damage", "path", "message"),
+    [
+        ("second-time-axis", "recordings/rec", "must not contain duplicates"),
+        ("iq-length", "recordings/rec", "'iq' axis must have length 2"),
+        ("duplicate-axes", "recordings/rec", "must not contain duplicates"),
+        (
+            "missing-channels",
+            "recordings/rec",
+            "missing required 'channels' group",
+        ),
+        (
+            "num-channels",
+            "recordings/rec",
+            "does not match channel axis length 2",
+        ),
+        (
+            "unbatched-item-metadata",
+            "recordings/rec",
+            "has item_metadata but is not batched",
+        ),
+        (
+            "multidimensional-index",
+            "recordings/rec/indexes/snr",
+            "Index 'snr' must be one-dimensional",
+        ),
+        ("missing-samples", "recordings/rec", "'samples'"),
+        ("dtype-mismatch", "recordings/rec", "does not match samples dtype"),
+    ],
+)
+def test_validation_rejects_layout_violations(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    damage: str,
+    path: str,
+    message: str,
+) -> None:
+    """Each documented layout requirement is reported in both formats.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        damage: Rule that another tool violates.
+        path: Expected issue path.
+        message: Expected part of the issue message.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    recording = store.recordings.create(
+        "rec", sample_shape=(2, 2, 4), sample_axes=("channel", "iq", "time")
+    )
+    recording.add_index("snr", np.zeros(4), axis="time", field="x:snr")
+    assert validate_store(store_path).valid
+    _damage(_raw_group(store_path, "recordings/rec"), damage)
+
+    report = validate_store(store_path)
+
+    assert [issue.path for issue in report.issues] == [path]
+    assert message in report.issues[0].message
+
+
+@FORMATS
 def test_complex_dtype_with_iq_axis_is_rejected(
     tmp_path: Path, zarr_format: ZarrFormat
 ) -> None:
@@ -370,6 +558,42 @@ def test_writers_reject_names_with_control_characters(
     with pytest.raises(ValueError, match=message):
         store.add_index(name, np.zeros(2))
     assert store.list_recordings() == ("rec",)
+
+
+@FORMATS
+@pytest.mark.parametrize("name", _BAD_NAMES)
+def test_validation_reports_names_with_control_characters(
+    tmp_path: Path, zarr_format: ZarrFormat, name: str
+) -> None:
+    """Names that another tool wrote are reported once at their own path.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        name: Invalid name.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    root = _raw_group(store_path, "")
+    root.create_group(f"recordings/{name}")
+    index = root.create_array(
+        f"recordings/rec/indexes/{name}", shape=(4,), dtype="f8"
+    )
+    index.attrs.update({"axis": "time", "field": "x:q", "kind": "metadata"})
+
+    issues = _issues(validate_store(store_path, verify_integrity=False))
+
+    assert (
+        f"recordings/{name}",
+        f"Recording name {name!r} must not contain control characters or "
+        "lone surrogates",
+    ) in issues
+    assert (
+        f"recordings/rec/indexes/{name}",
+        "name must not contain control characters or lone surrogates",
+    ) in issues
+    assert len(issues) == 2
 
 
 def _remove_node_document(

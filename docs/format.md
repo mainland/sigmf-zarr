@@ -339,6 +339,17 @@ is the final bytes-to-bytes codec after compression. In Zarr format 2, the
 filter pipeline is VLenUTF8 followed by CRC32C, followed by the array
 compressor. Readers must reject an `item_metadata` array without CRC32C.
 
+The fill value of the `item_metadata` array must be the empty string. Zarr
+reads a missing chunk as fill values, and the empty string is not a JSON
+object, so a missing chunk is invalid. Readers must reject any other fill
+value, including `null`, before reading entries. Otherwise a small store that
+declares a very long item axis could make a reader decode one chunk of valid
+fill values after another without bound.
+
+The fill-value rule bounds reads of missing chunks only. A stored chunk can
+compress many entries into a few bytes, so a reader that decodes every entry
+must bound its own work.
+
 Dense scalar fields such as modulation class or SNR should remain typed
 recording indexes. `item_metadata` is intended for irregular or nested
 per-example metadata.
