@@ -8,14 +8,18 @@ from typing import cast
 import numpy as np
 import pytest
 
-from examples.radioml_train import (
-    create_split,
-)
 from sigmf_zarr import (
     SigMFZarrStore,
     import_radioml2016_dataset,
 )
 from sigmf_zarr.store import ZarrFormat
+
+torch = pytest.importorskip("torch")
+
+from examples.radioml_train import (  # noqa: E402
+    create_split,
+    make_model,
+)
 
 
 @pytest.fixture(params=[2, 3])
@@ -107,3 +111,31 @@ def test_singleton_bucket_is_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="at least two"):
         create_split(path, recording="radioml2016", name="invalid")
+
+
+def test_vtcnn2_reference_geometry() -> None:
+    """Match the published 128-sample, 11-class model dimensions and count."""
+    model = make_model(11)
+    assert (
+        sum(parameter.numel() for parameter in model.parameters()) == 2_830_427
+    )
+    dropout = [layer for layer in model if isinstance(layer, torch.nn.Dropout)]
+    assert len(dropout) == 3
+    assert all(layer.p == 0.5 for layer in dropout)
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model.eval()
+        values = torch.randn(2, 2, 128)
+        with torch.no_grad():
+            first = model[:4](values)
+            second = model[4:7](first)
+            logits = model(values)
+            repeated = model(values)
+        assert first.shape == (2, 256, 2, 130)
+        assert second.shape == (2, 80, 1, 132)
+        assert logits.shape == (2, 11)
+        assert torch.isfinite(logits).all()
+        assert torch.equal(logits, repeated)
+    finally:
+        torch.set_num_threads(threads)
