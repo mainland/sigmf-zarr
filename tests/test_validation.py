@@ -132,6 +132,36 @@ def test_validate_store_reports_dtype_and_index_corruption(
     assert "dtype" in report.format()
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_rejects_big_endian_sample_dtype(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """A big-endian `sigmf-zarr:dtype` written by another tool is invalid.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,), sample_checksum=None)
+    # Another tool writes a self-consistent big-endian declaration and, in Zarr
+    # format 2, a big-endian array.
+    root = zarr.open_group(store_path, mode="r+")
+    group = cast(zarr.Group, root["recordings/rec"])
+    if zarr_format == 2:
+        del group["samples"]
+        group.create_array("samples", shape=(4,), dtype=">f4")
+    metadata = json_object(group.attrs["global"], name="global")
+    metadata["sigmf-zarr:dtype"] = ">f4"
+    group.attrs["global"] = metadata
+
+    report = validate_store(store_path, verify_integrity=False)
+
+    assert [issue.path for issue in report.issues] == ["recordings/rec"]
+    assert "little-endian" in report.issues[0].message
+
+
 def test_validation_reports_missing_stale_and_unsupported_integrity(
     tmp_path: Path,
 ) -> None:
@@ -320,6 +350,38 @@ def test_reserved_per_item_signal_fields_rejected(
         recording.set_item_metadata_entry(0, {section: [value]})
 
 
+def test_validation_reports_missing_collection_recordings(
+    tmp_path: Path,
+) -> None:
+    """Collection references and invalid store indexes should be reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """  # pydoclint noqa: DOC501, DOC503
+    _, store = _validation_store(tmp_path)
+    collection = store.collections.create("broken")
+    # The managed API rejects dangling references. Write one directly, as an
+    # external writer could.
+    with collection.mutate() as group:
+        group.attrs["recording_ids"] = ["missing"]
+    store.add_index("fold", np.array([0], dtype=np.int8))
+    try:
+        with store.mutate_index("fold") as index:
+            index[0] = np.int8(1)
+            raise RuntimeError("stop")
+    except RuntimeError:
+        pass
+
+    report = validate_store(store, verify_integrity=False)
+
+    assert any(
+        issue.path == "collections/broken"
+        and "missing recordings" in issue.message
+        for issue in report.issues
+    )
+    assert any(issue.path == "indexes/fold" for issue in report.issues)
+
+
 def _corrupt_first_sample_chunk(store_path: Path) -> None:
     """Flip one byte in the first stored sample chunk.
 
@@ -366,6 +428,49 @@ def test_validation_reports_corrupted_sample_chunks(
         issue.path == "recordings/rec" and "checksum" in issue.message
         for issue in report.issues
     )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_nested_store_index_failure_cannot_be_rehashed(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Reject incomplete nested indexes until a writer repairs them.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        zarr_format: Physical Zarr format to exercise.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    store.add_index("nested/fold", [1, 2])
+
+    def interrupt() -> None:
+        """Write one value, then abandon the index mutation.
+
+        Raises:
+            RuntimeError: After the first write to the index.
+        """
+        with store.mutate_index("nested/fold") as index:
+            index[0] = 3
+            raise RuntimeError("incomplete")
+
+    with pytest.raises(RuntimeError, match="incomplete"):
+        interrupt()
+
+    report = validate_store(store)
+    assert not report.valid
+    assert report.indexes_checked == 1
+    assert report.issues[0].path == "indexes/nested/fold"
+    with pytest.raises(ValueError, match=r"nested/fold.*invalid"):
+        store.update_integrity()
+    assert not store.verify_integrity()
+
+    with store.mutate_index("nested/fold") as index:
+        index[:] = [3, 4]
+    store.update_integrity()
+    assert store.verify_integrity()
+    assert validate_store(store, require_integrity=True).valid
 
 
 @pytest.mark.parametrize("field", ["metadata", "recording_ids"])
@@ -519,6 +624,68 @@ def test_validation_verifies_each_declared_hash(tmp_path: Path) -> None:
             "message": "integrity hashes do not match current content",
         }
     ]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_reports_non_finite_channel_and_index_attributes(
+    tmp_path: Path, zarr_format: int
+) -> None:
+    """Attributes that hashing cannot encode must be reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        store_path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec", sample_shape=(2, 4), sample_axes=("channel", "time")
+    )
+    recording.add_index(
+        "quality", np.zeros(4, dtype=np.int8), axis="time", field="x:q"
+    )
+    store.add_index("fold", np.zeros(1, dtype=np.int8))
+    # Another tool can write non-finite attributes directly.
+    root = zarr.open_group(store_path, mode="r+")
+    root["recordings/rec/channels/1"].attrs["x:gain"] = float("nan")
+    root["recordings/rec/indexes/quality"].attrs["x:limit"] = float("inf")
+    root["indexes/fold"].attrs["x:limit"] = float("-inf")
+
+    report = validate_store(store_path, verify_integrity=False)
+
+    assert [issue.path for issue in report.issues] == [
+        "indexes/fold",
+        "recordings/rec/channels/1",
+        "recordings/rec/indexes/quality",
+    ]
+    assert all("finite" in issue.message for issue in report.issues)
+
+
+def test_validation_reports_invalid_item_capture_starts(
+    tmp_path: Path,
+) -> None:
+    """Capture starts written by another tool must be checked.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path)
+    recording = store.recordings.create("rec", batched=True, sample_shape=(4,))
+    recording.append_samples(
+        np.zeros((2, 4), dtype=np.float32), item_metadata=[None, None]
+    )
+    item_metadata = zarr.open_array(
+        store_path, path="recordings/rec/item_metadata", mode="r+"
+    )
+    item_metadata[1] = json.dumps({"captures": [{"core:sample_start": -5}]})
+
+    report = validate_store(store_path, verify_integrity=False)
+
+    assert [issue.path for issue in report.issues] == ["recordings/rec"]
+    assert "core:sample_start" in report.issues[0].message
 
 
 def test_report_format_escapes_control_characters() -> None:
