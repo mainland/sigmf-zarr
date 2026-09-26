@@ -200,8 +200,8 @@ complete.
 
 ### Command line
 
-- Provide the `sigmf-zarr` command for store inspection, validation,
-  integrity updates, and SigMF interchange.
+- Provide the `sigmf-zarr` command for store inspection, validation, integrity
+  updates, SigMF interchange, and dataset import.
 - Escape nonprintable characters, such as terminal control sequences and
   undecodable file names, in text output, error messages (including a failed
   `--log` path), warnings, and log records.

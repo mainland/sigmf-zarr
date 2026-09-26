@@ -59,6 +59,9 @@ Python API may change incompatibly until the initial draft is complete. See the
 [changelog](https://github.com/mainland/sigmf-zarr/blob/main/CHANGELOG.md) and the normative
 [`sigmf-zarr` extension](https://github.com/mainland/sigmf-zarr/blob/main/docs/sigmf-zarr.sigmf-ext.md).
 
+RadioML 2016 uses Python pickle input. Only import pickle files obtained from a
+trusted source because loading a malicious pickle can execute code.
+
 ## Project information
 
 - [Contributing](https://github.com/mainland/sigmf-zarr/blob/main/CONTRIBUTING.md)

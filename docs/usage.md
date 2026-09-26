@@ -103,6 +103,15 @@ sigmf-zarr import sigmf input.sigmf-meta store.zarr --zarr-format 2
 Supplying `--zarr-format` for an existing store verifies that the store has the
 requested format.
 
+Import a RadioML 2016 pickle mapping:
+
+```bash
+sigmf-zarr import radioml2016 RML2016.10a.pkl store.zarr
+```
+
+Python pickle loading can execute code. Use `sigmf-zarr import radioml2016`
+only with dataset files obtained from a trusted source.
+
 Export one unbatched recording back to standard SigMF:
 
 ```bash
@@ -125,8 +134,8 @@ Export targets without a `.sigmf-meta` or `.sigmf` suffix receive one, and dots
 in the target stem are retained. An empty target, a target that ends with a
 path separator, and a target whose final component is `.` or `..` are errors.
 
-The import command can infer standard SigMF input from the file suffix. Use
-`--format` when the suffix is ambiguous.
+The `sigmf-zarr import sigmf` command detects standard SigMF metadata files
+and archives from the file suffix. Use `--format` when the suffix is ambiguous.
 
 ### Text and JSON output
 
