@@ -2001,54 +2001,46 @@ def _validate_archive_names(names: tuple[str, ...]) -> None:
             raise ValueError("Archive names must be single path components")
 
 
-def export_sigmf_archive(
+def _archive_selection(
     store: SigMFZarrStore,
-    archive_target: str | PathLike[str],
     *,
-    recording_names: list[str] | tuple[str, ...] | None = None,
-    collection_name: str | None = None,
-    overwrite: bool = False,
-    pretty: bool = True,
-    force: bool = False,
-) -> Path:
-    """Export recordings from a SigMF-Zarr store to a standard archive.
+    recording_names: Sequence[str] | None,
+    collection_name: str | None,
+) -> tuple[tuple[str, ...], SigMFCollection | None]:
+    """Resolve and check the recordings and collection for archive export.
+
+    This operation raises `KeyError` if the selected collection does not exist.
 
     Args:
         store: Source SigMF-Zarr store.
-        archive_target: Target `.sigmf` archive path.
-        recording_names: Optional recording names to export. When omitted, all
-            recordings are exported.
-        collection_name: Optional collection to include in the archive.
-        overwrite: Whether to replace an existing archive.
-        pretty: Whether to pretty-print metadata JSON.
-        force: Whether to export recordings even when sample-indexed metadata
-            appears stale.
+        recording_names: Explicit recording names, if any.
+        collection_name: Optional collection to include.
 
     Returns:
-        Written archive path.
+        Selected recording names and the opened collection, if any.
 
     Raises:
-        ValueError: If the target exists, no recordings are selected, or the
-            selected collection references recordings outside the export set.
+        ValueError: If no recordings are selected, names are not valid archive
+            members, the collection hash is stale or unsupported, or the
+            collection references recordings outside the selection.
     """
-    target = archive_path(archive_target)
-    if target.exists() and not overwrite:
-        raise ValueError(
-            "Target SigMF archive already exists. Pass overwrite=True to "
-            "replace it"
-        )
-
-    selected_recordings = tuple(
-        recording_names
-        if recording_names is not None
-        else store.list_recordings()
-    )
-    if not selected_recordings:
-        raise ValueError("No recordings selected for export")
-
     collection: SigMFCollection | None = None
     if collection_name is not None:
+        _validate_archive_names((collection_name,))
         collection = store.collections.open(collection_name)
+
+    if recording_names is not None:
+        selected_recordings = tuple(recording_names)
+    elif collection is not None:
+        # A collection may list a recording more than once. Export it once.
+        selected_recordings = tuple(dict.fromkeys(collection.recording_ids))
+    else:
+        selected_recordings = store.list_recordings()
+    if not selected_recordings:
+        raise ValueError("No recordings selected for export")
+    _validate_archive_names(selected_recordings)
+
+    if collection is not None:
         if collection.integrity and not integrity_is_supported(
             collection.integrity
         ):
@@ -2074,6 +2066,86 @@ def export_sigmf_archive(
                 f"included in the archive export: {missing}"
             )
 
+    return selected_recordings, collection
+
+
+def _reproducible_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Remove account, permission, and time details from an archive member.
+
+    Args:
+        member: Member header that `tarfile` derived from the file system.
+
+    Returns:
+        The member with UID and GID 0, empty owner names, mode `0o755` for
+        directories and `0o644` for files, and modification time 0.
+    """
+    member.uid = 0
+    member.gid = 0
+    member.uname = ""
+    member.gname = ""
+    member.mode = 0o755 if member.isdir() else 0o644
+    member.mtime = 0
+    return member
+
+
+def export_sigmf_archive(
+    store: SigMFZarrStore,
+    output_path: str | PathLike[str],
+    *,
+    recording_names: list[str] | tuple[str, ...] | None = None,
+    collection_name: str | None = None,
+    overwrite: bool = False,
+    pretty: bool = True,
+    force: bool = False,
+    allow_lossy: bool = False,
+) -> Path:
+    """Export recordings from a SigMF-Zarr store to a standard archive.
+
+    Members have UID and GID 0, empty owner names, mode `0o755` for directories
+    and `0o644` for files, and modification time 0, so identical exports
+    produce identical archive bytes.
+
+    This operation raises `KeyError` if a selected recording or collection does
+    not exist.
+
+    Args:
+        store: Source SigMF-Zarr store.
+        output_path: Target `.sigmf` archive path.
+        recording_names: Optional recording names to export. When omitted, the
+            selected collection's recordings are exported, or every recording
+            when no collection is selected.
+        collection_name: Optional collection to include in the archive.
+        overwrite: Whether to replace an existing archive.
+        pretty: Whether to pretty-print metadata JSON.
+        force: Whether to export recordings even when sample-indexed metadata
+            appears stale.
+        allow_lossy: Whether to warn and omit unsupported recording metadata.
+
+    Returns:
+        Written archive path.
+
+    Raises:
+        ValueError: If the target is empty or a directory name, a file or
+            symbolic link exists at the target without overwrite permission,
+            the target is neither a regular file nor a symbolic link, no
+            recordings are selected, or the selected collection violates the
+            SigMF collection schema, lists a recording more than once, or
+            references recordings outside the export set.
+    """
+    target = archive_path(output_path)
+    exists_message = (
+        "Target SigMF archive already exists. Pass overwrite=True to "
+        "replace it"
+    )
+    # A dangling symbolic link is an existing target.
+    if os.path.lexists(target) and not overwrite:
+        raise ValueError(exists_message)
+    _check_replaceable_target(target)
+
+    selected_recordings, collection = _archive_selection(
+        store, recording_names=recording_names, collection_name=collection_name
+    )
+
     target.parent.mkdir(parents=True, exist_ok=True)
     root_name = target.stem
     # Place the temporary archive beside the target so the final rename stays
@@ -2087,17 +2159,18 @@ def export_sigmf_archive(
         archive_root.mkdir()
         temporary_target = tmp_path / target.name
 
-        metafiles: list[str] = []
+        metafiles: dict[str, str] = {}
         for recording_name in selected_recordings:
             exported_meta = export_sigmf(
                 store,
                 recording_name,
-                archive_root / recording_name,
-                overwrite=True,
+                archive_root / f"{recording_name}.sigmf-meta",
+                overwrite=False,
                 pretty=pretty,
                 force=force,
+                allow_lossy=allow_lossy,
             )
-            metafiles.append(exported_meta.name)
+            metafiles[recording_name] = exported_meta.name
 
         if collection is not None:
             metadata = {
@@ -2106,20 +2179,40 @@ def export_sigmf_archive(
                 )
             }
             collection_obj = StandardSigMFCollection(
-                metafiles=metafiles,
-                metadata=metadata,
+                metafiles=[
+                    metafiles[name] for name in collection.recording_ids
+                ],
+                metadata=deepcopy(metadata),
                 base_path=archive_root,
-                skip_checksums=False,
+                # set_streams() computes hashes from the explicit filenames.
+                # Its redundant verifier misresolves IDs ending in a SigMF
+                # suffix, such as a recording named "rec.sigmf-meta".
+                skip_checksums=True,
             )
+            if "core:version" in collection.metadata:
+                collection_obj.set_collection_field(
+                    "core:version", collection.metadata["core:version"]
+                )
             collection_obj.tofile(
-                archive_root / collection.name,
+                archive_root / f"{collection.name}.sigmf-collection",
                 pretty=pretty,
                 overwrite=True,
             )
 
-        with tarfile.open(temporary_target, mode="w") as archive:
-            archive.add(archive_root, arcname=root_name)
-        temporary_target.replace(target)
+        with tarfile.open(
+            temporary_target, mode="w", format=tarfile.PAX_FORMAT
+        ) as archive:
+            # tarfile adds directory entries in sorted order.
+            archive.add(
+                archive_root, arcname=root_name, filter=_reproducible_member
+            )
+        if overwrite:
+            temporary_target.replace(target)
+        else:
+            try:
+                _publish_new_file(temporary_target, target)
+            except FileExistsError as exc:
+                raise ValueError(exists_message) from exc
 
     return target
 
