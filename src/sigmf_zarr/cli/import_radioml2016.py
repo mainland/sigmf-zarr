@@ -10,6 +10,7 @@ from sigmf_zarr.cli.import_command import (
     add_sample_sharding_arguments,
     resolve_sample_compressor,
     resolve_sample_shards,
+    text_encoding,
 )
 from sigmf_zarr.cli.output import print_text
 from sigmf_zarr.radioml2016 import (
@@ -60,6 +61,7 @@ class ImportRadioML2016Command(ImportCommand):
         )
         parser.add_argument(
             "--encoding",
+            type=text_encoding,
             default="latin1",
             help="String encoding for legacy Python 2 pickles.",
         )
@@ -76,10 +78,17 @@ class ImportRadioML2016Command(ImportCommand):
 
         Returns:
             Process exit status.
+
+        Raises:
+            ValueError: If the source pickle is invalid.
         """
-        dataset = as_radioml2016_dict(
-            load_radioml2016_pickle(args.source, encoding=args.encoding)
-        )
+        payload = load_radioml2016_pickle(args.source, encoding=args.encoding)
+        try:
+            dataset = as_radioml2016_dict(payload)
+        except TypeError as exc:
+            raise ValueError(
+                f"Invalid RadioML pickle {args.source}: {exc}"
+            ) from exc
         sample_shape = tuple(
             int(dim) for dim in next(iter(dataset.values())).shape[1:]
         )

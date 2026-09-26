@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 from collections.abc import Mapping
 from pathlib import Path
 from typing import ClassVar, Literal, TypeGuard, get_args
@@ -56,6 +57,27 @@ def compression_level(value: str) -> int:
     if not 0 <= parsed <= 9:
         raise argparse.ArgumentTypeError("must be between 0 and 9")
     return parsed
+
+
+def text_encoding(value: str) -> str:
+    """Parse a text encoding name for ``argparse``.
+
+    Args:
+        value: Command-line value.
+
+    Returns:
+        Encoding name as given.
+
+    Raises:
+        argparse.ArgumentTypeError: If Python has no codec with this name.
+    """
+    try:
+        codecs.lookup(value)
+    except LookupError as exc:
+        raise argparse.ArgumentTypeError(
+            f"unknown encoding: {value!r}"
+        ) from exc
+    return value
 
 
 def add_sample_compression_arguments(
@@ -306,5 +328,6 @@ __all__ = [
     "is_blosc_sample_compression",
     "resolve_sample_compressor",
     "resolve_sample_shards",
+    "text_encoding",
     "validate_sample_compression_arguments",
 ]
