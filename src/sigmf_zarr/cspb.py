@@ -7,22 +7,25 @@ import math
 import os
 import re
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
+import numpy.typing as npt
 
 from sigmf_zarr._import_limits import check_item_bytes
 from sigmf_zarr.json import JSONObject, JSONValue
-from sigmf_zarr.tim import _tim_file_size
+from sigmf_zarr.store import SigMFRecording
+from sigmf_zarr.tim import TimSamples, _tim_file_size, decode_tim
 
 logger = logging.getLogger(__name__)
 
 CSPBTruthFormat = Literal["cspb-ml", "psk-mixtures"]
+"""Supported Spooner truth-file layouts."""
 
 CSPB_MODULATION_CLASSES: tuple[str, ...] = (
     "BPSK",
@@ -36,6 +39,7 @@ CSPB_MODULATION_CLASSES: tuple[str, ...] = (
     "SQPSK",
     "GMSK",
 )
+"""Stable modulation label order covering the published CSPB datasets."""
 
 _SIGNAL_INDEX_PATTERN = re.compile(r"([0-9]+)\.tim$", re.IGNORECASE)
 
@@ -48,6 +52,7 @@ _FLOAT_PATTERN = re.compile(
 _INT64 = np.iinfo(np.int64)
 
 _MAX_MODULATION_CLASSES = int(np.iinfo(np.int16).max) + 1
+"""Largest label count whose identifiers fit the `int16` class index."""
 
 _ZIP_METHODS = (ZIP_STORED, ZIP_DEFLATED)
 """ZIP compression methods whose output `ZipExtFile.read(n)` bounds."""
@@ -176,6 +181,26 @@ class _TimEntry:
 
     signal_index: int
     """Numeric signal identifier parsed from the filename."""
+
+
+@dataclass(frozen=True)
+class _CSPBSampleSpec:
+    """Sample layout established by the first CSPB input file."""
+
+    first_sample: npt.NDArray[np.float32]
+    """First sample converted to the stored axis convention."""
+
+    sample_shape: tuple[int, ...]
+    """Per-item sample shape."""
+
+    complex_samples: bool
+    """Whether the source contains complex-valued samples."""
+
+    sample_axes: tuple[str, ...]
+    """Stored sample-axis names."""
+
+    datatype: str
+    """Corresponding standard SigMF datatype name."""
 
 
 def _parse_int(value: str, *, field: str, line_number: int) -> int:
@@ -724,6 +749,44 @@ def _sort_unique_tim_entries(
     return [by_index[index] for index in sorted(by_index)]
 
 
+def _discover_tim_entries(source: Path) -> tuple[list[_TimEntry], list[Path]]:
+    """Discover direct and ZIP-contained ``.tim`` files.
+
+    This operation raises `OSError` if a source directory cannot be listed.
+
+    Args:
+        source: A ``.tim`` file, ZIP batch, or directory tree.
+
+    Returns:
+        Entries sorted by signal index and paths to protect during import.
+
+    Raises:
+        FileNotFoundError: If the source does not exist.
+        ValueError: If no files are found, signal indexes are duplicated, a
+            source directory contains a symbolic link, or a ZIP member is
+            encrypted or uses a method other than stored or deflate.
+    """
+    if not source.exists():
+        raise FileNotFoundError(source)
+
+    inputs = [source]
+    if source.is_file() and source.suffix.lower() == ".tim":
+        entries = [_direct_tim_entry(source, source_root=None)]
+    elif source.is_file() and source.suffix.lower() == ".zip":
+        entries = _zip_tim_entries(source, source_root=None)
+    elif source.is_dir():
+        entries, inputs = _directory_tim_entries(source)
+    else:
+        raise ValueError(
+            "CSPB source must be a .tim file, ZIP archive, or directory"
+        )
+
+    if not entries:
+        raise ValueError(f"No .tim files found under {str(source)!r}")
+
+    return _sort_unique_tim_entries(entries), inputs
+
+
 def _check_zip_member(info: ZipInfo) -> None:
     """Reject a ZIP member that the importer cannot read with bounded memory.
 
@@ -792,11 +855,375 @@ def _read_zip_member(archive: ZipFile, member: str) -> bytes:
         ) from exc
 
 
+def _read_tim_file(path: Path) -> bytes:
+    """Read one extracted ``.tim`` file after checking its declared size.
+
+    This operation raises `ValueError` if the header is invalid or the declared
+    samples exceed the per-item byte limit.
+
+    This operation raises `OSError` if the file cannot be read.
+
+    Args:
+        path: Source ``.tim`` file.
+
+    Returns:
+        File contents, with at most one byte beyond the declared size.
+    """
+    with path.open("rb") as handle:
+        header = handle.read(8)
+        expected = _tim_file_size(header)
+        check_item_bytes(expected - 8, source=f"CSPB file {str(path)!r}")
+        # Read one byte past the declared size so that decode_tim rejects
+        # trailing data without reading all of it.
+        return header + handle.read(expected - 8 + 1)
+
+
+def _zarr_sample(samples: npt.NDArray[np.generic]) -> npt.NDArray[np.float32]:
+    """Convert one decoded signal to the SigMF-Zarr axis convention.
+
+    Args:
+        samples: One-dimensional real or complex signal.
+
+    Returns:
+        Float32 array with shape ``(time,)`` or ``(iq, time)``.
+    """
+    if np.iscomplexobj(samples):
+        return np.stack((samples.real, samples.imag), axis=0).astype(
+            np.float32,
+            copy=False,
+        )
+    return np.asarray(samples, dtype=np.float32)
+
+
+def cspb_sample_shape(
+    source_path: str | PathLike[str],
+) -> tuple[int, ...]:
+    """Inspect the first CSPB file and return its Zarr sample shape.
+
+    This operation raises `FileNotFoundError` if the source does not exist.
+
+    Args:
+        source_path: Source ``.tim`` file, ZIP archive, or directory.
+
+    Returns:
+        Per-item shape using an explicit I/Q axis for complex samples.
+
+    Raises:
+        ValueError: If no valid, non-empty ``.tim`` file is found, the source
+            is otherwise invalid as for `import_cspb_dataset`, or the first
+            file exceeds the per-item byte limit.
+    """
+    entries, _ = _discover_tim_entries(Path(source_path))
+    entry = entries[0]
+    if entry.member is None:
+        samples = decode_tim(_read_tim_file(entry.container))
+    else:
+        with ZipFile(entry.container) as archive:
+            samples = decode_tim(_read_zip_member(archive, entry.member))
+    sample = _zarr_sample(samples)
+    if sample.size == 0:
+        raise ValueError("CSPB .tim files must contain samples")
+    return tuple(int(dim) for dim in sample.shape)
+
+
+def _single_signal_values(
+    records: Sequence[CSPBTruthRecord],
+    getter: Callable[[CSPBSignalMetadata], JSONValue],
+) -> list[JSONValue] | None:
+    """Return one scalar truth value per item when all are available.
+
+    Args:
+        records: Item-aligned truth records.
+        getter: Function selecting one component field.
+
+    Returns:
+        Values when every item contains exactly one non-null value, otherwise
+        ``None``.
+    """
+    values: list[JSONValue] = []
+    for record in records:
+        # Dense scalar indexes cannot represent cochannel mixtures or missing
+        # fields. Those records remain available through per-item metadata.
+        if len(record.signals) != 1:
+            return None
+        value = getter(record.signals[0])
+        if value is None:
+            return None
+        values.append(value)
+    return values
+
+
+def _modulation_labels(
+    modulations: Sequence[JSONValue],
+) -> list[str]:
+    """Order the modulation labels of single-signal truth records.
+
+    Args:
+        modulations: One modulation name per item.
+
+    Returns:
+        Labels whose positions are the stored class identifiers.
+
+    Raises:
+        ValueError: If there are more labels than the `int16` class index
+            holds.
+    """
+    present = {cast(str, value) for value in modulations}
+    # Retain the published stable order, then append unknown labels in a
+    # deterministic order so integer IDs remain reproducible.
+    labels = [value for value in CSPB_MODULATION_CLASSES if value in present]
+    labels.extend(sorted(present.difference(labels)))
+    if len(labels) > _MAX_MODULATION_CLASSES:
+        raise ValueError(
+            f"CSPB truth data names {len(labels)} modulations. The int16 "
+            f"class index holds at most {_MAX_MODULATION_CLASSES}"
+        )
+    return labels
+
+
+def _check_truth_indexes(records: Sequence[CSPBTruthRecord]) -> None:
+    """Check that truth records fit their indexes before samples are copied.
+
+    This operation raises `ValueError` if the modulation labels do not fit the
+    class index.
+
+    Args:
+        records: Item-aligned truth records.
+    """
+    modulations = _single_signal_values(
+        records,
+        lambda signal: signal.modulation,
+    )
+    if modulations is not None:
+        _modulation_labels(modulations)
+
+
+def _add_truth_indexes(
+    recording: SigMFRecording,
+    records: Sequence[CSPBTruthRecord],
+) -> None:
+    """Add dense indexes that can represent the selected truth records.
+
+    Args:
+        recording: Target recording.
+        records: Item-aligned truth records.
+    """
+    recording.add_index(
+        "signal_count",
+        np.asarray([len(record.signals) for record in records], dtype=np.int8),
+        axis="item",
+        field="cspb:signal_count",
+    )
+
+    modulations = _single_signal_values(
+        records,
+        lambda signal: signal.modulation,
+    )
+    if modulations is not None:
+        labels = _modulation_labels(modulations)
+        label_ids = {label: index for index, label in enumerate(labels)}
+        recording.add_index(
+            "mod_class_id",
+            np.asarray(
+                [label_ids[cast(str, value)] for value in modulations],
+                dtype=np.int16,
+            ),
+            axis="item",
+            field="cspb:modulation",
+            labels=cast(list[JSONValue], labels),
+        )
+
+    scalar_indexes: tuple[
+        tuple[
+            str,
+            str,
+            str | None,
+            Callable[[CSPBSignalMetadata], JSONValue],
+        ],
+        ...,
+    ] = (
+        (
+            "symbol_rate",
+            "cspb:symbol_rate",
+            "symbols/sample",
+            lambda signal: signal.symbol_rate,
+        ),
+        (
+            "base_symbol_period",
+            "cspb:base_symbol_period",
+            "samples",
+            lambda signal: signal.base_symbol_period,
+        ),
+        (
+            "carrier_offset",
+            "cspb:carrier_offset",
+            "cycles/sample",
+            lambda signal: signal.carrier_offset,
+        ),
+        (
+            "excess_bandwidth",
+            "cspb:excess_bandwidth",
+            None,
+            lambda signal: signal.excess_bandwidth,
+        ),
+        (
+            "upsample_factor",
+            "cspb:upsample_factor",
+            None,
+            lambda signal: signal.upsample_factor,
+        ),
+        (
+            "downsample_factor",
+            "cspb:downsample_factor",
+            None,
+            lambda signal: signal.downsample_factor,
+        ),
+        (
+            "inband_snr_db",
+            "cspb:inband_snr_db",
+            "dB",
+            lambda signal: signal.inband_snr_db,
+        ),
+        (
+            "noise_spectral_density_db",
+            "cspb:noise_spectral_density_db",
+            "dB",
+            lambda signal: signal.noise_spectral_density_db,
+        ),
+        (
+            "modulation_variant",
+            "cspb:modulation_variant",
+            None,
+            lambda signal: signal.modulation_variant,
+        ),
+        (
+            "modulation_type",
+            "cspb:modulation_type",
+            None,
+            lambda signal: signal.modulation_type,
+        ),
+        (
+            "signal_power_db",
+            "cspb:signal_power_db",
+            "dB",
+            lambda signal: signal.signal_power_db,
+        ),
+    )
+    for index_name, field, unit, getter in scalar_indexes:
+        values = _single_signal_values(records, getter)
+        if values is None:
+            continue
+        recording.add_index(
+            index_name,
+            np.asarray(values),
+            axis="item",
+            field=field,
+            unit=unit,
+        )
+
+
+def _select_truth_records(
+    entries: Sequence[_TimEntry],
+    truth: dict[int, CSPBTruthRecord],
+) -> list[CSPBTruthRecord]:
+    """Align available truth records with discovered input entries.
+
+    Args:
+        entries: Discovered input entries.
+        truth: Truth records keyed by signal index.
+
+    Returns:
+        Item-aligned truth records, or an empty list when none were supplied.
+
+    Raises:
+        ValueError: If truth data omits an imported signal index.
+    """
+    if not truth:
+        return []
+    missing = [
+        entry.signal_index
+        for entry in entries
+        if entry.signal_index not in truth
+    ]
+    if missing:
+        preview = ", ".join(str(index) for index in missing[:5])
+        suffix = "..." if len(missing) > 5 else ""
+        raise ValueError(
+            f"Truth data is missing {len(missing)} imported signal "
+            f"indexes: {preview}{suffix}"
+        )
+    return [truth[entry.signal_index] for entry in entries]
+
+
+def _sample_spec(first_samples: TimSamples) -> _CSPBSampleSpec:
+    """Derive the stored layout from the first decoded CSPB file.
+
+    Args:
+        first_samples: Decoded first input file.
+
+    Returns:
+        Stored sample specification.
+
+    Raises:
+        ValueError: If the file contains no samples.
+    """
+    first_sample = _zarr_sample(first_samples)
+    if first_sample.size == 0:
+        raise ValueError("CSPB .tim files must contain samples")
+    complex_samples = np.iscomplexobj(first_samples)
+    return _CSPBSampleSpec(
+        first_sample=first_sample,
+        sample_shape=tuple(int(dim) for dim in first_sample.shape),
+        complex_samples=complex_samples,
+        sample_axes=("iq", "time") if complex_samples else ("time",),
+        datatype="cf32_le" if complex_samples else "rf32_le",
+    )
+
+
+def _cspb_global_metadata(
+    global_metadata: JSONObject | None,
+    *,
+    source_dataset: str,
+    sample_spec: _CSPBSampleSpec,
+    truth_formats: Sequence[CSPBTruthFormat],
+) -> JSONObject:
+    """Build global metadata for an imported CSPB recording.
+
+    Args:
+        global_metadata: Optional source global metadata.
+        source_dataset: Published source dataset name.
+        sample_spec: Stored sample specification.
+        truth_formats: Encountered truth-file layouts.
+
+    Returns:
+        Merged global metadata.
+
+    Raises:
+        ValueError: If a declared SigMF datatype conflicts with the input.
+    """
+    metadata = dict(global_metadata or {})
+    declared_datatype = metadata.get("core:datatype")
+    if declared_datatype not in {None, sample_spec.datatype}:
+        raise ValueError(
+            f"global core:datatype {declared_datatype!r} does not match "
+            f"the .tim data type {sample_spec.datatype!r}"
+        )
+    metadata["core:datatype"] = sample_spec.datatype
+    metadata.setdefault("core:sample_rate", 1.0)
+    metadata.setdefault("core:version", "1.2.0")
+    metadata["cspb:source_dataset"] = source_dataset
+    metadata["cspb:source_format"] = "tim"
+    if truth_formats:
+        metadata["cspb:truth_formats"] = list(truth_formats)
+    return metadata
+
+
 __all__ = [
     "CSPB_MODULATION_CLASSES",
     "CSPBSignalMetadata",
     "CSPBTruth",
     "CSPBTruthFormat",
     "CSPBTruthRecord",
+    "cspb_sample_shape",
     "load_cspb_truth",
 ]

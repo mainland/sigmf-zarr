@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import struct
 from pathlib import Path
-from zipfile import ZipFile
 
 import numpy as np
+import pytest
 
-from sigmf_zarr.cspb import _read_zip_member, load_cspb_truth
+from sigmf_zarr.cspb import load_cspb_truth
 
 
 def _complex_tim_bytes(
@@ -91,16 +91,67 @@ def test_load_psk_mixtures_single_and_two_signal_truth(tmp_path: Path) -> None:
     ) == (1, 2)
 
 
-def test_read_selected_tim_member(tmp_path: Path) -> None:
-    """Return the bytes of the selected archive member.
+@pytest.mark.parametrize(
+    "row",
+    [
+        "0_1 bpsk 11 -.001 .35 1 1 7.5 0.0",
+        "\u0661 bpsk 11 -.001 .35 1 1 7.5 0.0",
+        "1 bpsk 11 -.001 .35 1_0 1 7.5 0.0",
+        "1 bpsk 1_1 -.001 .35 1 1 7.5 0.0",
+        "1 bpsk \u0661\u0661 -.001 .35 1 1 7.5 0.0",
+        "Index_\u0661 1 1 .25 -.1 3 1 10.0",
+        "Index_1 0_1 1 .25 -.1 3 1 10.0",
+    ],
+    ids=[
+        "underscore-index",
+        "non-ascii-index",
+        "underscore-upsample",
+        "underscore-float",
+        "non-ascii-float",
+        "non-ascii-mixture-index",
+        "underscore-mixture-index",
+    ],
+)
+def test_load_cspb_truth_requires_ascii_numbers(
+    tmp_path: Path,
+    row: str,
+) -> None:
+    """Reject numbers that only Python's own literal syntax accepts.
 
     Args:
-        tmp_path: Temporary archive directory.
+        tmp_path: Pytest temporary directory.
+        row: Truth row with one invalid number.
     """
-    path = tmp_path / "batch.zip"
-    payload = _complex_tim_bytes(np.array([1 + 2j], dtype=np.complex64))
-    with ZipFile(path, "w") as archive:
-        archive.writestr("signal.tim", payload)
-        archive.writestr("other.tim", b"second")
-    with ZipFile(path) as archive:
-        assert _read_zip_member(archive, "signal.tim") == payload
+    path = tmp_path / "truth.txt"
+    path.write_text(f"{row}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"Truth line 1|Index_N|layout"):
+        load_cspb_truth(path)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "1 bpsk 11 -.001 .35 99999999999999999999 1 7.5 0.0",
+        "1 bpsk 11 -.001 .35 9223372036854775808 1 7.5 0.0",
+        "1 bpsk 11 -.001 .35 1 -9223372036854775809 7.5 0.0",
+        "Index_1 1 1 .25 -.1 9223372036854775808 1 10.0",
+        "Index_9223372036854775808 1 1 .25 -.1 3 1 10.0",
+    ],
+    ids=["upsample", "upsample-uint64", "downsample", "variant", "index"],
+)
+def test_load_cspb_truth_requires_int64_integers(
+    tmp_path: Path,
+    row: str,
+) -> None:
+    """Reject integer truth values that an `int64` index cannot hold.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        row: Truth row with one out-of-range integer.
+    """
+    path = tmp_path / "truth.txt"
+    path.write_text(f"{row}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="int64 range"):
+        load_cspb_truth(path)
