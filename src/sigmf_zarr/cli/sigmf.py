@@ -6,9 +6,12 @@ import argparse
 from pathlib import Path
 from typing import Literal, cast, get_args
 
+from sigmf_zarr import SigMFZarrStore
 from sigmf_zarr._text import escape_text
-from sigmf_zarr.cli import CommandGroup, ImportCommand
+from sigmf_zarr.cli import Command, CommandGroup, ImportCommand
 from sigmf_zarr.sigmf import (
+    export_sigmf,
+    export_sigmf_archive,
     import_sigmf,
     import_sigmf_archive,
 )
@@ -169,6 +172,164 @@ class ImportSigMFCommand(ImportCommand):
         raise ValueError(f"Unsupported SigMF import format: {import_format}")
 
 
+class ExportCommand(Command):
+    """Export SigMF-Zarr recordings to standard SigMF files."""
+
+    name = "export"
+    """Subcommand name used by the argument parser."""
+    help = "Export SigMF-Zarr recordings to standard SigMF files"
+    """Short description shown in the subcommand listing."""
+
+    def __init__(self) -> None:
+        """Initialize the export command."""
+        super().__init__(
+            "Export one recording or a selected set of recordings from a "
+            "SigMF-Zarr store."
+        )
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        """Add export command arguments.
+
+        Args:
+            parser: Argument parser to extend.
+        """
+        parser.add_argument(
+            "store",
+            help="Input SigMF-Zarr store path or URL.",
+        )
+        parser.add_argument(
+            "output",
+            type=Path,
+            help="Output SigMF path or archive.",
+        )
+        parser.add_argument(
+            "--archive",
+            action="store_true",
+            help=(
+                "Export a standard .sigmf archive instead of one recording."
+            ),
+        )
+        parser.add_argument(
+            "--recording-name",
+            help="Recording name to export for single-recording exports.",
+        )
+        parser.add_argument(
+            "--recording",
+            dest="recording_names",
+            action="append",
+            default=None,
+            help="Recording name to include in an archive export. Repeatable.",
+        )
+        parser.add_argument(
+            "--collection-name",
+            help="Optional collection name to include in an archive export.",
+        )
+        parser.add_argument(
+            "--overwrite",
+            action="store_true",
+            help="Replace existing target files.",
+        )
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help="Export even when sample-indexed metadata appears stale.",
+        )
+        parser.add_argument(
+            "--compact",
+            action="store_true",
+            help="Write compact JSON instead of pretty-printed metadata.",
+        )
+
+    def validate_arguments(
+        self,
+        parser: argparse.ArgumentParser,
+        args: argparse.Namespace,
+    ) -> None:
+        """Reject options that do not apply to the selected export kind.
+
+        Args:
+            parser: Configured argument parser.
+            args: Parsed command-line arguments.
+        """
+        if args.archive:
+            single = [
+                option
+                for option, given in (
+                    ("--recording-name", args.recording_name is not None),
+                    ("--item-index", args.item_index is not None),
+                    ("--project-index", bool(args.project_index)),
+                    ("--dry-run", args.dry_run),
+                )
+                if given
+            ]
+            if single:
+                parser.error(
+                    f"{', '.join(single)} cannot be used with --archive. "
+                    "Use --recording to select archive recordings"
+                )
+            return
+        archive_only = [
+            option
+            for option, given in (
+                ("--recording", args.recording_names is not None),
+                ("--collection-name", args.collection_name is not None),
+            )
+            if given
+        ]
+        if archive_only:
+            parser.error(
+                f"{', '.join(archive_only)}: valid only with --archive"
+            )
+        if args.recording_name is None:
+            parser.error(
+                "--recording-name is required unless --archive is used"
+            )
+
+    def handle(self, args: argparse.Namespace) -> int:
+        """Run the export command.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            Process exit status.
+
+        Raises:
+            SystemExit: If a single-recording export omits `--recording-name`.
+        """
+        store = SigMFZarrStore.open(args.store)
+        pretty = not args.compact
+
+        if args.archive:
+            archive_path = export_sigmf_archive(
+                store,
+                args.output,
+                recording_names=args.recording_names,
+                collection_name=args.collection_name,
+                overwrite=args.overwrite,
+                pretty=pretty,
+                force=args.force,
+            )
+            print(f"exported archive: {archive_path}")
+            return 0
+
+        if args.recording_name is None:
+            raise SystemExit(
+                "--recording-name is required unless --archive is used"
+            )
+
+        meta_path = export_sigmf(
+            store,
+            args.recording_name,
+            args.output,
+            overwrite=args.overwrite,
+            pretty=pretty,
+            force=args.force,
+        )
+        print(f"exported recording: {meta_path}")
+        return 0
+
+
 class ImportGroup(CommandGroup):
     """Group the supported dataset import commands."""
 
@@ -184,3 +345,34 @@ class ImportGroup(CommandGroup):
             (ImportSigMFCommand(),),
             destination="import_name",
         )
+
+
+class SigMFCommand(CommandGroup):
+    """Top-level SigMF-Zarr command-line command."""
+
+    prog = "sigmf-zarr"
+    """Program name displayed in command usage."""
+
+    def __init__(self) -> None:
+        """Initialize the top-level SigMF command."""
+        super().__init__(
+            "Import or export supported data.",
+            (
+                ImportGroup(),
+                ExportCommand(),
+            ),
+            destination="command_name",
+        )
+
+
+def main() -> int:
+    """Run the `sigmf-zarr` command line.
+
+    Returns:
+        Process exit status.
+    """
+    return int(SigMFCommand().run() or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
