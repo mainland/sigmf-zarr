@@ -1720,6 +1720,113 @@ def test_sigmf_dtype_to_zarr_for_complex_float64_samples() -> None:
     assert big_shape == (2,)
 
 
+@pytest.mark.parametrize("failure_step", [1, 2, 3, 4])
+def test_sigmf_pair_replacement_restores_originals_at_every_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_step: int
+) -> None:
+    """Backup and publication failures must preserve both original files.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+        failure_step: Rename operation that fails once.
+    """
+    meta = tmp_path / "output.sigmf-meta"
+    data = tmp_path / "output.sigmf-data"
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    tmp_meta = temporary / meta.name
+    tmp_data = temporary / data.name
+    meta.write_bytes(b"original metadata")
+    data.write_bytes(b"original data")
+    tmp_meta.write_bytes(b"new metadata")
+    tmp_data.write_bytes(b"new data")
+    replace = Path.replace
+    calls = 0
+
+    def fail_once(source: Path, target: str | Path) -> Path:
+        """Inject one failure while allowing subsequent rollback renames.
+
+        Args:
+            source: File being moved.
+            target: Destination filename.
+
+        Returns:
+            Destination path after a successful move.
+
+        Raises:
+            OSError: At the selected rename operation.
+        """
+        nonlocal calls
+        calls += 1
+        if calls == failure_step:
+            raise OSError("injected rename failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_once)
+    with pytest.raises(OSError, match="injected rename"):
+        sigmf_module._replace_sigmf_pair(
+            tmp_meta=tmp_meta,
+            tmp_data=tmp_data,
+            meta_path=meta,
+            data_path=data,
+        )
+    assert meta.read_bytes() == b"original metadata"
+    assert data.read_bytes() == b"original data"
+
+
+def test_export_retains_backup_when_rollback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Export cleanup must retain recoverable originals after rollback fails.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+    """
+    recording = FakeRecording(
+        name="rec",
+        samples=TEST_FLOAT32_DATA,
+        global_metadata=global_metadata_of(metadata_without_hash()),
+    )
+    store = FakeStore(recordings=FakeRecordings({"rec": recording}))
+    meta = tmp_path / "output.sigmf-meta"
+    data = tmp_path / "output.sigmf-data"
+    meta.write_bytes(b"original metadata")
+    data.write_bytes(b"original data")
+    replace = Path.replace
+
+    def fail_publication_and_restore(source: Path, target: str | Path) -> Path:
+        """Reject installing new data and restoring the previous data.
+
+        Args:
+            source: File being moved.
+            target: Destination filename.
+
+        Returns:
+            Destination path after a successful move.
+
+        Raises:
+            OSError: For selected publication and rollback operations.
+        """
+        if Path(target) == data:
+            raise OSError("injected publication or restore failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_publication_and_restore)
+    with pytest.raises(OSError, match="Recovery files are preserved") as error:
+        sigmf_module.export_sigmf(as_store(store), "rec", meta, overwrite=True)
+    backups = list(tmp_path.glob(".sigmf-zarr-backup-*"))
+    assert len(backups) == 1
+    assert str(backups[0]) in str(error.value)
+    assert (
+        backups[0] / ".previous.sigmf-meta"
+    ).read_bytes() == b"original metadata"
+    assert (
+        backups[0] / ".previous.sigmf-data"
+    ).read_bytes() == b"original data"
+
+
 @pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
 def test_integer_complex_export_rejects_unrepresentable_values(
     tmp_path: Path, value: float

@@ -158,9 +158,24 @@ Export a standard SigMF archive:
 sigmf-zarr export store.zarr output.sigmf --archive --recording rec1
 ```
 
+Without `--overwrite`, export refuses a target path that holds any entry,
+including a symbolic link to a missing file. Export publishes its files without
+replacing an entry that another process creates while export runs.
+`--overwrite` replaces existing target files. A target path that holds a
+directory or another non-file object is an error, and export writes nothing.
+A symbolic link at a target path is replaced, and the file that it references
+is not modified.
+
 Export targets without a `.sigmf-meta` or `.sigmf` suffix receive one, and dots
 in the target stem are retained. An empty target, a target that ends with a
 path separator, and a target whose final component is `.` or `..` are errors.
+
+With `--overwrite`, export moves each existing target file into a backup
+directory before it publishes the new files. If another process creates a
+directory at a target path after the initial check, export moves that
+directory back, raises `ValueError`, and leaves the previous files in place.
+Any exception during publication, including `KeyboardInterrupt`, restores the
+previous files before it propagates.
 
 The `sigmf-zarr import sigmf` command detects standard SigMF metadata files
 and archives from the file suffix. Use `--format` when the suffix is ambiguous.

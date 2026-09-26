@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
 import os
+import stat
 import tarfile
 import tempfile
 from collections.abc import Iterator
@@ -45,6 +47,9 @@ from sigmf_zarr.store import (
     SigMFRecording,
     SigMFZarrStore,
     ZarrFormat,
+)
+from sigmf_zarr.store._transaction import (
+    retained_backup_directory,
 )
 
 
@@ -814,6 +819,52 @@ def _write_sigmf_data_file(
     return digest.hexdigest()
 
 
+def _check_replaceable_target(path: Path) -> None:
+    """Require an existing export target to be a file that may be replaced.
+
+    Args:
+        path: Target path that publication may replace.
+
+    Raises:
+        ValueError: If `path` exists and is neither a regular file nor a
+            symbolic link.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    # Publication moves the existing target into a backup directory that is
+    # deleted after success, so a directory would be removed with it.
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise ValueError(
+            f"Export target {str(path)!r} exists and is not a regular file "
+            "or symbolic link"
+        )
+
+
+def _check_moved_target(backup: Path, target: Path) -> None:
+    """Require an entry moved into the backup directory to be a file.
+
+    Another process can create a directory at a target after the check that
+    `_check_replaceable_target` makes. Checking the moved entry itself keeps
+    the backup cleanup from deleting that directory.
+
+    Args:
+        backup: Backup path that now holds the former target entry.
+        target: Target path from which the entry was moved.
+
+    Raises:
+        ValueError: If the moved entry is neither a regular file nor a symbolic
+            link.
+    """
+    mode = backup.lstat().st_mode
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise ValueError(
+            f"Export target {str(target)!r} changed during export and is not "
+            "a regular file or symbolic link"
+        )
+
+
 def _replace_sigmf_pair(
     *,
     tmp_meta: Path,
@@ -826,6 +877,137 @@ def _replace_sigmf_pair(
     All paths must reside on the same filesystem. Existing targets are moved
     into the temporary directory before either new file becomes visible.
 
+    This operation raises `ValueError` if an existing target became a directory
+    or another non-file entry after the initial check. It is restored.
+
+    This operation raises `OSError` if replacement fails. Existing files are
+    restored when possible before the error is propagated.
+
+    Args:
+        tmp_meta: Complete temporary metadata file.
+        tmp_data: Complete temporary data file.
+        meta_path: Final metadata path.
+        data_path: Final data path.
+    """
+    with retained_backup_directory(meta_path.parent) as backup_dir:
+        _publish_sigmf_pair(
+            tmp_meta=tmp_meta,
+            tmp_data=tmp_data,
+            meta_path=meta_path,
+            data_path=data_path,
+            backup_dir=backup_dir,
+        )
+
+
+def _publish_sigmf_pair(
+    *,
+    tmp_meta: Path,
+    tmp_data: Path,
+    meta_path: Path,
+    data_path: Path,
+    backup_dir: Path,
+) -> None:
+    """Publish a pair while tracking ownership of each destination file.
+
+    This operation raises `ValueError` if an existing target became a directory
+    or another non-file entry after the initial check. It is restored.
+
+    This operation raises `OSError` if backup, publication, or restoration
+    fails.
+
+    Args:
+        tmp_meta: Complete temporary metadata file.
+        tmp_data: Complete temporary data file.
+        meta_path: Final metadata path.
+        data_path: Final data path.
+        backup_dir: Recovery directory retained if rollback fails.
+
+    Raises:
+        BaseException: If the protected operation fails. The original exception
+            propagates after cleanup.
+    """
+    backup_meta = backup_dir / ".previous.sigmf-meta"
+    backup_data = backup_dir / ".previous.sigmf-data"
+    had_meta = os.path.lexists(meta_path)
+    had_data = os.path.lexists(data_path)
+    moved_meta = False
+    moved_data = False
+    installed_meta = False
+    installed_data = False
+    try:
+        # Publish data before metadata so a visible new metadata file never
+        # points at an old data file during a successful replacement.
+        if had_meta:
+            meta_path.replace(backup_meta)
+            moved_meta = True
+            _check_moved_target(backup_meta, meta_path)
+        if had_data:
+            data_path.replace(backup_data)
+            moved_data = True
+            _check_moved_target(backup_data, data_path)
+        tmp_data.replace(data_path)
+        installed_data = True
+        tmp_meta.replace(meta_path)
+        installed_meta = True
+    except BaseException:
+        # Roll back after any exception, including KeyboardInterrupt.
+        if installed_meta:
+            meta_path.unlink(missing_ok=True)
+        if installed_data:
+            data_path.unlink(missing_ok=True)
+        if moved_data:
+            backup_data.replace(data_path)
+        if moved_meta:
+            backup_meta.replace(meta_path)
+        raise
+
+
+# Errors by which os.link reports a file system without hard links.
+_NO_HARD_LINK_ERRNOS = frozenset(
+    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
+)
+
+
+def _publish_new_file(source: Path, target: Path) -> None:
+    """Publish a complete file at a path that no entry occupies.
+
+    Unlike a rename, publication never replaces an entry created after an
+    earlier existence check, including a dangling symbolic link.
+
+    This operation raises `FileExistsError` if an entry exists at `target`.
+
+    Args:
+        source: Complete file on the same file system as `target`.
+        target: Final path.
+
+    Raises:
+        OSError: If publication fails for another reason.
+    """
+    try:
+        os.link(source, target)
+    except OSError as exc:
+        if exc.errno not in _NO_HARD_LINK_ERRNOS:
+            raise
+        # Without hard links, claim the name exclusively and then replace only
+        # that empty placeholder.
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        source.replace(target)
+
+
+def _publish_new_sigmf_pair(
+    *,
+    tmp_meta: Path,
+    tmp_data: Path,
+    meta_path: Path,
+    data_path: Path,
+) -> None:
+    """Publish a SigMF metadata/data pair at paths that must not exist.
+
+    This operation raises `FileExistsError` if an entry exists at either final
+    path. A data file published by this call is removed again.
+
+    This operation raises `OSError` if publication fails for another reason.
+
     Args:
         tmp_meta: Complete temporary metadata file.
         tmp_data: Complete temporary data file.
@@ -833,33 +1015,21 @@ def _replace_sigmf_pair(
         data_path: Final data path.
 
     Raises:
-        OSError: If replacement fails. Existing files are restored when
-            possible before the error is propagated.
+        BaseException: If the protected operation fails. The original exception
+            propagates after cleanup.
     """
-    backup_meta = tmp_meta.parent / ".previous.sigmf-meta"
-    backup_data = tmp_data.parent / ".previous.sigmf-data"
-    had_meta = os.path.lexists(meta_path)
-    had_data = os.path.lexists(data_path)
-    moved_meta = False
-    moved_data = False
+    data_identity = tmp_data.stat()
+    # Publish data before metadata, as replacement does.
+    _publish_new_file(tmp_data, data_path)
     try:
-        # Publish data before metadata so a visible new metadata file never
-        # points at an old data file during a successful replacement.
-        if had_meta:
-            meta_path.replace(backup_meta)
-            moved_meta = True
-        if had_data:
-            data_path.replace(backup_data)
-            moved_data = True
-        tmp_data.replace(data_path)
-        tmp_meta.replace(meta_path)
-    except OSError:
-        meta_path.unlink(missing_ok=True)
-        data_path.unlink(missing_ok=True)
-        if moved_data:
-            backup_data.replace(data_path)
-        if moved_meta:
-            backup_meta.replace(meta_path)
+        _publish_new_file(tmp_meta, meta_path)
+    except BaseException:
+        # Remove the data file only while it is still the one published here.
+        try:
+            if os.path.samestat(data_path.lstat(), data_identity):
+                data_path.unlink()
+        except FileNotFoundError:
+            pass
         raise
 
 
@@ -1074,11 +1244,16 @@ def export_sigmf(
     meta_path = _metadata_path(output_path)
     data_path = meta_path.with_suffix(".sigmf-data")
 
-    if not overwrite and (meta_path.exists() or data_path.exists()):
-        raise ValueError(
-            "Target SigMF files already exist. Pass overwrite=True to "
-            "replace them"
-        )
+    exists_message = (
+        "Target SigMF files already exist. Pass overwrite=True to replace them"
+    )
+    # A dangling symbolic link is an existing target.
+    if not overwrite and (
+        os.path.lexists(meta_path) or os.path.lexists(data_path)
+    ):
+        raise ValueError(exists_message)
+    _check_replaceable_target(meta_path)
+    _check_replaceable_target(data_path)
 
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
@@ -1100,12 +1275,23 @@ def export_sigmf(
         sigmf_file.set_data_file(data_file=tmp_data, skip_checksum=True)
         sigmf_file.set_global_field(SHA512_KEY, exported_sha512)
         sigmf_file.tofile(str(tmp_meta), pretty=pretty, overwrite=True)
-        _replace_sigmf_pair(
-            tmp_meta=tmp_meta,
-            tmp_data=tmp_data,
-            meta_path=meta_path,
-            data_path=data_path,
-        )
+        if overwrite:
+            _replace_sigmf_pair(
+                tmp_meta=tmp_meta,
+                tmp_data=tmp_data,
+                meta_path=meta_path,
+                data_path=data_path,
+            )
+        else:
+            try:
+                _publish_new_sigmf_pair(
+                    tmp_meta=tmp_meta,
+                    tmp_data=tmp_data,
+                    meta_path=meta_path,
+                    data_path=data_path,
+                )
+            except FileExistsError as exc:
+                raise ValueError(exists_message) from exc
     return meta_path
 
 

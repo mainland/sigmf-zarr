@@ -169,6 +169,9 @@ complete.
   Preserve and verify standard SigMF dataset hashes.
 - Check exported metadata against the SigMF schema before writing output.
 - Reject export targets that are empty or end in `.` or `..`.
+- Reject export targets that end in `/` or `/.`. Roll back export
+  publication after an interrupt, and never delete a directory that appears
+  at a target during export.
 
 ### Dataset importers
 
