@@ -68,6 +68,8 @@ from sigmf_zarr.json import (
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store._common import (
     DEFAULT_SAMPLE_CHUNK_BYTES,
+    INDEX_INVALID_REASON_FIELD,
+    INDEX_VALID_FIELD,
     ChecksumName,
     ZarrFormat,
     _check_array_dtype,
@@ -3643,6 +3645,7 @@ class SigMFRecording:
         kind: str = "metadata",
         unit: str | None = None,
         labels: list[JSONValue] | tuple[JSONValue, ...] | None = None,
+        attributes: Mapping[str, JSONValue] | None = None,
         overwrite: bool = False,
         chunks: tuple[int] | None = None,
     ) -> ReadOnlyArray:
@@ -3659,6 +3662,8 @@ class SigMFRecording:
             kind: Index kind. Defaults to `metadata`.
             unit: Optional value unit.
             labels: Optional labels or lookup values for integer indexes.
+            attributes: Additional descriptive JSON attributes. Must not
+                override base index attributes or managed mutation markers.
             overwrite: Whether an existing index may be replaced.
             chunks: Optional chunk shape.
 
@@ -3666,9 +3671,36 @@ class SigMFRecording:
             Created index array.
 
         Raises:
-            ValueError: If values are not one-dimensional, the axis is not
-                present, or the index length does not match the axis length.
+            ValueError: If `index_name` is malformed, values are not
+                one-dimensional or are an object array with a value that is not
+                a string, the axis is not present, the index length does not
+                match the axis length, a required descriptor is malformed,
+                `unit` is not a string, additional attributes are invalid or
+                reserved, or `overwrite` targets a group.
         """
+        _check_array_target(
+            self._indexes_group, index_name, kind="Index", overwrite=overwrite
+        )
+        for key, value in (("field", field), ("kind", kind)):
+            # Untyped callers can pass any value.
+            if not isinstance(value, str) or not value:  # type: ignore[redundant-expr]
+                raise ValueError(f"Index {key} must be a nonempty string")
+        if unit is not None and not isinstance(unit, str):
+            raise ValueError("Index unit must be a string")
+        extra = json_object(dict(attributes or {}), name="index attributes")
+        reserved = {
+            "axis",
+            "field",
+            "kind",
+            "unit",
+            "labels",
+            INDEX_VALID_FIELD,
+            INDEX_INVALID_REASON_FIELD,
+        }
+        if conflicts := reserved.intersection(extra):
+            raise ValueError(
+                f"Cannot override index attributes: {sorted(conflicts)}"
+            )
         value_array = np.asarray(values)
         if value_array.ndim != 1:
             raise ValueError(
@@ -3683,6 +3715,7 @@ class SigMFRecording:
             )
 
         attrs: JSONObject = {
+            **extra,
             "axis": axis,
             "field": field,
             "kind": kind,
@@ -3729,3 +3762,28 @@ class SigMFRecording:
         if error is not None:
             raise ValueError(error)
         return ReadOnlyArray(index)
+
+    def find_indexes(
+        self, field: str, *, axis: str | None = None
+    ) -> tuple[str, ...]:
+        """Find every index describing a field without reading its values.
+
+        Args:
+            field: Exact metadata field key to match.
+            axis: Optional runtime axis to match.
+
+        Returns:
+            Sorted names relative to `indexes/`, including nested names.
+            Results may include invalid indexes. No default is selected.
+        """
+        return tuple(
+            sorted(
+                name
+                for name, member in members(
+                    self._indexes_group, max_depth=None
+                )
+                if isinstance(member, Array)
+                and member.attrs.get("field") == field
+                and (axis is None or member.attrs.get("axis") == axis)
+            )
+        )

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from operator import index as integer_index
 from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
 
 from sigmf_zarr.json import JSONValue, json_value
+from sigmf_zarr.readonly import ReadOnlyArray
 
 
 def validate_categorical_values(
@@ -57,6 +60,49 @@ def _check_category_bounds(
     """
     if np.any(ids < 0) or np.any(ids >= size):
         raise ValueError(f"{kind} ID is outside the labels lookup table")
+
+
+def _read_index_selection(
+    array: ReadOnlyArray, selection: int | slice | Sequence[int]
+) -> npt.NDArray[Any]:
+    """Read a bounded one-dimensional selection in the requested order.
+
+    This operation raises `ValueError` if a slice step is zero.
+
+    Args:
+        array: Structurally validated index array.
+        selection: Integer position, slice, or sequence of integer positions.
+
+    Returns:
+        One-dimensional selected values, including for scalar selections.
+
+    Raises:
+        TypeError: If positions are not integers or are Boolean values.
+        IndexError: If a position is outside the index.
+    """
+    if isinstance(selection, slice):
+        start, stop, step = selection.indices(array.shape[0])
+        if step > 0:
+            return np.asarray(array[slice(start, stop, step)])
+        # Zarr basic slicing does not support negative steps. Explicit
+        # positions retain Python's reverse-slice order through oindex.
+        positions = list(range(start, stop, step))
+    elif isinstance(selection, int | np.integer):
+        positions = [selection]
+    else:
+        positions = list(selection)
+    normalized = []
+    length = array.shape[0]
+    for position in positions:
+        if isinstance(position, bool | np.bool_):
+            raise TypeError("Index selection positions must not be Boolean")
+        value = integer_index(position)
+        if value < -length or value >= length:
+            raise IndexError(f"Index position {value} is out of range")
+        # Bounds must be checked before modulo, or invalid positions would wrap
+        # into valid items instead of raising IndexError.
+        normalized.append(value % length)
+    return np.asarray(array.oindex[np.asarray(normalized, dtype=np.intp)])
 
 
 __all__ = ["validate_categorical_values"]
