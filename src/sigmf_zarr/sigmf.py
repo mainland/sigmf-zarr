@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
+import stat
+import tempfile
 from collections.abc import Iterator, Sequence
 from os import PathLike
 from pathlib import Path
 from typing import Any, cast
 
+import jsonschema
 import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
@@ -19,6 +23,7 @@ from sigmf_zarr._dtype import (
     has_complex_iq_planes,
     logical_sample_dtype,
 )
+from sigmf_zarr.integrity import integrity_is_supported
 from sigmf_zarr.json import (
     JSONObject,
     JSONValue,
@@ -343,6 +348,24 @@ def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
     return stripped
 
 
+def _metadata_path(path: str | PathLike[str]) -> Path:
+    """Normalize a recording target to its `.sigmf-meta` path.
+
+    Args:
+        path: `.sigmf-meta` path, `.sigmf-data` path, or path stem. A stem may
+            contain dots, which are retained.
+
+    Returns:
+        Path ending with `.sigmf-meta`.
+    """
+    target = Path(path)
+    if target.suffix == ".sigmf-meta":
+        return target
+    if target.suffix == ".sigmf-data":
+        return target.with_suffix(".sigmf-meta")
+    return target.with_name(f"{target.name}.sigmf-meta")
+
+
 def _metadata_integer(value: JSONValue, *, field: str, label: str) -> int:
     """Validate one metadata field as an integer.
 
@@ -645,6 +668,129 @@ def verify_sha512(recording: SigMFRecording) -> bool:
     return hmac.compare_digest(declared.lower(), calculate_sha512(recording))
 
 
+def _write_sigmf_data_file(
+    recording: SigMFRecording,
+    data_path: Path,
+) -> str:
+    """Write recording samples and calculate their SHA-512 by chunk.
+
+    This operation raises `ValueError` if the recording cannot be encoded as
+    standard SigMF.
+
+    Args:
+        recording: Recording whose samples should be exported.
+        data_path: Target ``.sigmf-data`` path.
+
+    Returns:
+        Lowercase SHA-512 hexadecimal digest of the written file.
+    """
+    digest = hashlib.sha512()
+    with data_path.open("wb") as handle:
+        for chunk in _iter_sigmf_data_chunks(recording):
+            encoded = chunk.tobytes()
+            handle.write(encoded)
+            digest.update(encoded)
+    return digest.hexdigest()
+
+
+def _check_replaceable_target(path: Path) -> None:
+    """Require an existing export target to be a file that may be replaced.
+
+    Args:
+        path: Target path that publication may replace.
+
+    Raises:
+        ValueError: If `path` exists and is neither a regular file nor a
+            symbolic link.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    # Publication moves the existing target into a backup directory that is
+    # deleted after success, so a directory would be removed with it.
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise ValueError(
+            f"Export target {str(path)!r} exists and is not a regular file "
+            "or symbolic link"
+        )
+
+
+def _check_moved_target(backup: Path, target: Path) -> None:
+    """Require an entry moved into the backup directory to be a file.
+
+    Another process can create a directory at a target after the check that
+    `_check_replaceable_target` makes. Checking the moved entry itself keeps
+    the backup cleanup from deleting that directory.
+
+    Args:
+        backup: Backup path that now holds the former target entry.
+        target: Target path from which the entry was moved.
+
+    Raises:
+        ValueError: If the moved entry is neither a regular file nor a symbolic
+            link.
+    """
+    mode = backup.lstat().st_mode
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise ValueError(
+            f"Export target {str(target)!r} changed during export and is not "
+            "a regular file or symbolic link"
+        )
+
+
+def _replace_sigmf_pair(
+    *,
+    tmp_meta: Path,
+    tmp_data: Path,
+    meta_path: Path,
+    data_path: Path,
+) -> None:
+    """Replace a SigMF metadata/data pair with rollback on failure.
+
+    All paths must reside on the same filesystem. Existing targets are moved
+    into the temporary directory before either new file becomes visible.
+
+    This operation raises `ValueError` if an existing target became a directory
+    or another non-file entry after the initial check. It is restored.
+
+    Args:
+        tmp_meta: Complete temporary metadata file.
+        tmp_data: Complete temporary data file.
+        meta_path: Final metadata path.
+        data_path: Final data path.
+
+    Raises:
+        OSError: If replacement fails. Existing files are restored when
+            possible before the error is propagated.
+    """
+    backup_meta = tmp_meta.parent / ".previous.sigmf-meta"
+    backup_data = tmp_data.parent / ".previous.sigmf-data"
+    had_meta = os.path.lexists(meta_path)
+    had_data = os.path.lexists(data_path)
+    moved_meta = False
+    moved_data = False
+    try:
+        # Publish data before metadata so a visible new metadata file never
+        # points at an old data file during a successful replacement.
+        if had_meta:
+            meta_path.replace(backup_meta)
+            moved_meta = True
+        if had_data:
+            data_path.replace(backup_data)
+            moved_data = True
+        tmp_data.replace(data_path)
+        tmp_meta.replace(meta_path)
+    except OSError:
+        meta_path.unlink(missing_ok=True)
+        data_path.unlink(missing_ok=True)
+        if moved_data:
+            backup_data.replace(data_path)
+        if moved_meta:
+            backup_meta.replace(meta_path)
+        raise
+
+
 def import_sigmf(
     store_path: str | PathLike[str],
     sigmf_path: str | PathLike[str],
@@ -741,10 +887,133 @@ def import_sigmf(
     return recording
 
 
+def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
+    """Check exported metadata against the SigMF schema before writing data.
+
+    Args:
+        sigmf_file: Standard SigMF file holding the prepared metadata.
+
+    Raises:
+        ValueError: If the metadata violates the SigMF schema, including
+            unsorted capture or annotation starts.
+    """
+    try:
+        sigmf_file.validate()
+    except jsonschema.exceptions.ValidationError as exc:
+        raise ValueError(
+            f"Exported metadata does not satisfy the SigMF schema: "
+            f"{exc.message}"
+        ) from exc
+
+
+def export_sigmf(
+    store: SigMFZarrStore,
+    recording_name: str,
+    output_path: str | PathLike[str],
+    *,
+    overwrite: bool = False,
+    pretty: bool = True,
+    force: bool = False,
+) -> Path:
+    """Export one recording from a SigMF-Zarr store to standard SigMF files.
+
+    Args:
+        store: Source SigMF-Zarr store.
+        recording_name: Recording name to export.
+        output_path: Target `.sigmf-meta` path or path stem. Dots in a stem are
+            retained.
+        overwrite: Whether to replace existing target files.
+        pretty: Whether to pretty-print metadata JSON.
+        force: Whether to export even when sample-indexed metadata appears
+            stale.
+
+    Returns:
+        Written `.sigmf-meta` path.
+
+    Raises:
+        ValueError: If the recording is batched, target files already exist,
+            metadata is inconsistent with the exported sample count, or
+            metadata violates the SigMF schema.
+    """
+    recording = store.recordings.open(recording_name)
+    if recording.batched:
+        raise ValueError(
+            "Standard SigMF export only supports unbatched recordings"
+        )
+    if recording.integrity and not integrity_is_supported(recording.integrity):
+        raise ValueError(
+            "Recording uses an unsupported internal integrity algorithm or "
+            "version"
+        )
+    if (
+        recording.sample_sha512 is not None
+        and recording.sample_sha512 != recording.calculate_sample_sha512()
+    ):
+        raise ValueError(
+            "Recording internal sample SHA-512 does not match current data"
+        )
+    if (
+        recording.metadata_sha512 is not None
+        and recording.metadata_sha512 != recording.calculate_metadata_sha512()
+    ):
+        raise ValueError(
+            "Recording internal metadata SHA-512 does not match current "
+            "metadata"
+        )
+    if not force:
+        _validate_export_metadata(recording)
+    global_metadata = _prepare_export_global_metadata(recording)
+    metadata: dict[str, object] = {
+        SigMFFile.GLOBAL_KEY: global_metadata,
+        SigMFFile.CAPTURE_KEY: list(recording.captures),
+        SigMFFile.ANNOTATION_KEY: list(recording.annotations),
+    }
+
+    sigmf_file = SigMFFile(metadata=metadata)
+    _validate_sigmf_schema(sigmf_file)
+    meta_path = _metadata_path(output_path)
+    data_path = meta_path.with_suffix(".sigmf-data")
+
+    if not overwrite and (meta_path.exists() or data_path.exists()):
+        raise ValueError(
+            "Target SigMF files already exist. Pass overwrite=True to "
+            "replace them"
+        )
+
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=meta_path.parent,
+        prefix=".sigmf-zarr-export-",
+    ) as tmpdir:
+        tmp_path = Path(tmpdir)
+        tmp_meta = tmp_path / meta_path.name
+        tmp_data = tmp_path / data_path.name
+        exported_sha512 = _write_sigmf_data_file(recording, tmp_data)
+        declared_sha512 = global_metadata.get(SHA512_KEY)
+        if isinstance(declared_sha512, str) and not hmac.compare_digest(
+            declared_sha512.lower(), exported_sha512
+        ):
+            raise ValueError(
+                "Recording core:sha512 does not match the exported sample "
+                "data. Recalculate it or remove the stale field before export"
+            )
+        sigmf_file.set_data_file(data_file=tmp_data, skip_checksum=True)
+        sigmf_file.set_global_field(SHA512_KEY, exported_sha512)
+        sigmf_file.tofile(str(tmp_meta), pretty=pretty, overwrite=True)
+        _replace_sigmf_pair(
+            tmp_meta=tmp_meta,
+            tmp_data=tmp_data,
+            meta_path=meta_path,
+            data_path=data_path,
+        )
+    return meta_path
+
+
 __all__ = [
     "calculate_sha512",
     "coerce_samples_for_sigmf",
     "coerce_sigmf_samples",
+    "export_sigmf",
     "import_sigmf",
     "sigmf_dtype_to_zarr",
     "sigmf_sample_axes",

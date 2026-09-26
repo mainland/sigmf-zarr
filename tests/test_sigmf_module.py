@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,8 +11,8 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from sigmf import DATATYPE_KEY, SHA512_KEY
-from sigmf.sigmffile import SigMFFile
+from sigmf import DATATYPE_KEY, SAMPLE_COUNT_KEY, SAMPLE_START_KEY, SHA512_KEY
+from sigmf.sigmffile import SigMFFile, fromfile
 
 import sigmf_zarr.sigmf as sigmf_module
 from sigmf_zarr.json import (
@@ -60,6 +61,18 @@ def copy_test_global() -> JSONObject:
         Global metadata object.
     """
     return json_object(TEST_METADATA[SigMFFile.GLOBAL_KEY], name="global")
+
+
+def copy_test_segments(key: str) -> list[JSONObject]:
+    """Return a validated copy of shared capture or annotation metadata.
+
+    Args:
+        key: Top-level SigMF metadata key.
+
+    Returns:
+        Capture or annotation objects.
+    """
+    return json_object_list(TEST_METADATA[key], name=key)
 
 
 def global_metadata_of(metadata: JSONObject) -> JSONObject:
@@ -570,6 +583,124 @@ def test_import_sigmf_stores_complex_samples_with_iq_axis(
     np.testing.assert_allclose(recording.samples[1], samples.imag)
 
 
+def test_cf64_import_export_preserves_dataset_bytes(tmp_path: Path) -> None:
+    """Both cf64 byte orders should round-trip without precision loss.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    values = np.array(
+        [
+            1.0 + 2.0j,
+            -3.25 + 4.5j,
+            np.pi - np.e * 1j,
+            np.nextafter(1.0, 2.0) + np.nextafter(-1.0, -2.0) * 1j,
+        ],
+        dtype=np.complex128,
+    )
+
+    for datatype, dtype in (("cf64_le", "<c16"), ("cf64_be", ">c16")):
+        for zarr_format in (2, 3):
+            case_path = tmp_path / f"{datatype}-zarr{zarr_format}"
+            case_path.mkdir()
+            source_meta = case_path / "source.sigmf-meta"
+            source_data = source_meta.with_suffix(".sigmf-data")
+            store_path = case_path / "store.zarr"
+            metadata = multichannel_metadata(
+                datatype=datatype,
+                num_channels=1,
+                sample_count=len(values),
+            )
+            write_standard_sigmf(
+                source_meta,
+                values.astype(dtype),
+                metadata,
+            )
+            expected_bytes = source_data.read_bytes()
+
+            recording = sigmf_module.import_sigmf(
+                store_path,
+                source_meta,
+                zarr_format=zarr_format,
+            )
+
+            assert np.dtype(recording.samples.dtype).itemsize == 8
+            assert (
+                recording.sha512 == hashlib.sha512(expected_bytes).hexdigest()
+            )
+            assert recording.verify_sha512() is True
+            assert recording.verify_integrity() is True
+            assert SigMFZarrStore.open(store_path).verify_integrity() is True
+            np.testing.assert_array_equal(recording.samples[0], values.real)
+            np.testing.assert_array_equal(recording.samples[1], values.imag)
+
+            exported_meta = sigmf_module.export_sigmf(
+                SigMFZarrStore.open(store_path),
+                "source",
+                case_path / "exported.sigmf-meta",
+            )
+            exported_data = exported_meta.with_suffix(".sigmf-data")
+
+            assert exported_data.read_bytes() == expected_bytes
+            np.testing.assert_array_equal(
+                np.fromfile(exported_data, dtype=dtype),
+                values,
+            )
+
+
+def test_cf32_be_import_has_one_logical_dtype_and_round_trips(
+    tmp_path: Path,
+) -> None:
+    """Big-endian imports record one dtype and hashes in both formats.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    values = np.array(
+        [1.0 + 2.0j, -3.25 + 4.5j, np.pi - np.e * 1j, 1e-40 - 0.0j],
+        dtype=np.complex64,
+    )
+    source_meta = tmp_path / "source.sigmf-meta"
+    write_standard_sigmf(
+        source_meta,
+        values.astype(">c8"),
+        multichannel_metadata(
+            datatype="cf32_be", num_channels=1, sample_count=len(values)
+        ),
+    )
+    expected_bytes = source_meta.with_suffix(".sigmf-data").read_bytes()
+    recording_hashes = set()
+    store_hashes = set()
+
+    for zarr_format in (2, 3):
+        store_path = tmp_path / f"store-{zarr_format}.zarr"
+        sigmf_module.import_sigmf(
+            store_path, source_meta, zarr_format=zarr_format
+        )
+        store = SigMFZarrStore.open(store_path)
+        recording = store.recordings.open("source")
+
+        assert recording.global_metadata["sigmf-zarr:dtype"] == "<f4"
+        assert np.dtype(recording.samples.dtype).str == "<f4"
+        np.testing.assert_array_equal(recording.samples[0], values.real)
+        np.testing.assert_array_equal(recording.samples[1], values.imag)
+        recording_hashes.add(recording.calculate_metadata_sha512())
+        store_hashes.add(store.calculate_metadata_sha512())
+
+        exported_meta = sigmf_module.export_sigmf(
+            store, "source", tmp_path / f"exported-{zarr_format}.sigmf-meta"
+        )
+        exported = json.loads(exported_meta.read_text(encoding="utf-8"))
+        assert exported["global"]["core:datatype"] == "cf32_be"
+        assert (
+            exported_meta.with_suffix(".sigmf-data").read_bytes()
+            == expected_bytes
+        )
+
+    assert len(recording_hashes) == 1
+    assert len(store_hashes) == 1
+
+
 def test_import_sigmf_stores_real_multichannel_samples(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -626,6 +757,40 @@ def test_coerce_sigmf_samples_rejects_channel_remainder() -> None:
         )
 
 
+def test_export_sigmf_writes_standard_recording(tmp_path: Path) -> None:
+    """Export one recording from the reusable module to SigMF files.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    exported = fromfile(str(meta_path))
+
+    assert meta_path.name == "exported.sigmf-meta"
+    assert meta_path.with_suffix(".sigmf-data").exists()
+    np.testing.assert_allclose(
+        exported.read_samples(),
+        TEST_FLOAT32_DATA,
+    )
+    assert exported.get_global_info() == TEST_METADATA[SigMFFile.GLOBAL_KEY]
+
+
 def test_calculate_and_verify_sha512_stream_sample_chunks() -> None:
     """Whole-recording hashing should use exported bytes and chunked reads."""
     samples = ChunkTrackingSamples(TEST_FLOAT32_DATA.copy(), chunks=(5,))
@@ -651,6 +816,176 @@ def test_calculate_and_verify_sha512_stream_sample_chunks() -> None:
         slice(10, 15),
         slice(15, 16),
     ]
+
+
+def test_export_sigmf_adds_sha512_when_missing(tmp_path: Path) -> None:
+    """Standard export should hash the exact bytes it writes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata_of(
+                        metadata_without_hash()
+                    ),
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    data_path = meta_path.with_suffix(".sigmf-data")
+    exported = json.loads(meta_path.read_text())
+
+    assert exported[SigMFFile.GLOBAL_KEY][SHA512_KEY] == (
+        hashlib.sha512(data_path.read_bytes()).hexdigest()
+    )
+
+
+def test_export_sigmf_rejects_stale_sha512(tmp_path: Path) -> None:
+    """Standard export should reject stale whole-recording integrity data.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    global_metadata = global_metadata_of(metadata_without_hash())
+    global_metadata[SHA512_KEY] = "0" * 128
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+    meta_path = tmp_path / "exported.sigmf-meta"
+    data_path = tmp_path / "exported.sigmf-data"
+    meta_path.write_text("previous metadata", encoding="utf-8")
+    data_path.write_bytes(b"previous data")
+
+    with pytest.raises(ValueError, match="core:sha512 does not match"):
+        sigmf_module.export_sigmf(
+            as_store(store),
+            "rec",
+            tmp_path / "exported",
+            overwrite=True,
+        )
+
+    assert meta_path.read_text(encoding="utf-8") == "previous metadata"
+    assert data_path.read_bytes() == b"previous data"
+
+
+def test_export_sigmf_rejects_stale_internal_sample_hash(
+    tmp_path: Path,
+) -> None:
+    """Export should verify a stored internal sample hash when present.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr",
+        overwrite=True,
+    )
+    recording = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_shape=TEST_FLOAT32_DATA.shape,
+        sample_axes=("time",),
+        global_metadata=global_metadata_of(metadata_without_hash()),
+        captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+        annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+    )
+    recording.set_samples(TEST_FLOAT32_DATA)
+    store.update_integrity()
+    recording._samples_array[0] = np.float32(99.0)
+
+    with pytest.raises(ValueError, match="internal sample SHA-512"):
+        sigmf_module.export_sigmf(store, "rec", tmp_path / "exported")
+
+
+def test_export_sigmf_rejects_stale_capture_count(tmp_path: Path) -> None:
+    """Export should reject captures that no longer cover the sample data.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=[
+                        {
+                            SAMPLE_START_KEY: 0,
+                            SAMPLE_COUNT_KEY: 8,
+                        }
+                    ],
+                    annotations=[],
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    with pytest.raises(
+        ValueError, match="Capture metadata describes 8 samples"
+    ) as excinfo:
+        sigmf_module.export_sigmf(
+            as_store(store), "rec", tmp_path / "exported"
+        )
+    assert "force=True" in str(excinfo.value)
+
+
+def test_export_sigmf_force_allows_stale_capture_count(tmp_path: Path) -> None:
+    """Forced export should bypass the stale capture guard.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=[
+                        {
+                            SAMPLE_START_KEY: 0,
+                            SAMPLE_COUNT_KEY: 8,
+                        }
+                    ],
+                    annotations=[],
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store),
+        "rec",
+        tmp_path / "exported",
+        force=True,
+    )
+
+    assert meta_path.exists()
+    assert meta_path.with_suffix(".sigmf-data").exists()
 
 
 def test_prepare_export_global_omits_implicit_single_channel() -> None:
