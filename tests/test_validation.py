@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -91,6 +92,72 @@ def _validation_store(tmp_path: Path) -> tuple[object, SigMFZarrStore]:
     return store_path, store
 
 
+def test_validate_store_accepts_complete_hashed_store(
+    tmp_path: Path,
+) -> None:
+    """A conforming store with all hashes should pass strict validation.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+
+    report = validate_store(store, require_integrity=True)
+
+    assert report.valid is True
+    assert report.recordings_checked == 1
+    assert report.indexes_checked == 1
+    assert report.issues == ()
+
+
+def _corrupt_first_sample_chunk(store_path: Path) -> None:
+    """Flip one byte in the first stored sample chunk.
+
+    Args:
+        store_path: Local store containing recording `rec`.
+    """
+    samples = store_path / "recordings" / "rec" / "samples"
+    chunk = next(
+        path
+        for path in sorted(samples.rglob("*"))
+        if path.is_file()
+        and path.name not in {".zarray", ".zattrs", "zarr.json"}
+    )
+    data = bytearray(chunk.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    chunk.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_reports_corrupted_sample_chunks(
+    tmp_path: Path, zarr_format: int
+) -> None:
+    """A checksum failure in either format must be reported, not raised.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        store_path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec", sample_shape=(2, 4096), sample_chunks=(2, 1024)
+    )
+    recording.set_samples(np.ones((2, 4096), dtype=np.float32))
+    store.update_integrity()
+    _corrupt_first_sample_chunk(store_path)
+
+    report = validate_store(store_path)
+
+    assert not report.valid
+    assert any(
+        issue.path == "recordings/rec" and "checksum" in issue.message
+        for issue in report.issues
+    )
+
+
 @pytest.mark.parametrize(
     ("zarr_format", "name"),
     [
@@ -137,6 +204,38 @@ def test_validation_reports_reserved_child_names(
     assert report.collections_checked == 2
 
 
+def test_validation_verifies_each_declared_hash(tmp_path: Path) -> None:
+    """A metadata edit leaves the current sample hash verifiable.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    recording.set_global_field("example:name", "edited")
+    assert set(recording.integrity) == {
+        "algorithm",
+        "version",
+        "sample_sha512",
+    }
+
+    assert validate_store(store).valid is True
+    strict = validate_store(store, require_integrity=True)
+    assert {issue.as_dict()["message"] for issue in strict.issues} == {
+        "integrity metadata is required",
+        "integrity hashes are incomplete",
+    }
+
+    recording._samples_array[0] = np.float32(99.0)
+    stale = validate_store(store)
+    assert [issue.as_dict() for issue in stale.issues] == [
+        {
+            "path": "recordings/rec",
+            "message": "integrity hashes do not match current content",
+        }
+    ]
+
+
 def test_report_format_escapes_control_characters() -> None:
     """Formatted issue paths and messages contain no control characters."""
     report = ValidationReport(
@@ -149,7 +248,103 @@ def test_report_format_escapes_control_characters() -> None:
     assert lines[1] == "recordings/a\\x1b[2K: bad\\r\\x07\\u202e"
 
 
+def _edit_array_document(
+    array_path: Path, zarr_format: ZarrFormat, **changes: object
+) -> None:
+    """Edit the metadata document of one array as another tool would.
+
+    Args:
+        array_path: Local directory of the array.
+        zarr_format: Physical Zarr format of the array.
+        **changes: Top-level metadata fields to replace.
+    """
+    document = array_path / ("zarr.json" if zarr_format == 3 else ".zarray")
+    metadata = json.loads(document.read_text())
+    metadata.update(changes)
+    document.write_text(json.dumps(metadata))
+
+
 # Zarr format 3 cannot represent a null string fill value.
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_limits_hashed_array_size(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Arrays above the size limit are reported instead of hashed.
+
+    An extension array declaring 10**12 elements without stored chunks would
+    otherwise be hashed as fill values for hours.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(4,),
+        global_metadata={"core:datatype": "rf32_le"},
+        sample_chunks=(4,),
+    )
+    recording.add_extension_array("ext", np.arange(4))
+    store.add_index("names", np.array(["a", "b"], dtype=object))
+    store.update_integrity()
+    _edit_array_document(
+        store_path / "recordings" / "rec" / "extensions" / "ext",
+        zarr_format,
+        shape=[10**12],
+    )
+
+    report = validate_store(store_path, max_array_bytes=24)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        (
+            "indexes/names",
+            "integrity not verified: the array declares 32 bytes, more than "
+            "max_array_bytes=24",
+        ),
+        (
+            "recordings/rec/extensions/ext",
+            "integrity not verified: the array declares 8000000000000 "
+            "bytes, more than max_array_bytes=24",
+        ),
+    ]
+    # The sample hash is still verified, and nothing else is reported.
+    assert validate_store(
+        store_path, verify_integrity=False, max_array_bytes=24
+    ).valid
+    for limit in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            validate_store(store_path, max_array_bytes=cast(Any, limit))
+
+
+def test_validation_limit_skips_only_oversized_samples(
+    tmp_path: Path,
+) -> None:
+    """A skipped sample hash leaves the metadata hash verified.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    recording.update_sha512()
+    store.update_integrity()
+    # Make both stored sample digests stale without changing metadata.
+    recording._samples_array[0] = 99
+
+    report = validate_store(store, max_array_bytes=8)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        (
+            "recordings/rec/samples",
+            "integrity not verified: the array declares 16 bytes, more than "
+            "max_array_bytes=8",
+        )
+    ]
+    assert not validate_store(store, max_array_bytes=16).valid
 
 
 def test_validation_reports_symbolic_links(tmp_path: Path) -> None:

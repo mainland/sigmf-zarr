@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import warnings
 from collections import Counter
@@ -10,6 +11,7 @@ from collections.abc import (
     AsyncIterator,
     Callable,
     Iterable,
+    Iterator,
     Mapping,
 )
 from copy import deepcopy
@@ -30,10 +32,13 @@ from zarr.core.buffer import default_buffer_prototype
 from zarr.core.group import Group
 from zarr.core.sync import sync
 
-from sigmf_zarr._consolidated import without_consolidated_metadata
+from sigmf_zarr._consolidated import members, without_consolidated_metadata
 from sigmf_zarr._text import escape_text
 from sigmf_zarr.integrity import (
     INTEGRITY_ATTR,
+    _decoded_chunk_nbytes,
+    _nominal_itemsize,
+    integrity_is_supported,
 )
 from sigmf_zarr.json import JSONObject, JSONValue, json_value
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
@@ -175,6 +180,101 @@ def _issue_message(exc: BaseException) -> str:
     if isinstance(exc, MemoryError):
         return f"out of memory: {exc}" if str(exc) else "out of memory"
     return str(exc) or type(exc).__name__
+
+
+def _logical_nbytes(array: Array[Any] | ReadOnlyArray) -> int:
+    """Return the declared logical size of an array.
+
+    Variable-length strings and objects count with the nominal element size
+    that array hashing uses to choose slab lengths.
+
+    Args:
+        array: Zarr or read-only array.
+
+    Returns:
+        Logical size in bytes.
+    """
+    return math.prod(int(size) for size in array.shape) * _nominal_itemsize(
+        array.dtype
+    )
+
+
+def _read_size_issue(
+    path: str, array: Array[Any] | ReadOnlyArray, max_array_bytes: int
+) -> ValidationIssue | None:
+    """Report an array whose values are too large to read under a limit.
+
+    Reading an array decodes its whole logical extent and at least one whole
+    chunk or shard, which can be larger than the array.
+
+    Args:
+        path: Logical array path.
+        array: Array to check.
+        max_array_bytes: Greatest logical array size and decoded chunk or shard
+            size to read.
+
+    Returns:
+        Issue naming the exceeded size, or None when both sizes are within the
+        limit.
+    """
+    size = _logical_nbytes(array)
+    if size > max_array_bytes:
+        return ValidationIssue(
+            path,
+            f"integrity not verified: the array declares {size} bytes, "
+            f"more than max_array_bytes={max_array_bytes}",
+        )
+    chunk_size = _decoded_chunk_nbytes(array)
+    if chunk_size > max_array_bytes:
+        return ValidationIssue(
+            path,
+            f"integrity not verified: one decoded chunk or shard holds "
+            f"{chunk_size} bytes, more than max_array_bytes={max_array_bytes}",
+        )
+    return None
+
+
+def _oversized_arrays(
+    arrays: Iterable[tuple[str, Array[Any] | ReadOnlyArray]],
+    max_array_bytes: int | None,
+) -> list[ValidationIssue]:
+    """Report arrays too large to hash under the validation size limit.
+
+    Args:
+        arrays: Logical path and array of each array a hash covers.
+        max_array_bytes: Greatest logical array size and decoded chunk or shard
+            size to hash, or ``None`` for no limit.
+
+    Returns:
+        One issue for each array whose declared size or decoded chunk or shard
+        size exceeds the limit.
+    """
+    if max_array_bytes is None:
+        return []
+    issues = []
+    for path, array in arrays:
+        issue = _read_size_issue(path, array, max_array_bytes)
+        if issue is not None:
+            issues.append(issue)
+    return issues
+
+
+def _view_arrays(
+    path: str, group: ReadOnlyGroup, *, exclude: frozenset[str] = frozenset()
+) -> Iterator[tuple[str, ReadOnlyArray]]:
+    """List every array below a group.
+
+    Args:
+        path: Logical path of `group`.
+        group: Group to traverse.
+        exclude: Relative array paths to omit.
+
+    Yields:
+        Logical path and array view of each array.
+    """
+    for name, member in sorted(group.members(max_depth=None)):
+        if isinstance(member, ReadOnlyArray) and name not in exclude:
+            yield f"{path}/{name}", member
 
 
 async def _collect_keys(keys: AsyncIterator[str]) -> list[str]:
@@ -810,16 +910,197 @@ def _reported[T](
         return default
 
 
+def _integrity_issue(
+    *,
+    path: str,
+    integrity: JSONObject,
+    calculators: Mapping[str, Callable[[], str]],
+    verify: bool,
+    require_integrity: bool,
+    unverified: frozenset[str] = frozenset(),
+) -> ValidationIssue | None:
+    """Return an integrity issue for one resource when applicable.
+
+    Each declared hash is verified separately. A managed edit removes only the
+    hashes it affects, so the remaining hashes stay verifiable.
+
+    Args:
+        path: Logical resource path.
+        integrity: Declared integrity object.
+        calculators: Callback that recalculates each hash field that a complete
+            integrity object declares.
+        verify: Whether to recalculate and compare declared hashes.
+        require_integrity: Whether absent hashes are failures.
+        unverified: Hash fields not recalculated, because a covered array
+            exceeds the validation size limit.
+
+    Returns:
+        Integrity issue, or None when the resource satisfies the policy.
+    """
+    if not integrity:
+        if require_integrity:
+            return ValidationIssue(path, "integrity metadata is required")
+        return None
+    if not integrity_is_supported(integrity):
+        return ValidationIssue(
+            path, "integrity metadata uses an unsupported algorithm or version"
+        )
+    declared = {
+        field: integrity.get(field)
+        for field in calculators
+        if integrity.get(field) is not None
+    }
+    if verify and any(
+        value != calculators[field]()
+        for field, value in declared.items()
+        if field not in unverified
+    ):
+        return ValidationIssue(
+            path, "integrity hashes do not match current content"
+        )
+    if require_integrity and not all(
+        isinstance(declared.get(field), str) for field in calculators
+    ):
+        return ValidationIssue(path, "integrity hashes are incomplete")
+    return None
+
+
+def _recording_integrity_issues(
+    path: str,
+    recording: SigMFRecording,
+    *,
+    verify_integrity: bool,
+    require_integrity: bool,
+    max_array_bytes: int | None,
+    item_metadata_read: bool = True,
+) -> list[ValidationIssue]:
+    """Validate the hashes that one recording declares.
+
+    Args:
+        path: Logical recording path.
+        recording: Opened recording.
+        verify_integrity: Whether to verify hashes that are present, including
+            `core:sha512`.
+        require_integrity: Whether the recording must declare integrity.
+        max_array_bytes: Greatest logical array size and decoded chunk or shard
+            size to hash, or ``None`` for no limit.
+        item_metadata_read: Whether the per-item metadata entries could be read
+            within the limit. If not, the metadata hash, which covers them, is
+            not verified.
+
+    Returns:
+        Integrity issues, including arrays too large to verify.
+    """
+    issues: list[ValidationIssue] = []
+    samples = recording.samples
+    sample_issues = _oversized_arrays(
+        [(f"{path}/samples", samples)], max_array_bytes
+    )
+    metadata_issues = _oversized_arrays(
+        _view_arrays(path, recording.group, exclude=frozenset({"samples"})),
+        max_array_bytes,
+    )
+    integrity = recording.integrity
+    if verify_integrity:
+        if integrity.get("sample_sha512") is not None or (
+            recording.sha512 is not None
+        ):
+            issues.extend(sample_issues)
+        if integrity.get("metadata_sha512") is not None:
+            issues.extend(metadata_issues)
+    issue = _integrity_issue(
+        path=path,
+        integrity=integrity,
+        calculators={
+            "sample_sha512": recording.calculate_sample_sha512,
+            "metadata_sha512": recording.calculate_metadata_sha512,
+        },
+        verify=verify_integrity,
+        require_integrity=require_integrity,
+        unverified=frozenset(
+            field
+            for field, skipped in (
+                ("sample_sha512", bool(sample_issues)),
+                (
+                    "metadata_sha512",
+                    bool(metadata_issues) or not item_metadata_read,
+                ),
+            )
+            if skipped
+        ),
+    )
+    if issue is not None:
+        issues.append(issue)
+    if (
+        verify_integrity
+        and not sample_issues
+        and recording.sha512 is not None
+        and not recording.verify_sha512()
+    ):
+        issues.append(
+            ValidationIssue(path, "core:sha512 does not match sample data")
+        )
+    return issues
+
+
+def _recording_index_issues(
+    path: str, recording: SigMFRecording
+) -> tuple[list[ValidationIssue], int]:
+    """Validate each recording index separately.
+
+    One invalid index does not prevent checking the others or the rest of the
+    recording.
+
+    Args:
+        path: Logical recording path.
+        recording: Opened recording.
+
+    Returns:
+        One issue for each invalid index, at the index path, and the number of
+        indexes checked.
+    """
+    if not isinstance(recording.group.get("indexes"), ReadOnlyGroup):
+        return [], 0
+    issues = []
+    indexes_checked = 0
+    for index_name, member in sorted(
+        recording.indexes.members(max_depth=None)
+    ):
+        if not isinstance(member, ReadOnlyArray):
+            continue
+        indexes_checked += 1
+        # `_hierarchy_issues` reports a malformed name once for every node.
+        if has_invalid_name_character(index_name):
+            continue
+        try:
+            recording.index(index_name)
+        except _READ_ERRORS as exc:
+            issues.append(
+                ValidationIssue(
+                    f"{path}/indexes/{index_name}", _issue_message(exc)
+                )
+            )
+    return issues, indexes_checked
+
+
 def _recording_issues(
     store: SigMFZarrStore,
     recording_name: str,
+    *,
+    verify_integrity: bool,
+    require_integrity: bool,
+    max_array_bytes: int | None,
 ) -> tuple[list[ValidationIssue], int]:
     """Validate one recording and its indexes.
 
     Args:
         store: Store containing the recording.
         recording_name: Recording name to validate.
-
+        verify_integrity: Whether to verify hashes that are present, including
+            `core:sha512`.
+        require_integrity: Whether the recording must declare integrity.
+        max_array_bytes: Greatest logical array size to hash, or ``None`` for
+            no limit.
 
     Returns:
         Validation issues and number of indexes checked.
@@ -841,6 +1122,16 @@ def _recording_issues(
                     continue
                 indexes_checked += 1
                 recording.index(index_name)
+        if verify_integrity or require_integrity:
+            issues.extend(
+                _recording_integrity_issues(
+                    path,
+                    recording,
+                    verify_integrity=verify_integrity,
+                    require_integrity=require_integrity,
+                    max_array_bytes=max_array_bytes,
+                )
+            )
     except _READ_ERRORS as exc:
         issues.append(ValidationIssue(path, _issue_message(exc)))
     return issues, indexes_checked
@@ -918,6 +1209,9 @@ def _collection_issues(
     collection_name: str,
     *,
     recording_names: set[str],
+    verify_integrity: bool,
+    require_integrity: bool,
+    max_array_bytes: int | None,
 ) -> list[ValidationIssue]:
     """Validate one collection and its recording references.
 
@@ -925,7 +1219,10 @@ def _collection_issues(
         store: Store containing the collection.
         collection_name: Collection name to validate.
         recording_names: Recording names available in the store.
-
+        verify_integrity: Whether to verify hashes that are present.
+        require_integrity: Whether the collection must declare integrity.
+        max_array_bytes: Greatest logical array size to hash, or ``None`` for
+            no limit.
 
     Returns:
         Validation issues for the collection.
@@ -954,6 +1251,31 @@ def _collection_issues(
                     f"references missing recordings: {missing!r}",
                 )
             )
+        if verify_integrity or require_integrity:
+            oversized = _oversized_arrays(
+                _view_arrays(path, collection.group), max_array_bytes
+            )
+            if (
+                verify_integrity
+                and collection.integrity.get("metadata_sha512") is not None
+            ):
+                issues.extend(oversized)
+            issue = _integrity_issue(
+                path=path,
+                integrity=collection.integrity,
+                calculators={
+                    "metadata_sha512": collection.calculate_metadata_sha512
+                },
+                verify=verify_integrity,
+                require_integrity=require_integrity,
+                unverified=(
+                    frozenset({"metadata_sha512"})
+                    if oversized
+                    else frozenset()
+                ),
+            )
+            if issue is not None:
+                issues.append(issue)
     except _READ_ERRORS as exc:
         issues.append(ValidationIssue(path, _issue_message(exc)))
     return issues
@@ -994,6 +1316,80 @@ def _store_index_issues(
     return issues, len(index_names)
 
 
+def _store_integrity_issues(
+    store: SigMFZarrStore,
+    *,
+    verify_integrity: bool,
+    require_integrity: bool,
+    max_array_bytes: int | None,
+) -> list[ValidationIssue]:
+    """Validate store-wide integrity metadata.
+
+    Recordings and collections are verified separately, so this checks only the
+    store-wide hash over root metadata and the declared child digests.
+
+    Args:
+        store: Store whose integrity metadata to validate.
+        verify_integrity: Whether to verify a declared store-wide hash.
+        require_integrity: Whether the store must declare integrity.
+        max_array_bytes: Greatest logical array size to hash, or ``None`` for
+            no limit.
+
+    Returns:
+        Store-wide integrity issues.
+    """
+    issues = []
+    try:
+        oversized = _oversized_arrays(
+            _root_arrays(store._refresh_root()), max_array_bytes
+        )
+        if (
+            verify_integrity
+            and store.integrity.get("metadata_sha512") is not None
+        ):
+            issues.extend(oversized)
+        issue = _integrity_issue(
+            path="/",
+            integrity=store.integrity,
+            calculators={"metadata_sha512": store.calculate_metadata_sha512},
+            verify=verify_integrity,
+            require_integrity=require_integrity,
+            unverified=(
+                frozenset({"metadata_sha512"}) if oversized else frozenset()
+            ),
+        )
+    except _READ_ERRORS as exc:
+        message = f"could not verify integrity: {_issue_message(exc)}"
+        return [*issues, ValidationIssue("/", message)]
+    return issues if issue is None else [*issues, issue]
+
+
+def _root_arrays(root: Group) -> Iterator[tuple[str, Array[Any]]]:
+    """List the arrays that the store-wide metadata hash covers.
+
+    Arrays inside recordings and collections are covered by their own hashes
+    and are omitted.
+
+    Args:
+        root: Root store group.
+
+    Yields:
+        Logical path and array of each array.
+    """
+    for name, member in sorted(members(root)):
+        if isinstance(member, Array):
+            yield name, member
+        elif name in {"recordings", "collections"}:
+            # Only the immediate arrays of these containers are root content.
+            for child, array in sorted(members(member)):
+                if isinstance(array, Array):
+                    yield f"{name}/{child}", array
+        else:
+            for child, descendant in sorted(members(member, max_depth=None)):
+                if isinstance(descendant, Array):
+                    yield f"{name}/{child}", descendant
+
+
 def validate_sigmf_schema(metadata: JSONObject) -> None:
     """Check standard SigMF metadata against the SigMF core schema.
 
@@ -1023,19 +1419,58 @@ def validate_sigmf_schema(metadata: JSONObject) -> None:
 
 def validate_store(
     store_or_path: SigMFZarrStore | str | PathLike[str],
+    *,
+    verify_integrity: bool = True,
+    require_integrity: bool = False,
+    max_array_bytes: int | None = None,
 ) -> ValidationReport:
-    """Inspect a store and report problems in deterministic path order.
+    """Validate the complete logical structure and optional integrity hashes.
 
-    This operation raises `ValueError` if the root is not a SigMF-Zarr store.
+    Validation also checks shared recording metadata against the SigMF core
+    schema and collection metadata against the SigMF collection schema. Before
+    reading a local store, validation walks it without following links and
+    reports every symbolic link, every entry that is neither a regular file nor
+    a directory, such as a FIFO or device, and every directory that cannot be
+    listed. If it finds any, it reads no content and reports only those
+    entries. A store opened through an fsspec local file system, as in
+    `local:///data/a.zarr`, is a local store. Validation also reports
+    consolidated metadata, names with control characters or lone surrogates,
+    structured array dtypes, and keys under `recordings/` or `collections/`
+    that belong to no node.
 
     This operation raises `OSError` if the root store cannot be read.
 
     Args:
-        store_or_path: An open store, a local path, or a store URL.
+        store_or_path: Open store, local path, or URL with an explicit scheme.
+        verify_integrity: Whether to verify each hash that is present,
+            including `core:sha512`. Each declared hash is checked separately,
+            so an absent hash does not fail this check. Each sample array is
+            read once per hash.
+        require_integrity: Whether every resource must declare integrity.
+        max_array_bytes: Greatest size, in bytes, of an array or of one decoded
+            chunk or shard to read. A declared hash that covers a larger array,
+            or an array with a larger chunk or shard, is not verified, and each
+            such array is reported as an issue. Variable-length strings and
+            objects count 16 bytes per element. The limit also bounds the
+            per-item metadata entries that are checked: entries in a larger
+            chunk are not read, and checking stops once the decoded entries
+            exceed the limit. Each case is reported as an issue. ``None`` reads
+            every array and entry.
 
     Returns:
-        Issues found while checking the store.
+        Complete validation report. Structural failures, including read
+        failures, are reported rather than raised after the root store has
+        opened successfully.
+
+    Raises:
+        ValueError: If the root is not a SigMF-Zarr store, or `max_array_bytes`
+            is not a positive integer.
     """
+    # Untyped callers can pass any value.
+    if max_array_bytes is not None and (
+        type(max_array_bytes) is not int or max_array_bytes <= 0
+    ):
+        raise ValueError("max_array_bytes must be a positive integer")
     backend = (
         store_or_path._group.store_path
         if isinstance(store_or_path, SigMFZarrStore)
@@ -1131,6 +1566,9 @@ def validate_store(
         recording_issues, recording_indexes = _recording_issues(
             store,
             recording_name,
+            verify_integrity=verify_integrity,
+            require_integrity=require_integrity,
+            max_array_bytes=max_array_bytes,
         )
         issues.extend(recording_issues)
         indexes_checked += recording_indexes
@@ -1142,6 +1580,9 @@ def validate_store(
                 store,
                 collection_name,
                 recording_names=available_recordings,
+                verify_integrity=verify_integrity,
+                require_integrity=require_integrity,
+                max_array_bytes=max_array_bytes,
             )
         )
 
@@ -1152,6 +1593,16 @@ def validate_store(
     index_issues, store_indexes = _store_index_issues(store)
     issues.extend(index_issues)
     indexes_checked += store_indexes
+
+    if verify_integrity or require_integrity:
+        issues.extend(
+            _store_integrity_issues(
+                store,
+                verify_integrity=verify_integrity,
+                require_integrity=require_integrity,
+                max_array_bytes=max_array_bytes,
+            )
+        )
 
     return ValidationReport(
         # Stable ordering makes text output and automated comparisons
