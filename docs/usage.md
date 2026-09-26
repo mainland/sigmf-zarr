@@ -794,6 +794,10 @@ Export checks the prepared metadata against the SigMF schema before writing any
 output and raises `ValueError` if it does not conform. For example, captures
 and annotations must be ordered by `core:sample_start`.
 
+Standard SigMF export supports only `time`, `iq`, and `channel` sample axes.
+Export rejects other axes, including when `force=True` or
+`allow_lossy=True`. Select a compatible signal layout before export.
+
 Export rejects indexes, extension groups or arrays, and nonempty per-channel
 metadata because they have no selected interchange representation. Pass
 `allow_lossy=True` to omit them with a warning. `force=True` and `--force`

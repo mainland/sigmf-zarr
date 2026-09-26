@@ -27,6 +27,7 @@ from sigmf_zarr.json import (
     json_object_list,
     json_value,
 )
+from sigmf_zarr.sigmf import coerce_samples_for_sigmf
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 from tests.testdata import (
     TEST_FLOAT32_DATA,
@@ -2260,6 +2261,14 @@ def test_integer_complex_export_rejects_unrepresentable_values(
         sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "output")
     assert not (tmp_path / "output.sigmf-data").exists()
     assert not (tmp_path / "output.sigmf-meta").exists()
+
+
+def test_sigmf_axes_cannot_name_an_unrepresented_dimension() -> None:
+    """Reject a feature dimension that standard SigMF cannot encode."""
+    with pytest.raises(ValueError, match="cannot represent sample axes"):
+        coerce_samples_for_sigmf(
+            np.ones((2, 8)), sample_axes=("feature", "time")
+        )
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])

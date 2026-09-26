@@ -171,11 +171,13 @@ complete.
   sample coordinates based on `core:offset`.
 - Export explicitly selected batch items with resolved capture scopes,
   independent timestamps, and per-item dataset hashes.
-- Reject unsupported input metadata before destination creation.
+- Reject unsupported input metadata before destination creation. Reject sample
+  axes that standard SigMF cannot represent.
 - Require explicit permission, and warn, before omitting native indexes,
   extension arrays, or channel metadata during standard export.
 - Check exported metadata against the SigMF schema before writing output.
 - Reject export targets that are empty or end in `.` or `..`.
+- Reject a complex dtype on an `iq` axis in export.
 - Reject export targets that end in `/` or `/.`. Roll back export
   publication after an interrupt, and never delete a directory that appears
   at a target during export.

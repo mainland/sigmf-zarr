@@ -33,6 +33,7 @@ from zarr.core.array import ShardsLike
 from sigmf_zarr._dtype import (
     _complex_from_iq,
     equal_sample_values,
+    has_complex_iq_planes,
     logical_sample_dtype,
 )
 from sigmf_zarr._import_target import open_import_store
@@ -201,6 +202,22 @@ def sigmf_dtype_to_zarr(
     return sample_dtype, ()
 
 
+def _validate_sigmf_sample_axes(sample_axes: tuple[str, ...]) -> None:
+    """Reject sample coordinates with no standard SigMF representation.
+
+    Args:
+        sample_axes: Semantic sample axes.
+
+    Raises:
+        ValueError: If an axis is not time, I/Q, or channel.
+    """
+    unsupported = sorted(set(sample_axes) - {"time", "iq", "channel"})
+    if unsupported:
+        raise ValueError(
+            f"Standard SigMF cannot represent sample axes {unsupported!r}"
+        )
+
+
 def coerce_samples_for_sigmf(
     samples: npt.ArrayLike,
     *,
@@ -216,16 +233,24 @@ def coerce_samples_for_sigmf(
         Array suitable for writing as standard SigMF sample data.
 
     Raises:
-        ValueError: If the axes disagree with the array shape, omit time, or
-            specify an I/Q dimension of a length other than two.
+        ValueError: If the shape or axes have no standard SigMF representation,
+            or an `iq` axis holds complex values.
     """
     array = np.asarray(samples)
     if sample_axes is None:
-        if array.ndim >= 1 and array.shape[-1] == 2:
+        # A trailing length-2 axis of real values holds I/Q pairs. Complex
+        # values are already complex samples.
+        if (
+            array.ndim >= 1
+            and array.shape[-1] == 2
+            and not np.iscomplexobj(array)
+        ):
             return _complex_from_iq(array[..., 0], array[..., 1])
         return array
 
     axes = tuple(sample_axes)
+    _validate_sigmf_sample_axes(axes)
+    _require_real_iq(array.dtype, axes)
     if len(axes) != array.ndim:
         raise ValueError(
             f"sample_axes {axes!r} do not match sample shape {array.shape!r}"
@@ -250,6 +275,27 @@ def coerce_samples_for_sigmf(
     return array
 
 
+def _require_real_iq(dtype: npt.DTypeLike, sample_axes: Sequence[str]) -> None:
+    """Reject complex values in a sample array with an `iq` axis.
+
+    The `iq` axis holds the in-phase and quadrature components as separate real
+    planes. A complex plane has no standard SigMF encoding, and combining two
+    of them would discard their imaginary parts.
+
+    Args:
+        dtype: Sample array dtype.
+        sample_axes: Semantic sample axes.
+
+    Raises:
+        ValueError: If `sample_axes` has an `iq` axis and `dtype` is complex.
+    """
+    if has_complex_iq_planes(dtype, sample_axes):
+        raise ValueError(
+            "A sample array with an 'iq' axis must have a real dtype, not "
+            f"{np.dtype(dtype)}"
+        )
+
+
 def _encode_sigmf_samples(
     samples: npt.ArrayLike,
     *,
@@ -268,8 +314,10 @@ def _encode_sigmf_samples(
 
     Raises:
         ValueError: If integer I/Q values cannot be represented by the declared
-            datatype.
+            datatype, or an `iq` axis holds complex values.
     """
+    _validate_sigmf_sample_axes(sample_axes)
+    _require_real_iq(np.asarray(samples).dtype, sample_axes)
     datatype = global_metadata.get("core:datatype")
     if not isinstance(datatype, str):
         return np.ascontiguousarray(
