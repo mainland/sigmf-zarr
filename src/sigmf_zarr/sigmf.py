@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import warnings
 from collections.abc import Iterator, Sequence
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from os import PathLike
@@ -22,6 +23,7 @@ import jsonschema
 import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
+from sigmf.error import SigMFFileError
 from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import (
     SigMFFile,
@@ -53,6 +55,7 @@ from sigmf_zarr.store import (
     ZarrFormat,
 )
 from sigmf_zarr.store._transaction import (
+    collection_import_transaction,
     recording_import_transaction,
     retained_backup_directory,
 )
@@ -1797,6 +1800,86 @@ def export_sigmf(
     return meta_path
 
 
+def _archive_collection_recording_ids(
+    collection: StandardSigMFCollection,
+    meta_files: list[Path],
+) -> tuple[str, ...]:
+    """Resolve collection identifiers and verify their exact metadata files.
+
+    Args:
+        collection: Parsed standard collection metadata.
+        meta_files: Metadata files extracted from the source archive.
+
+    Returns:
+        Recording identifiers in collection order.
+
+    Raises:
+        SigMFFileError: If a stream is missing or its metadata hash differs.
+        ValueError: If a stream contains unsupported metadata.
+    """
+    by_name = {
+        path.name.removesuffix(".sigmf-meta"): path for path in meta_files
+    }
+    recording_ids: list[str] = []
+    for stream in collection.get_collection_field("core:streams", []):
+        if set(stream) - {"name", "hash"}:
+            raise ValueError("Unsupported metadata in collection core:streams")
+        name = Path(stream["name"]).name
+        if name not in by_name:
+            name = name.removesuffix(".sigmf-meta")
+        if name not in by_name:
+            raise SigMFFileError(f"Collection stream {name!r} is missing")
+        with by_name[name].open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha512").hexdigest()
+        declared = stream.get("hash")
+        if not isinstance(declared, str) or not hmac.compare_digest(
+            declared.lower(), digest
+        ):
+            raise SigMFFileError(
+                f"Collection stream {name!r} metadata hash does not match"
+            )
+        recording_ids.append(name)
+    return tuple(recording_ids)
+
+
+def _validate_archive_contents(
+    root: Path, meta_files: list[Path], collection_files: list[Path]
+) -> None:
+    """Reject archive members that import would otherwise discard.
+
+    Args:
+        root: Extracted archive root.
+        meta_files: Recording metadata files.
+        collection_files: Collection metadata files.
+
+    Raises:
+        ValueError: If the archive has no recordings, multiple collections, or
+            auxiliary files without a supported storage representation.
+    """
+    if not meta_files:
+        raise ValueError("No SigMF recordings in archive")
+    if len(collection_files) > 1:
+        raise ValueError("Multiple SigMF collections in one archive")
+    retained = set(meta_files + collection_files)
+    for path in meta_files:
+        with path.open(encoding="utf-8") as handle:
+            metadata = json_object(json.load(handle), name="SigMF metadata")
+        _validate_import_metadata(metadata)
+        global_info = json_object(metadata.get("global", {}), name="global")
+        dataset = global_info.get("core:dataset")
+        if isinstance(dataset, str):
+            retained.add(path.parent / dataset)
+        else:
+            retained.add(path.with_suffix(".sigmf-data"))
+    extra = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and path not in retained
+    )
+    if extra:
+        raise ValueError(f"Unsupported auxiliary SigMF archive files: {extra}")
+
+
 def import_sigmf_archive(
     store_path: str | PathLike[str],
     archive_source: str | PathLike[str],
@@ -1823,10 +1906,6 @@ def import_sigmf_archive(
 
     Returns:
         Updated SigMF-Zarr store.
-
-    Raises:
-        Exception: If importing the recording fails. The original exception
-            propagates after cleanup.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
@@ -1836,7 +1915,12 @@ def import_sigmf_archive(
             archive.extractall(tmp_path, filter="data")
 
         meta_files = sorted(tmp_path.rglob("*.sigmf-meta"))
+        target_names = tuple(
+            path.name.removesuffix(".sigmf-meta") for path in meta_files
+        )
+        _validate_archive_names(target_names)
         collection_files = sorted(tmp_path.rglob("*.sigmf-collection"))
+        _validate_archive_contents(tmp_path, meta_files, collection_files)
         collection_name: str | None = None
         collection_metadata: JSONObject | None = None
         recording_ids: tuple[str, ...] = ()
@@ -1845,29 +1929,40 @@ def import_sigmf_archive(
             with collection_file.open("r", encoding="utf-8") as handle:
                 metadata = cast(dict[str, object], json.load(handle))
             collection_obj = StandardSigMFCollection(
-                metadata=metadata,
+                metadata=deepcopy(metadata),
                 base_path=collection_file.parent,
+                skip_checksums=True,
             )
-            collection_info = cast(
-                JSONObject, collection_obj.get_collection_info()
+            collection_info = json_object(
+                metadata.get("collection"), name="collection"
             )
-            recording_ids = tuple(
-                Path(stream_name).stem.replace(".sigmf", "")
-                for stream_name in collection_obj.get_stream_names()
+            recording_ids = _archive_collection_recording_ids(
+                collection_obj, meta_files
             )
             collection_metadata = dict(collection_info)
             collection_metadata.pop("core:streams", None)
-            collection_name = collection_file.stem.replace(".sigmf", "")
+            collection_name = collection_file.name.removesuffix(
+                ".sigmf-collection"
+            )
 
         store = SigMFZarrStore(
             store_path,
             overwrite=overwrite_store,
             zarr_format=zarr_format,
         )
-        imported_names: list[str] = []
-        try:
+        with ExitStack() as rollback:
+            for name in target_names:
+                rollback.enter_context(
+                    recording_import_transaction(
+                        store, name, overwrite=overwrite_recordings
+                    )
+                )
+            if collection_name is not None:
+                rollback.enter_context(
+                    collection_import_transaction(store, collection_name)
+                )
             for meta_file in meta_files:
-                recording = import_sigmf(
+                import_sigmf(
                     store_path,
                     meta_file,
                     overwrite_store=False,
@@ -1876,7 +1971,6 @@ def import_sigmf_archive(
                     sample_compressor=sample_compressor,
                     zarr_format=zarr_format,
                 )
-                imported_names.append(recording.name)
 
             if collection_name is not None:
                 collection = store.collections.create(
@@ -1887,14 +1981,24 @@ def import_sigmf_archive(
                 )
                 collection.update_integrity()
             store._update_metadata_integrity_when_complete()
-        except Exception:
-            # Remove only recordings created by this archive operation.
-            for imported_name in reversed(imported_names):
-                if imported_name in store.recordings:
-                    store.recordings.remove(imported_name)
-            raise
 
     return store
+
+
+def _validate_archive_names(names: tuple[str, ...]) -> None:
+    """Require unique, flat archive filenames without path normalization.
+
+    Args:
+        names: Recording identifiers or a collection identifier.
+
+    Raises:
+        ValueError: If names collide or contain path components.
+    """
+    if len(set(names)) != len(names):
+        raise ValueError("Archive names must be unique")
+    for name in names:
+        if not name or Path(name).name != name or name in {".", ".."}:
+            raise ValueError("Archive names must be single path components")
 
 
 def export_sigmf_archive(
