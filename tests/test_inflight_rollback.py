@@ -5,6 +5,7 @@ import signal
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -212,6 +213,130 @@ def test_interrupted_creation_waits_for_running_operation(
     assert racing.completed_after_failure > 0
     assert sync(_read_all(backend)) == before
     assert validate_store(store).valid
+
+
+@pytest.mark.parametrize(
+    "name", [".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"]
+)
+def test_zarr_metadata_names_are_rejected_before_writing(
+    store: SigMFZarrStore, name: str
+) -> None:
+    """A Zarr metadata document name is never a resource or array name.
+
+    In either Zarr format, such a name can address the parent's own metadata
+    document, so it is rejected before any write.
+
+    Args:
+        store: Hashed example store.
+        name: Reserved Zarr metadata document name.
+    """
+    recording = store.recordings["rec"]
+    backend = store._group.store
+    before = sync(_read_all(backend))
+    operations: list[Callable[[], object]] = [
+        lambda: store.recordings.create(name, sample_shape=(4,)),
+        lambda: store.recordings.create(
+            name, overwrite=True, sample_shape=(4,)
+        ),
+        lambda: store.collections.create(name, overwrite=True),
+        lambda: store.recordings.open(name),
+        lambda: store.collections.open(name),
+    ]
+    for array_name in (name, f"group/{name}", f"{name}/values"):
+        operations += [
+            partial(
+                store.add_index,
+                array_name,
+                np.zeros(4, np.int8),
+                overwrite=True,
+            ),
+            partial(
+                recording.add_index,
+                array_name,
+                [1, 2, 3],
+                axis="item",
+                field="test:q",
+            ),
+            partial(
+                recording.add_split,
+                array_name,
+                [0, 1, 0],
+                labels=["train", "test"],
+            ),
+            partial(
+                recording.add_extension_array,
+                array_name,
+                np.zeros(3),
+                overwrite=True,
+            ),
+            partial(store.index, array_name),
+            partial(recording.index, array_name),
+            partial(recording.split, array_name),
+        ]
+    for operation in operations:
+        with pytest.raises(ValueError, match="reserved for Zarr metadata"):
+            operation()
+    assert name not in store.recordings
+    assert sync(_read_all(backend)) == before
+    assert validate_store(store, require_integrity=True).valid
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_names_below_arrays_are_rejected_before_writing(
+    store: SigMFZarrStore, overwrite: bool
+) -> None:
+    """A name below an existing array must not touch that array's chunks.
+
+    Zarr format 3 stores the chunks of array `ids` under `ids/c/`, so a failed
+    creation of `ids/c` must not delete that prefix during rollback.
+
+    Args:
+        store: Hashed example store.
+        overwrite: Whether the rejected call requests replacement.
+    """
+    recording = store.recordings["rec"]
+    store.add_index("ids", np.arange(1, 6))
+    recording.add_extension_array("ext", np.arange(1, 6))
+    store.update_integrity()
+    backend = store._group.store
+    before = sync(_read_all(backend))
+    operations: list[Callable[[], object]] = []
+    for suffix in ("c", "c/0", "0"):
+        operations += [
+            partial(
+                store.add_index,
+                f"ids/{suffix}",
+                np.zeros(4, np.int8),
+                overwrite=overwrite,
+            ),
+            partial(
+                recording.add_index,
+                f"quality/{suffix}",
+                [1, 2, 3],
+                axis="item",
+                field="test:q",
+                overwrite=overwrite,
+            ),
+            partial(
+                recording.add_split,
+                f"quality/{suffix}",
+                [0, 1, 0],
+                labels=["train", "test"],
+                overwrite=overwrite,
+            ),
+            partial(
+                recording.add_extension_array,
+                f"ext/{suffix}",
+                np.zeros(3),
+                overwrite=overwrite,
+            ),
+        ]
+    for operation in operations:
+        with pytest.raises(ValueError, match="below the existing array"):
+            operation()
+    assert sync(_read_all(backend)) == before
+    np.testing.assert_array_equal(store.index("ids")[:], np.arange(1, 6))
+    assert validate_store(store, require_integrity=True).valid
 
 
 def _add_resizable_recordings(store: SigMFZarrStore) -> None:

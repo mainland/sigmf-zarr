@@ -634,6 +634,10 @@ def _rejected_calls(
             ),
         ),
         (
+            "split",
+            lambda: batch.add_split("quality", [0, 1], labels=["a", "b"]),
+        ),
+        (
             "compressor",
             lambda: recording.add_extension_array(
                 "table", [1, 2], overwrite=True, compressor=cast(Any, "zstd")
