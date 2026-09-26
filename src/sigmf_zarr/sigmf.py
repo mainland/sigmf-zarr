@@ -32,6 +32,7 @@ from sigmf_zarr.json import (
     json_object_list,
 )
 from sigmf_zarr.store import (
+    SigMFCollection,
     SigMFRecording,
     SigMFZarrStore,
     ZarrFormat,
@@ -328,8 +329,59 @@ def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
     return stripped
 
 
+def _export_target(path: str | PathLike[str]) -> Path:
+    """Require an export target to name a file.
+
+    Args:
+        path: User-provided target path or stem.
+
+    Returns:
+        Target as a path.
+
+    Raises:
+        ValueError: If `path` is empty, ends with a path separator, or its
+            final component is `.` or `..`.
+    """
+    # Path() drops a trailing separator and a final "." component, so inspect
+    # the path as written.
+    final = os.fspath(path)
+    for separator in (os.sep, os.altsep):
+        if separator:
+            final = final.rpartition(separator)[2]
+    if final in {"", ".", ".."}:
+        raise ValueError(
+            f"Export target {os.fspath(path)!r} must name a file, not a "
+            "directory"
+        )
+    return Path(path)
+
+
+def archive_path(path: str | PathLike[str]) -> Path:
+    """Normalize a target path to the standard `.sigmf` suffix.
+
+    This operation raises `ValueError` if `path` is empty, ends with a path
+    separator, or its final component is `.` or `..`.
+
+    Args:
+        path: User-provided archive target path or stem. A stem may contain
+            dots, which are retained.
+
+    Returns:
+        Path ending with `.sigmf`.
+    """
+    target = _export_target(path)
+    return (
+        target
+        if target.suffix == ".sigmf"
+        else target.with_name(f"{target.name}.sigmf")
+    )
+
+
 def _metadata_path(path: str | PathLike[str]) -> Path:
     """Normalize a recording target to its `.sigmf-meta` path.
+
+    This operation raises `ValueError` if `path` is empty, ends with a path
+    separator, or its final component is `.` or `..`.
 
     Args:
         path: `.sigmf-meta` path, `.sigmf-data` path, or path stem. A stem may
@@ -338,7 +390,7 @@ def _metadata_path(path: str | PathLike[str]) -> Path:
     Returns:
         Path ending with `.sigmf-meta`.
     """
-    target = Path(path)
+    target = _export_target(path)
     if target.suffix == ".sigmf-meta":
         return target
     if target.suffix == ".sigmf-data":
@@ -1033,11 +1085,142 @@ def import_sigmf_archive(
     return store
 
 
+# File suffixes that name SigMF files, which a directory must not use.
+_SIGMF_FILE_SUFFIXES = (".sigmf-meta", ".sigmf-data", ".sigmf-collection")
+
+
+def export_sigmf_archive(
+    store: SigMFZarrStore,
+    archive_target: str | PathLike[str],
+    *,
+    recording_names: list[str] | tuple[str, ...] | None = None,
+    collection_name: str | None = None,
+    overwrite: bool = False,
+    pretty: bool = True,
+    force: bool = False,
+) -> Path:
+    """Export recordings from a SigMF-Zarr store to a standard archive.
+
+    Args:
+        store: Source SigMF-Zarr store.
+        archive_target: Target `.sigmf` archive path.
+        recording_names: Optional recording names to export. When omitted, all
+            recordings are exported.
+        collection_name: Optional collection to include in the archive.
+        overwrite: Whether to replace an existing archive.
+        pretty: Whether to pretty-print metadata JSON.
+        force: Whether to export recordings even when sample-indexed metadata
+            appears stale.
+
+    Returns:
+        Written archive path.
+
+    Raises:
+        ValueError: If the target exists, no recordings are selected, or the
+            selected collection references recordings outside the export set.
+    """
+    target = archive_path(archive_target)
+    if target.exists() and not overwrite:
+        raise ValueError(
+            "Target SigMF archive already exists. Pass overwrite=True to "
+            "replace it"
+        )
+
+    selected_recordings = tuple(
+        recording_names
+        if recording_names is not None
+        else store.list_recordings()
+    )
+    if not selected_recordings:
+        raise ValueError("No recordings selected for export")
+
+    collection: SigMFCollection | None = None
+    if collection_name is not None:
+        collection = store.collections.open(collection_name)
+        if collection.integrity and not integrity_is_supported(
+            collection.integrity
+        ):
+            raise ValueError(
+                "Collection uses an unsupported internal integrity "
+                "algorithm or version"
+            )
+        if (
+            collection.metadata_sha512 is not None
+            and collection.metadata_sha512
+            != collection.calculate_metadata_sha512()
+        ):
+            raise ValueError(
+                "Collection internal metadata SHA-512 does not match current "
+                "metadata"
+            )
+        missing = sorted(
+            set(collection.recording_ids) - set(selected_recordings)
+        )
+        if missing:
+            raise ValueError(
+                "Selected collection references recordings not "
+                f"included in the archive export: {missing}"
+            )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    root_name = target.stem
+    if root_name.endswith(_SIGMF_FILE_SUFFIXES):
+        root_name += "-archive"
+    # Place the temporary archive beside the target so the final rename stays
+    # on one filesystem and is atomic where the platform supports it.
+    with tempfile.TemporaryDirectory(
+        dir=target.parent,
+        prefix=".sigmf-zarr-archive-",
+    ) as tmpdir:
+        tmp_path = Path(tmpdir)
+        archive_root = tmp_path / root_name
+        archive_root.mkdir()
+        temporary_target = tmp_path / target.name
+
+        metafiles: list[str] = []
+        for recording_name in selected_recordings:
+            exported_meta = export_sigmf(
+                store,
+                recording_name,
+                archive_root / recording_name,
+                overwrite=True,
+                pretty=pretty,
+                force=force,
+            )
+            metafiles.append(exported_meta.name)
+
+        if collection is not None:
+            metadata = {
+                StandardSigMFCollection.COLLECTION_KEY: dict(
+                    collection.metadata
+                )
+            }
+            collection_obj = StandardSigMFCollection(
+                metafiles=metafiles,
+                metadata=metadata,
+                base_path=archive_root,
+                skip_checksums=False,
+            )
+            collection_obj.tofile(
+                archive_root / collection.name,
+                pretty=pretty,
+                overwrite=True,
+            )
+
+        with tarfile.open(temporary_target, mode="w") as archive:
+            archive.add(archive_root, arcname=root_name)
+        temporary_target.replace(target)
+
+    return target
+
+
 __all__ = [
+    "archive_path",
     "calculate_sha512",
     "coerce_samples_for_sigmf",
     "coerce_sigmf_samples",
     "export_sigmf",
+    "export_sigmf_archive",
     "import_sigmf",
     "import_sigmf_archive",
     "sigmf_dtype_to_zarr",

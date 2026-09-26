@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from sigmf_zarr import SigMFZarrStore, export_sigmf
+from sigmf_zarr import SigMFZarrStore, export_sigmf, export_sigmf_archive
 
 
 @pytest.fixture
@@ -62,3 +62,51 @@ def test_export_retains_dots_in_target_stems(
     assert (tmp_path / "out" / "c.v2.sigmf-data").is_file()
     data_target = export_sigmf(store, "a", tmp_path / "out" / "a.sigmf-data")
     assert data_target == tmp_path / "out" / "a.sigmf-meta"
+
+
+def test_archive_retains_dots_in_target_stem(
+    store: SigMFZarrStore, tmp_path: Path
+) -> None:
+    """An archive target stem keeps its dots.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+    """
+    archive = export_sigmf_archive(
+        store, tmp_path / "bundle.2026-10-06", recording_names=["a"]
+    )
+    assert archive == tmp_path / "bundle.2026-10-06.sigmf"
+    assert archive.is_file()
+
+
+@pytest.mark.parametrize(
+    "target", ["", ".", "..", "out/..", "out/.", "out/", "./.", "out//"]
+)
+def test_export_rejects_targets_without_a_file_name(
+    store: SigMFZarrStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """An empty or dot target does not name an output file.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        target: Target without a file name.
+    """
+    work = tmp_path / "work"
+    (work / "out").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    with pytest.raises(ValueError, match="must name a file"):
+        export_sigmf(store, "a", target)
+    with pytest.raises(ValueError, match="must name a file"):
+        export_sigmf_archive(store, target)
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "store.zarr",
+        "work",
+    ]
+    assert [path.name for path in work.iterdir()] == ["out"]
+    assert list((work / "out").iterdir()) == []
