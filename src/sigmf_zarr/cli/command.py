@@ -27,6 +27,27 @@ def package_version() -> str:
     return __version__
 
 
+def positive_int(value: str) -> int:
+    """Parse a positive integer for ``argparse``.
+
+    Args:
+        value: Command-line value.
+
+    Returns:
+        Parsed positive integer.
+
+    Raises:
+        argparse.ArgumentTypeError: If the value is not a positive integer.
+    """
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
 class CommandParser(argparse.ArgumentParser):
     """Argument parser whose errors name the program, not the subcommand.
 
@@ -489,4 +510,5 @@ __all__ = [
     "error_message",
     "format_escaped_warning",
     "package_version",
+    "positive_int",
 ]
