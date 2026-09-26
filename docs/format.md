@@ -35,6 +35,23 @@ These groups have distinct roles:
   recordings.
 - The `indexes/` group contains optional store-wide index arrays.
 
+The `recordings/` and `collections/` groups must contain only groups.
+Validation reports an array in either group.
+
+A key below `recordings/<name>/` or `collections/<name>/` belongs to a resource
+only when `<name>` has Zarr group metadata. An interrupted removal on a backend
+without a directory rename can delete that metadata and leave other keys. Zarr
+omits such a name from group listings. When the store can list its keys,
+validation reports each name under either group that has keys but no node
+metadata.
+
+A store in a local directory must contain only regular files and directories
+below its root. Zarr follows a symbolic link, so a write through the store
+could modify or delete files outside it, and a read of a FIFO or device could
+block or exhaust memory. Validation lists the store without following links
+and reports each symbolic link, each other non-regular entry, and each
+directory that it cannot list. If it finds one, it reads no store content.
+
 A store must not contain consolidated metadata. In Zarr format 2, consolidated
 metadata is a `.zmetadata` document. In Zarr format 3, it is the
 `consolidated_metadata` field of a group's `zarr.json`. It copies the metadata
@@ -42,10 +59,10 @@ of a group's descendants, and Zarr readers use the copy in place of the node
 metadata documents. A copy that differs from those documents would show other
 readers content that the integrity hashes do not cover, and writes made through
 the node documents would not be visible through it. SigMF-Zarr readers ignore
-consolidated metadata at every level of the hierarchy. SigMF-Zarr writers do
-not create or update consolidated metadata. When a writer rewrites the
-`zarr.json` of a Zarr format 3 group, the new document has no
-`consolidated_metadata` field.
+consolidated metadata at every level of the hierarchy, and validation reports
+each group that has it. SigMF-Zarr writers do not create or update consolidated
+metadata. When a writer rewrites the `zarr.json` of a Zarr format 3 group, the
+new document has no `consolidated_metadata` field.
 
 Recording and collection identifiers must be nonempty names of immediate child
 groups. Identifiers must not be `.` or `..`, contain `/` or `\`, or contain a
@@ -55,9 +72,9 @@ Recording and collection identifiers, and every `/`-separated segment of an
 index or extension-array name, must be Unicode text without control characters
 or lone surrogates. These are the code points in Unicode categories `Cc` and
 `Cs`. A lone surrogate has no UTF-8 encoding. Python uses one to represent a
-file-name byte that is not valid UTF-8. A control character, such as a line feed
-or an escape, can forge terminal output when a name is printed. Writers reject
-such names.
+file-name byte that is not valid UTF-8. A control character, such as a line
+feed or an escape, can forge terminal output when a name is printed. Writers
+reject such names. Validation reports such a name for any node below the root.
 
 Names compare by Unicode code point without normalization. Canonically
 equivalent names in different normalization forms identify distinct resources.
@@ -67,7 +84,8 @@ and `zarr.json` are reserved in both Zarr formats. A recording or collection
 identifier must not be a reserved name. No `/`-separated segment of an index or
 extension-array name may be a reserved name. In each Zarr format, a child with
 such a name either replaces its parent's metadata document or is omitted from
-group listings.
+group listings. Validation reports a recording or collection with a reserved
+name.
 
 ### Physical Zarr format
 
@@ -136,7 +154,9 @@ core schema for every field that they contain. In particular, `core:datatype`,
 `core:version`, `core:sample_rate`, `core:sha512`, `core:sample_start`, and
 `core:sample_count` must have the types and forms that the schema defines, and
 captures and annotations must be sorted by `core:sample_start`. A recording may
-omit `core:datatype` until export.
+omit `core:datatype` until export. `validate_store()` checks the shared
+recording metadata against the schema of the installed sigmf package, but not
+per-item metadata.
 
 SigMF-Zarr-specific recording metadata is represented as a SigMF extension in
 the recording `global` object. A recording must declare exactly one
@@ -167,7 +187,8 @@ The extension defines these `global` fields. Every field is required:
   format 2, where the array dtype carries a byte order, the `samples` array
   dtype must equal this value. Writers convert big-endian sample values to
   little-endian byte order, so one source records the same dtype and metadata
-  hashes in both Zarr formats.
+  hashes in both Zarr formats. `validate_store()` reports a dtype of another
+  kind, a big-endian value, and a non-canonical spelling.
 
 `sigmf-zarr:sample-shape`
 : Shape of one logical sample tensor. For an unbatched recording, this is the
@@ -223,11 +244,11 @@ imaginary part. Each element then holds the I/Q pair that an `iq` axis would
 otherwise hold, so a single channel uses `(time)` and multiple channels use
 `(channel, time)`. A recording with a complex sample dtype must not declare an
 `iq` axis, which would give a second place for the I and Q components. Writers
-reject the combination at creation, and readers reject it when the recording
-opens. Export writes these values as the same interleaved byte stream, so `<c8`
-samples with `core:datatype` `cf32_le` export as interleaved 32-bit I/Q
-components. Standard SigMF import always produces the real-valued `iq` axis
-representation.
+reject the combination at creation, readers reject it when the recording opens,
+and `validate_store()` reports it. Export writes these values as the same
+interleaved byte stream, so `<c8` samples with `core:datatype` `cf32_le` export
+as interleaved 32-bit I/Q components. Standard SigMF import always produces the
+real-valued `iq` axis representation.
 
 For floating-point complex data, `cf32_*` maps to a real-valued Zarr array with
 32-bit components and `cf64_*` maps to one with 64-bit components. Import and
@@ -595,7 +616,7 @@ not on the NumPy release, host byte order, or stored byte order:
 No array in a store may have a structured or void dtype, which is NumPy kind
 `V`. The `dtype` descriptor does not describe field names, field dtypes, or
 field offsets, so a hash could not detect a change to them. Writers reject such
-arrays.
+arrays, and `validate_store()` reports them.
 
 A zero-dimensional array has one slab containing its value with the array's
 declared dtype. For example, a zero-dimensional `|S3` array holding `ab`
@@ -718,10 +739,18 @@ two required attributes and may have the optional `integrity` attribute:
 - The `recording_ids` attribute is a list of recording names that the collection
   references.
 
-Each recording identifier must name a recording in the store. The Python API
-rejects creating a collection that references a missing recording and rejects
-removing a recording that a collection references. Readers should tolerate
-dangling references written by other tools.
+The `metadata` object must satisfy the SigMF collection schema for every field
+that it contains. Export supplies `core:version` when it is absent and derives
+`core:streams` from `recording_ids`, so the object may omit both.
+`validate_store()` checks the object, except `core:streams`, against the
+collection schema of the installed sigmf package.
+
+Each recording identifier must name a recording in the store and must appear at
+most once in `recording_ids`. Writers reject a repeated identifier, and
+`validate_store()` reports one. The Python API rejects creating a collection
+that references a missing recording and rejects removing a recording that a
+collection references. Readers should tolerate dangling references written by
+other tools, and `validate_store()` reports them.
 
 Collections are useful for representing relationships among recordings without
 moving or duplicating sample arrays.

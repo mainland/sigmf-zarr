@@ -51,6 +51,7 @@ from sigmf_zarr.integrity import (
     INTEGRITY_ATTR,
     INTEGRITY_VERSION,
     METADATA_DOMAIN,
+    _is_sha512_digest,
     calculate_array_sha512,
     calculate_group_metadata_sha512,
     calculate_payload_sha512,
@@ -237,6 +238,24 @@ def _is_channel_group_name(name: str, count: int) -> bool:
         and (name == "0" or not name.startswith("0"))
         and int(name) < count
     )
+
+
+def _check_sha512_digest(value: object) -> None:
+    """Require `core:sha512` to be exactly 128 hexadecimal digits.
+
+    The SigMF schema pattern has no end anchor, so it accepts trailing text.
+
+    Args:
+        value: Proposed `core:sha512` value.
+
+    Raises:
+        ValueError: If `value` is a string that is not exactly 128 hexadecimal
+            digits. Other types are left to the schema.
+    """
+    if isinstance(value, str) and not _is_sha512_digest(value):
+        raise ValueError(
+            f"{SHA512_KEY!r} must be exactly 128 hexadecimal digits"
+        )
 
 
 class SigMFRecording:
