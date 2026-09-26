@@ -785,6 +785,18 @@ class SigMFZarrStore:
         self._refresh_root().attrs[INTEGRITY_ATTR] = integrity
         return self.integrity
 
+    def _update_metadata_integrity_when_complete(self) -> None:
+        """Update the store-wide hash when every input is hashable.
+
+        Importers call this after hashing the resource they wrote. Another
+        resource without hashes, or an invalid store-wide index, leaves the
+        store-wide hash absent instead of failing the import.
+        """
+        try:
+            self.update_metadata_integrity()
+        except ValueError:
+            self._invalidate_metadata_integrity()
+
     def verify_metadata_integrity(self) -> bool:
         """Verify the store-wide hash without rereading child content.
 

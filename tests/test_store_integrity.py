@@ -386,6 +386,27 @@ def test_mutation_through_stale_handle_removes_store_hash(
     assert SigMFZarrStore.open(path).metadata_sha512 is None
 
 
+def test_store_hash_updates_only_when_complete(tmp_path: Path) -> None:
+    """Conditional updates leave the store hash absent when incomplete.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """  # pydoclint noqa: DOC501, DOC503
+    store = example_store(tmp_path / "store.zarr")
+    store.update_integrity()
+    store.recordings.create("unhashed", sample_shape=(2,))
+    store._update_metadata_integrity_when_complete()
+    assert store.metadata_sha512 is None
+    store.update_integrity()
+    # An exception inside the mutation leaves the store index invalid.
+    with pytest.raises(RuntimeError), store.mutate_index("ids"):
+        raise RuntimeError
+    with pytest.raises(ValueError, match="invalid"):
+        store.update_metadata_integrity()
+    store._update_metadata_integrity_when_complete()
+    assert store.metadata_sha512 is None
+
+
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_boolean_integrity_uses_logical_values(
     tmp_path: Path, zarr_format: ZarrFormat
