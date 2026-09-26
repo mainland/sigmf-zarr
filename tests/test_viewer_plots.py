@@ -17,8 +17,49 @@ from sigmf_zarr.viewer.data import SampleWindow
 from sigmf_zarr.viewer.plots import (
     constellation,
     spectrogram,
+    spectrum,
+    waveform,
 )
 from sigmf_zarr.viewer.windows import WindowFunction
+
+
+@pytest.mark.parametrize(
+    "sample_rate", [None, 8000, 0, -1, True, float("nan")]
+)
+def test_time_and_frequency_units(sample_rate: Any) -> None:
+    """Time and frequency views should use the same explicit sample rate.
+
+    Args:
+        sample_rate: Valid, absent, or invalid metadata sample rate.
+    """
+    samples = np.exp(2j * np.pi * np.arange(32) / 8)
+    window = SampleWindow(
+        "rec",
+        None,
+        1024,
+        {},
+        samples,
+        {"global": {"core:sample_rate": sample_rate}},
+        {},
+    )
+    physical = sample_rate == 8000
+    rate = 8000 if physical else 1
+    figure = Figure()
+    waveform(figure, window)
+    axes = figure.axes[0]
+    np.testing.assert_allclose(
+        np.asarray(axes.lines[0].get_xdata()), 1024 + np.arange(32)
+    )
+    assert axes.get_xlabel() == "Sample index"
+    figure.clear()
+    spectrum(figure, window)
+    axes = figure.axes[0]
+    line = axes.lines[0]
+    xdata = np.asarray(line.get_xdata())
+    assert xdata[np.argmax(line.get_ydata())] == rate / 8
+    assert axes.get_xlabel() == (
+        "Frequency offset (Hz)" if physical else "Frequency (cycles/sample)"
+    )
 
 
 def test_iq_square_and_equal_units() -> None:

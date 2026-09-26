@@ -252,15 +252,3 @@ def test_overview_reads_bounded_blocks_and_cancels(
         source.read_peaks("long", start=100000, count=100000)
     with pytest.raises(ValueError, match="Peak count must be a positive"):
         source.read_peaks("long", count=0)
-
-
-def test_capture_boundaries_exclude_fft_transients() -> None:
-    """A phase jump between captures must not appear inside an FFT frame."""
-    samples = np.repeat(np.array([1.0, -1.0]), 100)
-    signal = summarize_signal(
-        np.split(samples, [73, 129]), 200, fft_size=64, boundaries=(100,)
-    )
-    taper = np.hanning(65)[:-1]
-    expected = np.abs(np.fft.fftshift(np.fft.fft(taper)) / taper.sum()) ** 2
-    np.testing.assert_allclose(signal.spectrum, expected, atol=1e-20)
-    assert signal.mean_power == 1

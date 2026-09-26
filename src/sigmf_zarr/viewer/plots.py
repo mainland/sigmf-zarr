@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
 
-from sigmf_zarr.viewer.data import SampleWindow
+from sigmf_zarr.viewer.data import OverviewWindow, SampleWindow
 from sigmf_zarr.viewer.overview import summarize_signal
 from sigmf_zarr.viewer.presentation import (
     PlotOptions,
@@ -376,3 +377,198 @@ def spectrogram(
         ),
     )
     decorate(axes, window, len(samples), options, frequency_axis=True)
+
+
+@shared_layouts()
+def overview_waveform(
+    figure: Figure,
+    window: OverviewWindow,
+    *,
+    options: PlotOptions | None = None,
+) -> None:
+    """Draw component extrema covering every sample in a reduced interval.
+
+    Args:
+        figure: Figure cleared by its owner.
+        window: Reduced interval and metadata.
+        options: Sample-axis and region visibility settings.
+    """
+    options = options or PlotOptions()
+    signal, context = window.signal, window.context
+    edges = context.start + signal.edges
+    axes = figure.subplots()
+    for segment in segments(context, signal.count):
+        # A reduced bin cannot be split back into its source samples. Omit bins
+        # straddling captures instead of attributing their extrema to one side.
+        indexes = np.flatnonzero(
+            (edges[:-1] >= segment.start) & (edges[1:] <= segment.stop)
+        )
+        if not len(indexes):
+            continue
+        positions = project(
+            context, edges[np.r_[indexes, indexes[-1] + 1]], segment, options
+        )
+        if not np.isfinite(positions).all():
+            continue
+        for label, lower, upper, color in (
+            (
+                "I" if np.iscomplexobj(signal.minimum) else "Amplitude",
+                signal.minimum.real,
+                signal.maximum.real,
+                "tab:blue",
+            ),
+            ("Q", signal.minimum.imag, signal.maximum.imag, "tab:orange"),
+        ):
+            if label == "Q" and not np.iscomplexobj(signal.minimum):
+                continue
+            axes.fill_between(
+                positions,
+                np.r_[lower[indexes], lower[indexes[-1]]],
+                np.r_[upper[indexes], upper[indexes[-1]]],
+                step="post",
+                alpha=0.5,
+                label=label,
+                color=color,
+            )
+    axes.set(ylabel="Stored amplitude", title="Minimum/maximum envelope")
+    if axes.collections:
+        handles, labels = axes.get_legend_handles_labels()
+        unique = dict(zip(labels, handles, strict=True))
+        axes.legend(unique.values(), unique.keys())
+    decorate(axes, context, signal.count, options)
+
+
+def overview_constellation(figure: Figure, window: OverviewWindow) -> None:
+    """Draw uniformly sampled I/Q points without implying symbol recovery.
+
+    Args:
+        figure: Figure cleared by its owner.
+        window: Reduced interval and metadata.
+    """
+    constellation(figure, replace(window.context, samples=window.signal.iq))
+    figure.axes[0].set_title(
+        f"{len(window.signal.iq):,} uniformly sampled points"
+    )
+
+
+def overview_spectrum(figure: Figure, window: OverviewWindow) -> None:
+    """Draw mean linear bin power over all finite complete FFT frames.
+
+    Args:
+        figure: Figure cleared by its owner.
+        window: Reduced interval and metadata.
+    """
+    rate = _sample_rate(window.context)
+    frequency = np.fft.fftshift(np.fft.fftfreq(window.signal.fft_size)) * (
+        rate if rate is not None else 1
+    )
+    axes = figure.subplots()
+    axes.plot(
+        frequency, 10 * np.log10(np.maximum(window.signal.spectrum, 1e-30))
+    )
+    axes.set(
+        xlabel="Frequency offset (Hz)"
+        if rate is not None
+        else "Frequency (cycles/sample)",
+        ylabel="Bin power (dB re 1 stored unit squared)",
+        title=(
+            f"Mean {WINDOW_LABELS[window.signal.window_function]}-window "
+            f"bin power, FFT {window.signal.fft_size}"
+        ),
+    )
+    axes.grid(True, alpha=0.25)
+
+
+@shared_layouts()
+def overview_spectrogram(
+    figure: Figure,
+    window: OverviewWindow,
+    *,
+    dynamic_range: float = 80.0,
+    maximum_db: float | None = None,
+    cmap: str | Colormap = "magma",
+    options: PlotOptions | None = None,
+) -> None:
+    """Draw mean linear frame power grouped into bounded time bins.
+
+    Args:
+        figure: Figure cleared by its owner.
+        window: Reduced interval and metadata.
+        dynamic_range: Positive color range below the maximum, in dB.
+        maximum_db: Fixed color maximum, or None for automatic scaling.
+        cmap: Registered Matplotlib colormap name or colormap instance.
+        options: Sample-axis and region visibility settings.
+
+    Raises:
+        ValueError: If color-scale settings are invalid.
+    """
+    if not np.isfinite(dynamic_range) or dynamic_range <= 0:
+        raise ValueError("Dynamic range must be positive and finite")
+    if maximum_db is not None and not np.isfinite(maximum_db):
+        raise ValueError("Color maximum must be finite")
+    signal, context = window.signal, window.context
+    axes = figure.subplots()
+    power = 10 * np.log10(np.maximum(signal.power, 1e-30))
+    finite = power[np.isfinite(power)]
+    if not finite.size:
+        axes.text(
+            0.5,
+            0.5,
+            "No finite spectrogram frames",
+            ha="center",
+            transform=axes.transAxes,
+        )
+        return
+    peak = float(finite.max())
+    top = (0.0 if peak <= -300 else peak) if maximum_db is None else maximum_db
+    rate = _sample_rate(context)
+    scale = rate if rate is not None else 1.0
+    frequencies = np.fft.fftshift(np.fft.fftfreq(signal.fft_size)) * scale
+    spacing = scale / signal.fft_size
+    edges = np.r_[frequencies - spacing / 2, frequencies[-1] + spacing / 2]
+    options = options or PlotOptions()
+    source_edges = context.start + signal.frame_edges
+    images = []
+    limits: list[float] = []
+    for segment in segments(context, signal.count):
+        indexes = np.flatnonzero(
+            (source_edges[:-1] >= segment.start)
+            & (source_edges[1:] <= segment.stop)
+        )
+        if not len(indexes):
+            continue
+        times = project(
+            context,
+            source_edges[np.r_[indexes, indexes[-1] + 1]],
+            segment,
+            options,
+        )
+        if not np.isfinite(times).all():
+            continue
+        images.append(
+            axes.pcolormesh(
+                times,
+                edges,
+                np.ma.masked_invalid(power[indexes].T),
+                cmap=cmap,
+                vmin=top - dynamic_range,
+                vmax=top,
+                rasterized=True,
+            )
+        )
+        limits.extend(times)
+    if images:
+        axes.set_xlim(min(limits), max(limits))
+        figure.colorbar(
+            images[0], ax=axes, label="Bin power (dB re 1 stored unit squared)"
+        )
+    axes.set(
+        ylabel="Frequency offset (Hz)"
+        if rate is not None
+        else "Frequency (cycles/sample)",
+        title=(
+            f"Mean {WINDOW_LABELS[signal.window_function]}-window "
+            f"power per time bin, FFT {signal.fft_size}"
+        ),
+    )
+    decorate(axes, context, signal.count, options, frequency_axis=True)
