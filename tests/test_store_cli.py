@@ -97,10 +97,22 @@ def test_missing_recording_is_reported_by_name(
         store_path: Example store path.
         capsys: Pytest capture fixture.
     """
-    with pytest.raises(SystemExit) as exit_info:
-        run(["store", str(store_path), "recording", "missing", "info"])
-    assert exit_info.value.code == 2
-    assert "not found: 'missing'" in capsys.readouterr().err
+    for kind, command in (
+        ("recording", "info"),
+        ("recording", "export"),
+        ("collection", "info"),
+        ("collection", "export"),
+    ):
+        argv = ["store", str(store_path), kind, "missing", command]
+        if command == "export":
+            argv.append(str(store_path.parent / "out"))
+        with pytest.raises(SystemExit) as exit_info:
+            run(argv)
+        assert exit_info.value.code == 2
+        err = capsys.readouterr().err
+        assert f"error: {kind} not found: 'missing'" in err
+        # The usage line belongs to the selected subcommand.
+        assert f" {kind} " in err.splitlines()[0]
 
 
 def test_untrusted_names_cannot_forge_output_lines(
@@ -139,6 +151,32 @@ def test_option_conflict_uses_subcommand_usage(
     assert usage.startswith("usage: sigmf-zarr export ")
     assert "--recording-name" in usage
     assert message.startswith("--recording-name is required")
+
+
+def test_export_errors_name_command_line_options(
+    store_path: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Errors name command-line options rather than Python parameters.
+
+    Args:
+        store_path: Example store path.
+        tmp_path: Pytest temporary path fixture.
+        capsys: Pytest capture fixture.
+    """
+    output = str(tmp_path / "a.sigmf-meta")
+    export = ["store", str(store_path), "recording", "a", "export", output]
+    assert run(export) == 0
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        run(export)
+    err = capsys.readouterr().err
+    assert "Pass --overwrite " in err
+    assert "overwrite=True" not in err
+    with pytest.raises(SystemExit):
+        run([*export, "--overwrite", "--item-index", "0"])
+    err = capsys.readouterr().err
+    assert "error: --item-index " in err
+    assert "item_index" not in err
 
 
 def test_collection_export_contains_only_its_recordings(

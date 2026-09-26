@@ -788,9 +788,10 @@ export_sigmf(
 ```
 
 Standard SigMF export accepts an unbatched recording or one explicitly selected
-batch item. Pass `item_index=0` to `export_sigmf` to select the first item. The
-index must be a nonnegative integer within the batch. Archive export does not
-accept an item selection.
+batch item. Pass `item_index=0` to `export_sigmf` or `--item-index 0` to either
+single-recording export command to select the first item. The index must be a
+nonnegative integer within the batch. Archive export does not accept an item
+selection.
 
 Item export resolves the item's global overrides and combines shared and local
 annotations. It translates the applicable shared capture from item coordinates
@@ -813,10 +814,10 @@ Export rejects other axes, including when `force=True` or
 `allow_lossy=True`. Select a compatible signal layout before export.
 
 Export rejects indexes, extension groups or arrays, and nonempty per-channel
-metadata because they have no selected interchange representation. Pass
-`allow_lossy=True` to omit them with a warning. `force=True` and `--force`
-bypass stale sample span checks only. They do not authorize metadata loss or
-bypass hash checks.
+metadata because they have no selected interchange representation.
+Pass `allow_lossy=True` or `--allow-lossy` to omit them with a warning. This option
+also applies to archive export. `force=True` and `--force` bypass stale sample
+span checks only. They do not authorize metadata loss or bypass hash checks.
 
 When importing standard SigMF, `core:num_channels` is mapped to an explicit
 SigMF-Zarr `channel` axis. A real two-channel SigMF stream imports as
