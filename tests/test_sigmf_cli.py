@@ -14,7 +14,7 @@ import pytest
 
 import sigmf_zarr.cli.sigmf as sigmf_cli
 import sigmf_zarr.cli.store as store_cli
-from sigmf_zarr.cli import Command, ImportCommand
+from sigmf_zarr.cli import Command, ImportCommand, positive_int
 from sigmf_zarr.cli.command import EscapingFormatter, format_escaped_warning
 from sigmf_zarr.store import SigMFZarrStore
 
@@ -599,3 +599,9 @@ def test_export_command_passes_force_to_archive_export(
     assert captured["pretty"] is True
     assert captured["force"] is True
     assert "exported archive: bundle.sigmf" in output
+
+
+def test_resolve_sample_shards_validates_batch_size() -> None:
+    """Shard sizing should require a positive sample batch count."""
+    with pytest.raises(argparse.ArgumentTypeError, match="must be positive"):
+        positive_int("0")
