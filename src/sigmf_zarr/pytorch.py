@@ -51,6 +51,23 @@ def _tensor_dtype(dtype: np.dtype[Any]) -> None:
         raise ValueError(f"Unsupported tensor dtype: {dtype}") from error
 
 
+def _tensor(values: npt.ArrayLike) -> Tensor:
+    """Copy values into independent native-endian CPU tensor storage.
+
+    Args:
+        values: Numerical sample or target values.
+
+    Returns:
+        CPU tensor preserving shape, signedness, and precision.
+    """
+    array = np.asarray(values)
+    # from_numpy shares its input buffer. Copy before exposing a writable
+    # tensor so in-place transforms cannot modify a cached or shared read.
+    return from_numpy(
+        np.array(array, dtype=array.dtype.newbyteorder("="), copy=True)
+    )
+
+
 def _target_labels(array: ReadOnlyArray) -> tuple[str, ...] | None:
     """Validate the dense target descriptor and its optional lookup table.
 
@@ -468,6 +485,174 @@ class RecordingDataset(Dataset[RecordingItem]):
         if isinstance(position, bool | np.bool_):
             raise TypeError("Dataset positions must not be Boolean")
         return int(self._source_indices[integer_index(position)])
+
+    def metadata(self, position: int) -> JSONObject:
+        """Read resolved shared and local JSON for one selected item.
+
+        This operation raises `IndexError` if the position is outside the
+        dataset.
+
+        This operation raises `ValueError` if the requested JSON entry is
+        malformed.
+
+        Args:
+            position: Dataset position.
+
+        Returns:
+            Validated JSON metadata without implicit index projection.
+        """
+        source = self._source_index(position)
+        return self._ensure_open().resolved_item_metadata(source)
+
+    def __getitem__(self, position: int) -> RecordingItem:
+        """Read and transform one item using scalar storage selection.
+
+        This operation raises `IndexError` if the position is outside the
+        dataset.
+
+        This operation raises `ValueError` if target values are missing or
+        categorical IDs are invalid.
+
+        This operation raises `TypeError` if transforms violate the dense CPU
+        item contract.
+
+        Args:
+            position: Dataset position.
+
+        Returns:
+            Independent CPU tensors and original source position.
+        """
+        source = self._source_index(position)
+        self._ensure_open()
+        assert self._samples is not None
+        values = {
+            name: np.asarray(array[source])
+            for name, array in self._arrays.items()
+        }
+        return self._make_item(source, self._samples[source], values)
+
+    def __getitems__(self, positions: list[int]) -> list[RecordingItem]:
+        """Read a batch by orthogonal selection, keeping order and repeats.
+
+        This operation raises `IndexError` if any position is outside the
+        dataset.
+
+        This operation raises `ValueError` if target values are missing or
+        categorical IDs are invalid.
+
+        This operation raises `TypeError` if transforms violate the dense CPU
+        item contract.
+
+        Args:
+            positions: Requested dataset positions in collator order.
+
+        Returns:
+            Ordinary items with independent transforms and tensor storage.
+        """
+        sources = np.asarray(
+            [self._source_index(i) for i in positions], dtype=np.intp
+        )
+        if not len(sources):
+            return []
+        self._ensure_open()
+        assert self._samples is not None
+        # Read in collator order, including repeats. Sorting or deduplicating
+        # sources here would change the correspondence with requested items.
+        samples = np.asarray(self._samples.oindex[sources])
+        targets = {
+            name: np.asarray(array.oindex[sources])
+            for name, array in self._arrays.items()
+        }
+        return [
+            self._make_item(
+                int(source),
+                samples[i],
+                {name: values[i] for name, values in targets.items()},
+            )
+            for i, source in enumerate(sources)
+        ]
+
+    def _make_item(
+        self,
+        source: int,
+        samples: npt.ArrayLike,
+        targets: Mapping[str, npt.ArrayLike],
+    ) -> RecordingItem:
+        """Convert values, apply transforms, and check the resulting item.
+
+        This operation raises `TypeError` if transforms violate the dense CPU
+        item contract.
+
+        Args:
+            source: Original recording position.
+            samples: Stored sample values.
+            targets: Raw scalar target values by output name.
+
+        Returns:
+            Transformed item with independent CPU storage.
+
+        Raises:
+            ValueError: If values are missing or categorical IDs are invalid.
+        """
+        converted = {}
+        for name, values in targets.items():
+            array = np.asarray(values)
+            if not np.all(np.isfinite(array)):
+                raise ValueError(
+                    f"Target {name!r} contains a missing or nonfinite value"
+                )
+            labels = self._labels[name]
+            if labels is not None:
+                validate_categorical_values(
+                    array.reshape(1), labels=list(labels)
+                )
+            converted[name] = _tensor(array)
+        item = RecordingItem(
+            samples=_tensor(samples), targets=converted, item_index=source
+        )
+        if self._sample_transform is not None:
+            item["samples"] = self._sample_transform(item["samples"])
+        for name, transform in self._target_transforms.items():
+            item["targets"][name] = transform(item["targets"][name])
+        # Check the per-field transforms before passing their output to the
+        # joint transform, then check the joint transform's result as well.
+        self._validate_item(item, source)
+        if self._item_transform is not None:
+            item = self._item_transform(item)
+        self._validate_item(item, source)
+        # Transforms may return reused buffers. Detach ownership between items.
+        return RecordingItem(
+            samples=item["samples"].clone(),
+            targets={
+                name: value.clone() for name, value in item["targets"].items()
+            },
+            item_index=source,
+        )
+
+    def _validate_item(self, item: object, source: int) -> None:
+        """Validate dense output structure and CPU placement after transforms.
+
+        Args:
+            item: Proposed transformed item.
+            source: Expected original source position.
+
+        Raises:
+            TypeError: If item structure, identity, or placement is invalid.
+        """
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"samples", "targets", "item_index"}
+            or type(item["item_index"]) is not int
+            or item["item_index"] != source
+            or not isinstance(item["targets"], dict)
+            or item["targets"].keys() != self._targets.keys()
+        ):
+            raise TypeError(
+                "Transforms must preserve item structure and item_index"
+            )
+        for value in [item["samples"], *item["targets"].values()]:
+            if not isinstance(value, Tensor) or value.device.type != "cpu":
+                raise TypeError("Transforms must return CPU tensors")
 
 
 __all__ = ["RecordingDataset", "RecordingItem"]
