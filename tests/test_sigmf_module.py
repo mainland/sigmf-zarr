@@ -1561,6 +1561,111 @@ def test_import_sigmf_archive_rejects_stale_metadata_hash(
     assert "does not match" in str(excinfo.value)
 
 
+def test_export_sigmf_archive_writes_collection_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive export should write collection streams as meta filenames.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec-a": FakeRecording(name="rec-a"),
+                "rec-b": FakeRecording(name="rec-b"),
+            }
+        ),
+        collections=FakeCollections(
+            {
+                "paired": FakeCollection(
+                    name="paired",
+                    metadata={"description": "paired recordings"},
+                    recording_ids=("rec-a", "rec-b"),
+                )
+            }
+        ),
+    )
+
+    samples_by_name = {
+        "rec-a": TEST_FLOAT32_DATA.copy(),
+        "rec-b": TEST_FLOAT32_DATA[::-1].copy(),
+    }
+
+    def fake_export_sigmf(
+        _store: object,
+        recording_name: str,
+        output_path: str | Path,
+        *,
+        overwrite: bool = False,
+        pretty: bool = True,
+        force: bool = False,
+    ) -> Path:
+        """Write fake exported SigMF files.
+
+        Args:
+            _store: Source store placeholder.
+            recording_name: Recording name to export.
+            output_path: Target output path.
+            overwrite: Whether to replace existing files.
+            pretty: Whether to pretty-print JSON.
+            force: Whether to bypass stale metadata validation.
+
+        Returns:
+            Written metadata path.
+        """
+        del _store, overwrite, pretty, force
+        meta_path = Path(output_path).with_suffix(".sigmf-meta")
+        write_standard_sigmf(
+            meta_path,
+            samples_by_name[recording_name],
+            metadata_without_hash(),
+        )
+        return meta_path
+
+    monkeypatch.setattr(sigmf_module, "export_sigmf", fake_export_sigmf)
+
+    archive_path = sigmf_module.export_sigmf_archive(
+        as_store(store),
+        tmp_path / "bundle.sigmf",
+        collection_name="paired",
+        overwrite=True,
+    )
+
+    with tarfile.open(archive_path, mode="r") as archive:
+        members = archive.getnames()
+        collection_member = next(
+            name
+            for name in members
+            if name.endswith("paired.sigmf-collection")
+        )
+        handle = archive.extractfile(collection_member)
+        assert handle is not None
+        archive_collection = StandardSigMFCollection(
+            metadata=json.load(handle)
+        )
+        streams = archive_collection.get_collection_field("core:streams", [])
+        for stream in streams:
+            recording_name = stream["name"]
+            meta_member = next(
+                name
+                for name in members
+                if name.endswith(f"/{recording_name}.sigmf-meta")
+            )
+            meta_handle = archive.extractfile(meta_member)
+            assert meta_handle is not None
+            assert (
+                stream["hash"]
+                == hashlib.sha512(meta_handle.read()).hexdigest()
+            )
+
+    assert tuple(archive_collection.get_stream_names()) == (
+        "rec-a",
+        "rec-b",
+    )
+
+
 def test_sigmf_dtype_to_zarr_for_real_samples() -> None:
     """Real SigMF datatypes should map to scalar Zarr samples."""
     dtype, sample_shape = sigmf_module.sigmf_dtype_to_zarr("rf32_le")
