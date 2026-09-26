@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import jsonschema
+import numpy as np
 from jsonschema import ValidationError
 from sigmf import schema as sigmf_schema
 from sigmf.sigmffile import SigMFFile
@@ -15,6 +17,7 @@ from sigmf.sigmffile import SigMFFile
 from sigmf_zarr.json import (
     JSONObject,
     json_object,
+    json_object_list,
 )
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 
@@ -80,6 +83,12 @@ class SigMFExportPlan:
             },
             name="export plan",
         )
+
+
+INDEX_NAMESPACE = "sigmf-zarr-indexes"
+"""Namespace preserving selected index values and their original
+descriptors.
+"""
 
 
 # Recording members that the format defines. Export represents `samples` and
@@ -220,6 +229,119 @@ def export_omissions(
             if recording.channel_metadata(index)
         )
     return tuple(sorted(omitted))
+
+
+def _index_value(
+    recording: SigMFRecording,
+    name: str,
+    item: int,
+) -> JSONObject:
+    """Preserve one scalar, its category interpretation, and its descriptors.
+
+    Args:
+        recording: Source recording.
+        name: Explicit index path.
+        item: Selected batch item.
+
+    Returns:
+        Self-describing JSON value bundle.
+
+    Raises:
+        ValueError: If the index is not a valid dense item target.
+    """
+    index = recording.index(name)
+    if index.attrs.get("axis") != "item" or index.ndim != 1:
+        raise ValueError(f"Projected index {name!r} must be item-aligned")
+    attributes = json_object(dict(index.attrs), name="index attributes")
+    if "validity" in attributes:
+        raise ValueError("Nullable indexes require an explicit projection")
+    raw = np.asarray(index[item]).item()
+    value = json_object({"value": raw}, name=f"index {name}")["value"]
+    labels = attributes.get("labels")
+    result: JSONObject = {"value": value, "attributes": attributes}
+    if labels is not None:
+        if (
+            not isinstance(labels, list)
+            or not labels
+            or not all(isinstance(label, str) and label for label in labels)
+            or len(set(labels)) != len(labels)
+            or type(raw) is not int
+            or not 0 <= raw < len(labels)
+        ):
+            raise ValueError(f"Invalid category lookup for index {name!r}")
+        result["label"] = labels[raw]
+    return result
+
+
+def resolve_projected_indexes(
+    recording: SigMFRecording, names: Sequence[str]
+) -> None:
+    """Require every projected index to exist before any other export check.
+
+    A missing index raises `KeyError` even when another check would reject the
+    export. A malformed or invalid index is left for the export checks to
+    reject.
+
+    This operation raises `KeyError` if a projected index does not exist.
+
+    Args:
+        recording: Source recording.
+        names: Item-index paths to project.
+    """
+    for name in names:
+        with suppress(ValueError):
+            recording.index(name)
+
+
+def project_item_indexes(
+    recording: SigMFRecording,
+    metadata: JSONObject,
+    names: Sequence[str],
+    item_index: int | None,
+) -> JSONObject:
+    """Project explicit indexes into a lossless, namespaced JSON bundle.
+
+    Args:
+        recording: Source recording.
+        metadata: Prepared interchange metadata, copied before modification.
+        names: Unique item-index paths to preserve.
+        item_index: Selected item, required when names is nonempty.
+
+    Returns:
+        Metadata with values and descriptors in a declared extension.
+
+    Raises:
+        ValueError: If selection is invalid or extension JSON conflicts.
+    """
+    result = json_object(metadata, name="export metadata")
+    if not names:
+        return result
+    if item_index is None or len(set(names)) != len(names):
+        raise ValueError("Index projection requires an item and unique names")
+    values: JSONObject = {
+        name: _index_value(recording, name, item_index) for name in names
+    }
+    global_info = json_object(result["global"], name="global")
+    field = f"{INDEX_NAMESPACE}:values"
+    if field in global_info and global_info[field] != values:
+        raise ValueError(f"Index projection conflicts with {field}")
+    declaration: JSONObject = {
+        "name": INDEX_NAMESPACE,
+        "version": "0.1.0",
+        "optional": True,
+    }
+    extensions = json_object_list(
+        global_info.get("core:extensions", []), name="core:extensions"
+    )
+    existing = [e for e in extensions if e.get("name") == INDEX_NAMESPACE]
+    if existing and existing != [declaration]:
+        raise ValueError("Index projection extension declaration conflicts")
+    if not existing:
+        extensions.append(declaration)
+    global_info["core:extensions"] = list(extensions)
+    global_info[field] = values
+    result["global"] = global_info
+    return result
 
 
 __all__ = ["SigMFExportPlan"]
