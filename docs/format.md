@@ -35,6 +35,13 @@ These groups have distinct roles:
   recordings.
 - The `indexes/` group contains optional store-wide index arrays.
 
+A store in a local directory must contain only regular files and directories
+below its root. Zarr follows a symbolic link, so a write through the store
+could modify or delete files outside it, and a read of a FIFO or device could
+block or exhaust memory. Validation lists the store without following links
+and reports each symbolic link, each other non-regular entry, and each
+directory that it cannot list. If it finds one, it reads no store content.
+
 A store must not contain consolidated metadata. In Zarr format 2, consolidated
 metadata is a `.zmetadata` document. In Zarr format 3, it is the
 `consolidated_metadata` field of a group's `zarr.json`. It copies the metadata
