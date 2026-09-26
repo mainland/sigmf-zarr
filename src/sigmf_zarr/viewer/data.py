@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import numpy.typing as npt
+
+from sigmf_zarr.filtering import IndexFilter, filter_items
 from sigmf_zarr.json import JSONObject, json_object
+from sigmf_zarr.query import IndexQuery
 from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._common import store_location
@@ -185,4 +190,37 @@ class DatasetSource:
                 recording.batched,
                 indexes,
                 json_object(recording.metadata(), name="recording metadata"),
+            )
+
+    def filter(
+        self,
+        recording_name: str,
+        filters: Sequence[IndexFilter] = (),
+        *,
+        index_query: str | IndexQuery | None = None,
+        metadata_query: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> npt.NDArray[np.int64]:
+        """Find matching original item positions in a worker-owned handle.
+
+        Args:
+            recording_name: Recording name.
+            filters: Explicit index predicates combined with AND.
+            index_query: Optional core index query, combined with filters.
+            metadata_query: Optional JMESPath Boolean predicate.
+            cancelled: Cooperative cancellation callback.
+            progress: Callback receiving examined and total item counts.
+
+        Returns:
+            Ascending original item positions.
+        """
+        with self._recording(recording_name) as recording:
+            return filter_items(
+                recording,
+                filters,
+                index_query=index_query,
+                metadata_query=metadata_query,
+                cancelled=cancelled,
+                progress=progress,
             )

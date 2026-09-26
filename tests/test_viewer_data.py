@@ -122,3 +122,13 @@ def test_descriptor_reads_do_not_scan_payload(
     assert info.item_count == 3
     assert info.axes == ("item", "time", "channel", "iq")
     assert info.indexes["class"]["field"] == "test:class"
+
+
+def test_unbatched_and_selection_errors(source: DatasetSource) -> None:
+    """Continuous recordings use bounded windows.
+
+    Args:
+        source: Example data source.
+    """
+    with pytest.raises(ValueError, match="batched"):
+        source.filter("continuous")
