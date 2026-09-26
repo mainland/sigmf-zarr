@@ -739,6 +739,58 @@ def test_import_sigmf_stores_real_multichannel_samples(
     np.testing.assert_allclose(recording.samples[1], samples[:, 1])
 
 
+def test_import_sigmf_stores_complex_multichannel_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Import should store interleaved complex channels with IQ axes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    real = np.arange(16, dtype=np.float32).reshape(8, 2)
+    imag = real + 100
+    samples = real + 1j * imag
+    metadata = multichannel_metadata(
+        datatype="cf32_le",
+        num_channels=2,
+        sample_count=8,
+    )
+    meta_path = tmp_path / "source.sigmf-meta"
+    store = FakeStore()
+    write_standard_sigmf(meta_path, samples.astype(np.complex64), metadata)
+
+    monkeypatch.setattr(
+        sigmf_module,
+        "SigMFZarrStore",
+        lambda *args, **kwargs: store,
+    )
+
+    recording = sigmf_module.import_sigmf(
+        tmp_path / "store.zarr",
+        meta_path,
+        recording_name="rec",
+    )
+
+    assert recording.sample_axes == ("channel", "iq", "time")
+    assert recording.samples.shape == (2, 2, 8)
+    np.testing.assert_allclose(recording.samples[0, 0], real[:, 0])
+    np.testing.assert_allclose(recording.samples[0, 1], imag[:, 0])
+    np.testing.assert_allclose(recording.samples[1, 0], real[:, 1])
+    np.testing.assert_allclose(recording.samples[1, 1], imag[:, 1])
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store),
+        "rec",
+        tmp_path / "exported",
+    )
+    exported = fromfile(str(meta_path))
+
+    np.testing.assert_allclose(exported.read_samples(), samples)
+    assert exported.get_global_info()["core:num_channels"] == 2
+
+
 def test_sigmf_num_channels_rejects_invalid_metadata() -> None:
     """Import metadata parsing should reject invalid num_channels."""
     with pytest.raises(ValueError, match="core:num_channels") as excinfo:
@@ -988,6 +1040,247 @@ def test_export_sigmf_force_allows_stale_capture_count(tmp_path: Path) -> None:
     assert meta_path.with_suffix(".sigmf-data").exists()
 
 
+def test_export_sigmf_rejects_out_of_bounds_annotation(tmp_path: Path) -> None:
+    """Export should reject annotations beyond the sample data.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=[
+                        {
+                            SAMPLE_START_KEY: 12,
+                            SAMPLE_COUNT_KEY: 8,
+                        }
+                    ],
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="annotation 0 ends at sample 20"):
+        sigmf_module.export_sigmf(
+            as_store(store), "rec", tmp_path / "exported"
+        )
+
+
+def test_export_sigmf_writes_sample_data_by_chunk(tmp_path: Path) -> None:
+    """Export should read sample data in sample-axis chunks.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    samples = ChunkTrackingSamples(TEST_FLOAT32_DATA.copy(), chunks=(5,))
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+                    samples=samples,
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    exported = fromfile(str(meta_path))
+
+    assert samples.reads == [
+        slice(0, 5),
+        slice(5, 10),
+        slice(10, 15),
+        slice(15, 16),
+    ]
+    np.testing.assert_allclose(exported.read_samples(), TEST_FLOAT32_DATA)
+
+
+def test_export_sigmf_writes_iq_leading_samples_by_time_chunk(
+    tmp_path: Path,
+) -> None:
+    """Export should slice IQ-leading arrays along their time axis.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    real = TEST_FLOAT32_DATA.copy()
+    imag = TEST_FLOAT32_DATA[::-1].copy()
+    samples = ChunkTrackingSamples(
+        np.stack((real, imag), axis=0),
+        chunks=(2, 5),
+    )
+    global_metadata = copy_test_global()
+    global_metadata.pop(SHA512_KEY, None)
+    global_metadata[DATATYPE_KEY] = "cf32_le"
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+                    samples=samples,
+                    sample_axes=("iq", "time"),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    exported = fromfile(str(meta_path))
+
+    assert samples.reads == [
+        slice(0, 5),
+        slice(5, 10),
+        slice(10, 15),
+        slice(15, 16),
+    ]
+    np.testing.assert_allclose(exported.read_samples(), real + 1j * imag)
+
+
+def test_export_sigmf_sets_num_channels_from_channel_axis(
+    tmp_path: Path,
+) -> None:
+    """Export should fill num_channels for multi-channel recordings.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    global_metadata: JSONObject = {
+        "core:datatype": "cf32_le",
+        "core:version": "1.2.0",
+    }
+    samples = np.zeros((4, 2, 8), dtype=np.float32)
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    samples=samples,
+                    sample_axes=("channel", "iq", "time"),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    assert metadata["global"]["core:num_channels"] == 4
+
+
+def test_export_sigmf_preserves_matching_num_channels(tmp_path: Path) -> None:
+    """Export should keep matching explicit num_channels metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    global_metadata: JSONObject = {
+        "core:datatype": "cf32_le",
+        "core:num_channels": 4,
+        "core:version": "1.2.0",
+    }
+    samples = np.zeros((4, 2, 8), dtype=np.float32)
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    samples=samples,
+                    sample_axes=("channel", "iq", "time"),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    assert metadata["global"]["core:num_channels"] == 4
+
+
+def test_export_sigmf_rejects_mismatched_num_channels(tmp_path: Path) -> None:
+    """Export should reject num_channels that disagrees with axes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    global_metadata: JSONObject = {
+        "core:datatype": "cf32_le",
+        "core:num_channels": 2,
+        "core:version": "1.2.0",
+    }
+    samples = np.zeros((4, 2, 8), dtype=np.float32)
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    samples=samples,
+                    sample_axes=("channel", "iq", "time"),
+                )
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="core:num_channels") as excinfo:
+        sigmf_module.export_sigmf(
+            as_store(store), "rec", tmp_path / "exported"
+        )
+    assert "channel axis has length 4" in str(excinfo.value)
+
+
+def test_export_sigmf_rejects_invalid_num_channels(tmp_path: Path) -> None:
+    """Export should reject non-positive num_channels metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    global_metadata: JSONObject = {
+        "core:datatype": "rf32_le",
+        "core:num_channels": 0,
+        "core:version": "1.2.0",
+    }
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="core:num_channels") as excinfo:
+        sigmf_module.export_sigmf(
+            as_store(store), "rec", tmp_path / "exported"
+        )
+    assert "must be positive" in str(excinfo.value)
+
+
 def test_prepare_export_global_omits_implicit_single_channel() -> None:
     """Metadata preparation should not add implicit single-channel metadata."""
     global_metadata: JSONObject = {
@@ -1043,6 +1336,109 @@ def test_strip_zarr_metadata_preserves_unrelated_extensions() -> None:
         "other-extension:field": "kept",
     }
     assert "sigmf-zarr:dtype" in global_metadata
+
+
+def test_export_sigmf_strips_zarr_metadata(tmp_path: Path) -> None:
+    """Classic SigMF export should not include SigMF-Zarr storage fields.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    global_metadata = copy_test_global()
+    global_metadata.update(
+        {
+            "core:extensions": [
+                {
+                    "name": "sigmf-zarr",
+                    "version": "0.1.0",
+                    "optional": False,
+                },
+                {
+                    "name": "other-extension",
+                    "version": "1.0.0",
+                    "optional": True,
+                },
+            ],
+            "sigmf-zarr:dtype": "<f4",
+            "sigmf-zarr:sample-shape": [16],
+            "sigmf-zarr:sample-axes": ["time"],
+            "other-extension:field": "kept",
+        }
+    )
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    exported_global = metadata["global"]
+
+    assert "sigmf-zarr:dtype" not in exported_global
+    assert "sigmf-zarr:sample-shape" not in exported_global
+    assert "sigmf-zarr:sample-axes" not in exported_global
+    assert exported_global["core:extensions"] == [
+        {
+            "name": "other-extension",
+            "version": "1.0.0",
+            "optional": True,
+        }
+    ]
+    assert exported_global["other-extension:field"] == "kept"
+
+
+def test_export_sigmf_removes_empty_extensions_after_stripping(
+    tmp_path: Path,
+) -> None:
+    """The classic export should omit empty extension declarations.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    global_metadata = copy_test_global()
+    global_metadata.update(
+        {
+            "core:extensions": [
+                {
+                    "name": "sigmf-zarr",
+                    "version": "0.1.0",
+                    "optional": True,
+                }
+            ],
+            "sigmf-zarr:dtype": "<f4",
+        }
+    )
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=global_metadata,
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=copy_test_segments(SigMFFile.ANNOTATION_KEY),
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store), "rec", tmp_path / "exported"
+    )
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    assert "core:extensions" not in metadata["global"]
 
 
 def test_sigmf_dtype_to_zarr_for_real_samples() -> None:
