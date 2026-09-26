@@ -11,6 +11,13 @@ from sigmf.sigmffile import dtype_info
 from sigmf_zarr._dtype import (
     logical_sample_dtype,
 )
+from sigmf_zarr.json import (
+    JSONObject,
+    JSONValue,
+)
+from sigmf_zarr.store import (
+    SigMFRecording,
+)
 
 
 def coerce_sigmf_samples(
@@ -113,4 +120,55 @@ def sigmf_dtype_to_zarr(
     return sample_dtype, ()
 
 
-__all__ = ["coerce_sigmf_samples", "sigmf_dtype_to_zarr", "sigmf_sample_axes"]
+def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
+    """Return SigMF global metadata without SigMF-Zarr storage fields.
+
+    Args:
+        global_metadata: SigMF global metadata copied from a SigMF-Zarr
+            recording.
+
+    Returns:
+        A copy of ``global_metadata`` with all ``sigmf-zarr:*`` keys removed
+        and the ``sigmf-zarr`` declaration removed from ``core:extensions``. If
+        no extension declarations remain, ``core:extensions`` is omitted.
+    """
+    zarr_namespace = SigMFRecording.ZARR_EXTENSION_NAMESPACE
+    zarr_prefix = f"{zarr_namespace}:"
+    extension_field = "core:extensions"
+    stripped: JSONObject = {}
+
+    for key, value in global_metadata.items():
+        if key.startswith(zarr_prefix):
+            continue
+
+        if key != extension_field:
+            stripped[key] = value
+            continue
+
+        if not isinstance(value, list):
+            stripped[key] = value
+            continue
+
+        extensions: list[object] = []
+        for extension in value:
+            if (
+                isinstance(extension, dict)
+                and extension.get("name") == zarr_namespace
+            ):
+                continue
+            extensions.append(
+                dict(extension) if isinstance(extension, dict) else extension
+            )
+
+        if extensions:
+            stripped[key] = cast(JSONValue, extensions)
+
+    return stripped
+
+
+__all__ = [
+    "coerce_sigmf_samples",
+    "sigmf_dtype_to_zarr",
+    "sigmf_sample_axes",
+    "strip_zarr_metadata",
+]
