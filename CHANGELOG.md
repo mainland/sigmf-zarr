@@ -231,8 +231,8 @@ complete.
 
 ### Dataset importers
 
-- Import RadioML 2016, RadioML 2018, and Chad Spooner CSPB datasets in bounded
-  batches.
+- Import RadioML 2016, RadioML 2018, RML22, and Chad Spooner CSPB datasets in
+  bounded batches.
 - Limit each RadioML 2018 and CSPB batch to about 64 MiB of samples as well as
   `batch_size` items. Reject an item, or a RadioML 2018 HDF5 chunk, larger than
   64 MiB before reading it.
@@ -265,8 +265,8 @@ complete.
   characters, an `int16` SNR other than a Boolean, and total label text no
   longer than the file. Limit text integers and memo indexes to the ranges
   of the binary pickle opcodes and dictionaries to 65,536 entries.
-- Combine RadioML 2016 buckets into writes of up to `batch_size` items, and
-  reject mappings with more than 4,096 buckets.
+- Combine RadioML 2016 and RML22 buckets into writes of up to `batch_size`
+  items, and reject mappings with more than 4,096 buckets.
 - Accept only stored and deflate CSPB ZIP members, and inflate a member at
   most one byte past the size that its `.tim` header declares. Reject
   symbolic links in CSPB source directories. Require CSPB truth integers to

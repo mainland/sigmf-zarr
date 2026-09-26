@@ -127,7 +127,13 @@ Import a RadioML 2016 pickle mapping:
 sigmf-zarr import radioml2016 RML2016.10a.pkl store.zarr
 ```
 
-The command restricts unpickling to built-in containers and NumPy arrays. A
+Import an RML22 pickle mapping:
+
+```bash
+sigmf-zarr import rml22 RML22.01A.pkl store.zarr
+```
+
+Both commands restrict unpickling to built-in containers and NumPy arrays. A
 pickle that references any other global is rejected before that global is
 resolved. See the [RadioML documentation](radioml.md) for the Python loader.
 

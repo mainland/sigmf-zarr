@@ -12,12 +12,12 @@ version, input format, impact, and a minimal reproducer when possible.
 
 ## Untrusted inputs
 
-RadioML 2016 files are Python pickle files, and `pickle.load` can execute
-arbitrary code. The `sigmf-zarr import radioml2016` command and
-`load_radioml2016_pickle()` do not use `pickle.load` or NumPy's unpickling
-functions. Their loader interprets only the pickle opcodes that NumPy array
-mappings use in protocols 0 through 5, including Python 2 pickles. It provides
-the following guarantees:
+RadioML 2016 and RML22 files are Python pickle files, and `pickle.load` can
+execute arbitrary code. The `sigmf-zarr import radioml2016` and
+`sigmf-zarr import rml22` commands and `load_radioml2016_pickle()` do not use
+`pickle.load` or NumPy's unpickling functions. Their loader interprets only the
+pickle opcodes that NumPy array mappings use in protocols 0 through 5,
+including Python 2 pickles. It provides the following guarantees:
 
 - The loader never calls a function that the file names. A pickle may name
   only `numpy.ndarray`, `numpy.dtype`, the NumPy array reconstruction
@@ -46,14 +46,14 @@ the following guarantees:
   allocates at most about 120 bytes for each opcode, or about 120 MiB at the
   opcode limit. Nesting cannot exhaust the interpreter stack.
 
-The importer also rejects a dictionary entry with no items and a dictionary of
-more than 4,096 entries, and combines consecutive entries into writes of at
+The importers also reject a dictionary entry with no items and a dictionary
+of more than 4,096 entries, and combine consecutive entries into writes of at
 most `batch_size` items. Provenance metadata records about 400 bytes for each
 entry plus its label, and the store records each distinct label in the class
-list and the `mod_class_id` index. With 4,096 entries and 256-character labels,
-the metadata is therefore at most about 40 MB. A pickle that breaks any of
-these rules raises `ValueError`. Pickle files are therefore subject to the same
-guidance as the other untrusted inputs below.
+list and the `mod_class_id` index. With 4,096 entries and 256-character
+labels, the metadata is therefore at most about 40 MB. A pickle that breaks
+any of these rules raises `ValueError`. Pickle files are therefore subject to
+the same guidance as the other untrusted inputs below.
 
 SigMF archives, HDF5 files, ZIP files, `.tim` files, JSON metadata, and Zarr
 stores should be treated as untrusted data. Run imports with operating system

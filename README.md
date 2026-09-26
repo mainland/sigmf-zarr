@@ -53,6 +53,16 @@ of existing stores and accept `--zarr-format 2` for tools that require the
 Zarr format 2 physical layout. Reading either format uses the same zarr-python
 3.2-or-newer runtime.
 
+Separate commands import RadioML 2016, RadioML 2018.01A, RML22, and CSPB
+datasets. For example, import an RML22 pickle mapping with:
+
+```bash
+sigmf-zarr import rml22 RML22.01A.pkl store.zarr
+```
+
+See the [RadioML documentation](https://github.com/mainland/sigmf-zarr/blob/main/docs/radioml.md) for supported input layouts,
+storage options, and Python examples.
+
 ## Alpha status
 
 Version 1.0.0a2 is an alpha of the initial format draft. The storage format and
@@ -60,9 +70,9 @@ Python API may change incompatibly until the initial draft is complete. See the
 [changelog](https://github.com/mainland/sigmf-zarr/blob/main/CHANGELOG.md) and the normative
 [`sigmf-zarr` extension](https://github.com/mainland/sigmf-zarr/blob/main/docs/sigmf-zarr.sigmf-ext.md).
 
-RadioML 2016 uses Python pickle input. The importer restricts unpickling to
-built-in containers and real numeric NumPy arrays, rejects any other global,
-and rejects arrays that hold more data than the file. Use
+RadioML 2016 and RML22 use Python pickle input. The importers restrict
+unpickling to built-in containers and real numeric NumPy arrays, reject any
+other global, and reject arrays that hold more data than the file. Use
 `load_radioml2016_pickle()` rather than `pickle.load` to decode these files in
 Python.
 

@@ -128,6 +128,10 @@
    :members:
    :undoc-members:
 
+.. automodule:: sigmf_zarr.cli.import_rml22
+   :members:
+   :undoc-members:
+
 .. automodule:: sigmf_zarr.cli.group
    :members:
    :undoc-members:
