@@ -10,6 +10,9 @@ from threading import Event
 import numpy as np
 import pytest
 
+from sigmf_zarr.viewer.region_qt import RegionBrowser
+from sigmf_zarr.viewer.regions import Region, Span
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PySide6")
@@ -142,3 +145,23 @@ def test_bounded_json_stops_at_limit() -> None:
     assert len(text) < MAX_TOOLTIP_TEXT + 100
     assert text.endswith("characters)")
     assert bounded_json({"a": 1}, MAX_TOOLTIP_TEXT) == '{\n  "a": 1\n}'
+
+
+def test_region_selection_uses_the_source_key(app: QApplication) -> None:
+    """Inspect the correct source region when two labels coincide.
+
+    Args:
+        app: Offscreen Qt application.
+    """
+    browser = RegionBrowser()
+    try:
+        browser.set_regions(
+            [
+                Region("first", {"sample": Span(1, 4)}, "signal"),
+                Region("second", {"sample": Span(8, 10)}, "signal"),
+            ]
+        )
+        browser.select_key("second")
+        assert browser.listing.currentRow() == 1
+    finally:
+        browser.close()
