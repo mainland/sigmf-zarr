@@ -76,3 +76,11 @@
    :members:
    :undoc-members:
 ```
+
+## Command line
+
+```{eval-rst}
+.. automodule:: sigmf_zarr.cli.command
+   :members:
+   :undoc-members:
+```
