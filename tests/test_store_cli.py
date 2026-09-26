@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,7 @@ import pytest
 
 from sigmf_zarr import SigMFZarrStore
 from sigmf_zarr.cli.sigmf import SigMFCommand
+from sigmf_zarr.store import ZarrFormat
 
 
 def run(arguments: list[str]) -> int:
@@ -153,3 +155,113 @@ def test_recording_json_counts_samples_and_items(
         assert "num_samples" not in result
         counts[name] = (result["sample_count"], result["item_count"])
     assert counts == {"single": (400, 1), "batch": (5, 3)}
+
+
+def test_integrity_commands_update_and_verify(
+    store_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verification fails before an update and succeeds after it.
+
+    Args:
+        store_path: Example store path.
+        capsys: Pytest capture fixture.
+    """
+    assert run(["store", str(store_path), "integrity", "verify"]) == 1
+    assert "integrity metadata is required" in capsys.readouterr().out
+    assert run(["store", str(store_path), "integrity", "update"]) == 0
+    assert run(["store", str(store_path), "integrity", "verify"]) == 0
+    assert capsys.readouterr().out.startswith("valid=True")
+
+
+def test_validate_skip_integrity_ignores_declared_hashes(
+    store_path: Path,
+) -> None:
+    """Structural validation does not verify a stale `core:sha512`.
+
+    Args:
+        store_path: Example store path.
+    """
+    store = SigMFZarrStore.open(store_path, mode="r+")
+    store.recordings["a"].set_global_field("core:sha512", "0" * 128)
+    assert run(["store", str(store_path), "validate"]) == 1
+    assert run(["store", str(store_path), "validate", "--skip-integrity"]) == 0
+
+
+SPOOFED_NAME = (
+    "\r\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K"
+    "valid=True, recordings=1, collections=0, indexes=0\x1b[8m"
+)
+"""Recording name that rewrites earlier terminal lines when printed raw."""
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_text_output_escapes_control_characters(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], zarr_format: ZarrFormat
+) -> None:
+    """Names with terminal control sequences print as escapes.
+
+    Writers reject such names, so the test renames a recording as another tool
+    could.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        capsys: Pytest capture fixture.
+        zarr_format: Zarr format of the store.
+    """
+    path = tmp_path / "store.zarr"
+    with SigMFZarrStore.create(path, zarr_format=zarr_format) as store:
+        recording = store.recordings.create(
+            "plain",
+            sample_shape=(4,),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        recording.set_samples(np.zeros(4, dtype=np.float32))
+    recordings = path / "recordings"
+    (recordings / "plain").rename(recordings / SPOOFED_NAME)
+    escaped = "\\r\\x1b[2K\\x1b[1A"
+
+    assert run(["store", str(path), "integrity", "verify"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("valid=False")
+    assert escaped in out
+    assert "\x1b" not in out
+    assert "\r" not in out
+
+    assert run(["store", str(path), "recordings"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(escaped)
+    assert "\x1b" not in out
+
+    assert run(["store", str(path), "info"]) == 0
+    assert "\x1b" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_undecodable_recording_name_prints_escaped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], zarr_format: ZarrFormat
+) -> None:
+    """A directory name that is not UTF-8 prints instead of failing.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        capsys: Pytest capture fixture.
+        zarr_format: Zarr format of the store.
+    """
+    path = tmp_path / "store.zarr"
+    with SigMFZarrStore.create(path, zarr_format=zarr_format) as store:
+        recording = store.recordings.create(
+            "plain",
+            sample_shape=(4,),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        recording.set_samples(np.zeros(4, dtype=np.float32))
+    recordings = path / "recordings"
+    try:
+        (recordings / "plain").rename(recordings / os.fsdecode(b"bad\xff"))
+    except UnicodeEncodeError:
+        pytest.skip("The file system does not accept undecodable names")
+
+    assert run(["store", str(path), "recordings"]) == 0
+    assert capsys.readouterr().out.split() == ["bad\\udcff"]
+    assert run(["store", str(path), "integrity", "verify"]) == 1
+    assert "recordings/bad\\udcff: " in capsys.readouterr().out

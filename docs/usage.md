@@ -36,12 +36,30 @@ sigmf-zarr store store.zarr recordings
 sigmf-zarr store store.zarr recording myrec info --format json
 sigmf-zarr store store.zarr collections
 sigmf-zarr store store.zarr collection paired info
+sigmf-zarr store store.zarr validate
+sigmf-zarr store store.zarr integrity verify
 ```
 
 Inspection commands produce human-readable text by default and accept
 `--format json` for scripts. A store argument is a Zarr URL only when it starts
 with an explicit scheme, such as `s3://` or `file://`. Any other store argument
 names a local directory, including one whose name contains `#` or `?`.
+
+`validate` checks store structure and verifies every declared hash, including
+`core:sha512`. It reads each sample array once for each declared sample hash.
+Pass `--skip-integrity` to check structure only, or `--require-integrity` to
+also require hashes for the store and every recording and collection.
+
+Before it reads a local store, `validate` lists the directory tree without
+following links. If it finds a symbolic link, an entry that is neither a
+regular file nor a directory, such as a FIFO or device, or a directory that it
+cannot list, it reports each one and reads no store content. A store opened
+through an fsspec local file system, as in `local:///data/store.zarr` or
+`simplecache::file:///data/store.zarr`, is a local store. A failed read,
+including a failed remote read, is reported as an issue.
+
+`integrity update` recalculates every hash, then checks structure and hash
+presence without reading the samples again.
 
 All importers are subcommands of `sigmf-zarr import`. List the supported
 formats with:
@@ -112,6 +130,9 @@ With `--format json`, each `store` command prints one JSON object:
 - `store STORE info` prints `schema_name`, `schema_version`, `zarr_format`,
   `metadata_sha512`, and the `recordings`, `collections`, and `indexes` name
   lists.
+- `store STORE validate` and both `integrity` commands print `valid`,
+  `recordings_checked`, `collections_checked`, `indexes_checked`, and
+  `issues`. Each issue has a `path` and a `message`.
 - `store STORE recordings` prints `{"recordings": [...]}`, and
   `store STORE collections` prints `{"collections": [...]}`.
 - `store STORE recording NAME info` prints `name`, `zarr_format`,
@@ -124,6 +145,20 @@ With `--format json`, each `store` command prints one JSON object:
   items, or `1` for an unbatched recording.
 - `store STORE collection NAME info` prints `name`, `recording_ids`,
   `metadata_sha512`, and `metadata_keys`.
+
+### Exit status
+
+Every command exits with one of these statuses:
+
+- `0`: The command succeeded.
+- `1`: A check failed. Validation or integrity verification found issues.
+- `2`: A usage or input error occurred. Examples are an invalid option, a
+  missing or unreadable store, a missing recording, a failed remote read, and
+  an invalid import source. The command prints a message that starts with
+  `sigmf-zarr: error:` to standard error.
+
+With `--debug`, an input error prints its Python traceback to standard error
+instead, and the command exits with status 1.
 
 ## Create a recording
 
