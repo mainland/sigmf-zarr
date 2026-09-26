@@ -999,6 +999,80 @@ def _publish_new_sigmf_pair(
         raise
 
 
+def _validate_import_metadata(metadata: JSONObject) -> None:
+    """Reject input structures that the sample-only importer cannot retain.
+
+    Args:
+        metadata: Original standard SigMF metadata document.
+
+    Raises:
+        ValueError: If conversion would omit metadata or non-sample bytes, or
+            the source uses the reserved `sigmf-zarr` namespace.
+    """
+    extra = sorted(set(metadata) - {"global", "captures", "annotations"})
+    if extra:
+        raise ValueError(f"Unsupported SigMF top-level metadata: {extra}")
+    global_info = json_object(metadata.get("global"), name="global")
+    _validate_import_zarr_namespace(global_info)
+    captures = json_object_list(metadata.get("captures"), name="captures")
+    dataset = global_info.get("core:dataset")
+    if dataset is not None and (
+        not isinstance(dataset, str)
+        or not dataset
+        or Path(dataset).name != dataset
+        or "\\" in dataset
+        or dataset in {".", ".."}
+    ):
+        raise ValueError("core:dataset must name a file in the same directory")
+    if global_info.get("core:metadata_only"):
+        raise ValueError("Metadata-only SigMF import is not supported")
+    if global_info.get("core:trailing_bytes") or any(
+        capture.get("core:header_bytes") for capture in captures
+    ):
+        raise ValueError(
+            "SigMF datasets with header or trailing bytes are not supported"
+        )
+
+
+def _validate_import_zarr_namespace(global_info: JSONObject) -> None:
+    """Reject source fields that the store would replace on import.
+
+    Args:
+        global_info: Source global metadata.
+
+    Raises:
+        ValueError: If the source has `sigmf-zarr:*` global fields or a
+            `sigmf-zarr` extension declaration other than the canonical one.
+    """
+    namespace = SigMFRecording.ZARR_EXTENSION_NAMESPACE
+    reserved = sorted(
+        key for key in global_info if key.startswith(f"{namespace}:")
+    )
+    if reserved:
+        raise ValueError(
+            f"SigMF import does not accept reserved {namespace!r} global "
+            f"fields: {reserved}"
+        )
+    extensions = global_info.get("core:extensions")
+    if not isinstance(extensions, list):
+        return
+    declarations = [
+        entry
+        for entry in extensions
+        if isinstance(entry, dict) and entry.get("name") == namespace
+    ]
+    canonical = SigMFRecording._zarr_extension_declaration()
+    # Compare serialized JSON so that `1` does not match `true`.
+    expected = json.dumps(canonical, sort_keys=True)
+    if len(declarations) > 1 or any(
+        json.dumps(entry, sort_keys=True) != expected for entry in declarations
+    ):
+        raise ValueError(
+            f"SigMF import accepts only the canonical {namespace!r} "
+            f"extension declaration {canonical!r}"
+        )
+
+
 def import_sigmf(
     store_path: str | PathLike[str],
     sigmf_path: str | PathLike[str],
@@ -1038,14 +1112,17 @@ def import_sigmf(
             directory store.
     """
     # sigmf-python inserts defaults and rewrites core:version while reading.
+    # Keep source metadata separate from its normalized sample reader.
     meta_path = get_sigmf_filenames(str(sigmf_path))["meta_fn"]
-    sigmf_file = fromfile(str(sigmf_path))
-    metadata = cast(dict[str, object], sigmf_file.get_global_info())
-    global_metadata = json_object(metadata, name="global")
-    captures = json_object_list(sigmf_file.get_captures(), name="captures")
+    with Path(meta_path).open(encoding="utf-8") as handle:
+        metadata = json_object(json.load(handle), name="SigMF metadata")
+    _validate_import_metadata(metadata)
+    global_metadata = json_object(metadata.get("global"), name="global")
+    captures = json_object_list(metadata.get("captures"), name="captures")
     annotations = json_object_list(
-        sigmf_file.get_annotations(), name="annotations"
+        metadata.get("annotations"), name="annotations"
     )
+    sigmf_file = fromfile(str(sigmf_path))
     num_channels = _sigmf_num_channels(global_metadata)
     datatype = cast(str, global_metadata["core:datatype"])
     sample_dtype, component_shape = sigmf_dtype_to_zarr(datatype)
@@ -1067,7 +1144,7 @@ def import_sigmf(
 
     # Verify representability before changing the target store. Conversion of a
     # source datatype must reproduce the exact standard SigMF byte stream.
-    source_sha512 = global_metadata.get(SHA512_KEY)
+    source_sha512 = sigmf_file.get_global_field(SHA512_KEY)
     digest = hashlib.sha512()
     for samples in _iter_import_sample_chunks(
         sigmf_file, chunk_size=chunk_size
@@ -1089,7 +1166,9 @@ def import_sigmf(
             "losslessly"
         )
 
-    target_name = recording_name or Path(sigmf_path).stem.replace(".sigmf", "")
+    target_name = recording_name or Path(sigmf_path).name.removesuffix(
+        ".sigmf-meta"
+    )
     store, (resolved_sample_chunks, resolved_sample_shards) = (
         open_import_store(
             store_path,
@@ -1234,6 +1313,7 @@ def export_sigmf(
         SigMFFile.ANNOTATION_KEY: list(recording.annotations),
     }
 
+    _validate_import_metadata(json_object(metadata, name="export metadata"))
     sigmf_file = SigMFFile(metadata=metadata)
     _validate_sigmf_schema(sigmf_file)
     meta_path = _metadata_path(output_path)

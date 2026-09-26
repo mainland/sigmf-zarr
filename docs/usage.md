@@ -796,6 +796,15 @@ restores the declared byte order for floating-point samples.
 Standard SigMF import reads sample data in bounded blocks. Sample conversion
 does not require materializing the complete dataset.
 
+Import rejects metadata-only inputs, datasets with nonzero `core:header_bytes`
+or `core:trailing_bytes`, and extension-defined top-level objects. Import also
+rejects `sigmf-zarr:*` fields in global metadata and a `sigmf-zarr` extension
+declaration that differs from the one that SigMF-Zarr writes, because the store
+derives these fields from its sample array. These checks run before destination
+creation. Export rejects header/footer metadata because it writes sample-only
+datasets. These limits mean conversion supports a subset of SigMF rather than
+every valid SigMF representation.
+
 Sample starts use absolute indices. For a recording with `core:offset` equal to
 1000 and four samples, export validates metadata against the interval from 1000
 through 1004, with an exclusive end for nonempty spans.
