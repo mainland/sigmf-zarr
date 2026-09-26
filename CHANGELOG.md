@@ -243,6 +243,8 @@ complete.
   line still defaults it to the source file name without its suffix.
 - Require ASCII decimal numbers in CSPB truth files and `.tim` file names,
   rejecting underscores and other Unicode digits.
+- Provide shared `auto`, `none`, `zstd`, `lz4`, and `lz4hc` sample compression
+  choices for every import command.
 - Load RadioML pickles with a restricted opcode interpreter that never calls a
   function named by the file, accepts only plain integer and floating-point
   arrays, checks declared array sizes against the file size before

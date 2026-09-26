@@ -70,12 +70,16 @@ before truncating it to the member's declared size. A member's declared size
 must match its `.tim` header. The importer inflates at most one byte past
 that size, and ignores any further compressed data in the member's stream.
 
-Import an extracted CSPB.ML.2018R2 dataset and its truth file:
+The following command is recommended for an extracted CSPB.ML.2018R2 dataset.
+It uses Blosc with Zstandard at a balanced compression level, retains automatic
+sharding, and imports the published truth file:
 
 ```bash
 sigmf-zarr import cspb CSPB.ML.2018R2 cspb.zarr \
   --truth-file signal_record_C_2023.txt \
-  --source-dataset CSPB.ML.2018R2
+  --source-dataset CSPB.ML.2018R2 \
+  --sample-compression zstd \
+  --sample-compression-level 3
 ```
 
 The source directory may instead contain the downloaded batch ZIP files:
@@ -126,6 +130,10 @@ targeting approximately 256 KiB and physical shards targeting approximately 4
 MiB. Use `--sample-shard-batch` to override the derived item count. Zarr
 format 2 stores and Zarr format 3 imports with `--no-sample-sharding` use
 sample-major chunks targeting approximately 4 MiB instead.
+
+Sample compression defaults to Zstandard. Select `zstd`, `lz4`, or `lz4hc` to
+use the corresponding Blosc algorithm. Use `--sample-compression-level` to set
+the Blosc level from 0 through 9, or select `none` to disable compression.
 
 ## Truth metadata
 

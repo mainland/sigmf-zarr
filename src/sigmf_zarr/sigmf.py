@@ -31,7 +31,7 @@ from sigmf.sigmffile import (
     fromfile,
     get_sigmf_filenames,
 )
-from zarr.core.array import ShardsLike
+from zarr.core.array import CompressorLike, ShardsLike
 
 from sigmf_zarr._dtype import (
     _complex_from_iq,
@@ -1521,6 +1521,7 @@ def _write_sigmf_recording(
     source: _SigMFSource,
     *,
     sample_storage: tuple[tuple[int, ...], ShardsLike | None],
+    sample_compressor: CompressorLike,
     overwrite_recording: bool,
 ) -> SigMFRecording:
     """Store a checked SigMF recording inside an import transaction.
@@ -1529,6 +1530,7 @@ def _write_sigmf_recording(
         store: Target store.
         source: Checked source recording.
         sample_storage: Resolved chunk shape and optional shard shape.
+        sample_compressor: Optional sample-array compressor.
         overwrite_recording: Whether to replace an existing recording.
 
     Returns:
@@ -1549,6 +1551,7 @@ def _write_sigmf_recording(
         annotations=source.annotations,
         sample_chunks=sample_chunks,
         sample_shards=sample_shards,
+        sample_compressor=sample_compressor,
         overwrite=overwrite_recording,
     )
     written_digest = hashlib.sha512()
@@ -1610,6 +1613,7 @@ def import_sigmf(
     sample_chunks: tuple[int, ...] | None = None,
     sample_shards: ShardsLike | None = None,
     automatic_sharding: bool = True,
+    sample_compressor: CompressorLike = "auto",
     zarr_format: ZarrFormat | None = None,
 ) -> SigMFRecording:
     """Import one standard SigMF recording into a SigMF-Zarr store.
@@ -1638,6 +1642,7 @@ def import_sigmf(
         sample_shards: Optional sample-array shard shape.
         automatic_sharding: Whether to derive format-3 shards when explicit
             shards are not supplied.
+        sample_compressor: Optional sample-array compressor.
         zarr_format: Optional physical Zarr format requirement. Existing stores
             are auto-detected when omitted. New stores default to Zarr format
             3.
@@ -1665,6 +1670,7 @@ def import_sigmf(
             store,
             source,
             sample_storage=sample_storage,
+            sample_compressor=sample_compressor,
             overwrite_recording=overwrite_recording,
         )
         store._update_metadata_integrity_when_complete()
@@ -2324,6 +2330,7 @@ def import_sigmf_archive(
     sample_chunks: tuple[int, ...] | None = None,
     sample_shards: ShardsLike | None = None,
     automatic_sharding: bool = True,
+    sample_compressor: CompressorLike = "auto",
     zarr_format: ZarrFormat | None = None,
 ) -> SigMFZarrStore:
     """Import a standard SigMF archive into a SigMF-Zarr store.
@@ -2344,6 +2351,7 @@ def import_sigmf_archive(
             recording.
         automatic_sharding: Whether to derive format-3 shards for imported
             recordings when explicit shards are not supplied.
+        sample_compressor: Optional sample-array compressor.
         zarr_format: Optional physical Zarr format requirement. Existing stores
             are auto-detected when omitted. New stores default to Zarr format
             3.
@@ -2424,6 +2432,7 @@ def import_sigmf_archive(
                     store,
                     source,
                     sample_storage=storage,
+                    sample_compressor=sample_compressor,
                     overwrite_recording=overwrite_recording,
                 )
 
