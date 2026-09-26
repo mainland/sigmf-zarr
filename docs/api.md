@@ -195,3 +195,10 @@ for constructor options, transforms, worker handling, and validation.
 .. automodule:: sigmf_zarr.pytorch
    :members:
 ```
+
+## Experiment manifests
+
+```{eval-rst}
+.. automodule:: sigmf_zarr.experiments
+   :members: dataset_manifest
+```
