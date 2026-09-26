@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -30,6 +32,23 @@ def app() -> QApplication:
     app = QApplication.instance() or QApplication([])
     assert isinstance(app, QApplication)
     return app
+
+
+def wait_for(app: QApplication, predicate: Callable[[], bool]) -> None:
+    """Process GUI events until a condition succeeds or a test times out.
+
+    This operation raises `AssertionError` if the operation does not complete
+    within ten seconds.
+
+    Args:
+        app: Qt application.
+        predicate: Completion condition.
+    """
+    deadline = time.monotonic() + 10
+    while not predicate() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert predicate(), "Timed out waiting for the viewer"
 
 
 def test_metrics_and_spectrum() -> None:

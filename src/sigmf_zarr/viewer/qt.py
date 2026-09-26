@@ -7,12 +7,20 @@ numerical metrics remain usable without importing this module.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from html import escape
+from threading import Event
+from typing import cast
 
+import numpy as np
 from PySide6.QtCore import QPoint, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QHBoxLayout,
+    QLabel,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -25,6 +33,7 @@ from matplotlib.backends.backend_qtagg import (  # isort: skip
 from matplotlib.backends.backend_qt import (  # isort: skip
     NavigationToolbar2QT,
 )
+from dataclasses import dataclass
 
 from matplotlib.backend_bases import Event as MatplotlibEvent
 from matplotlib.backend_bases import MouseButton, MouseEvent, PickEvent
@@ -37,9 +46,91 @@ from sigmf_zarr.viewer.data import (
     SampleWindow,
 )
 from sigmf_zarr.viewer.overlays import RegionPatch
+from sigmf_zarr.viewer.plots import (
+    overview_spectrogram,
+    spectrogram,
+)
+from sigmf_zarr.viewer.presentation import (
+    PlotOptions,
+    PreparedLayouts,
+)
+from sigmf_zarr.viewer.regions import Region
+from sigmf_zarr.viewer.windows import WINDOW_LABELS, WindowFunction
+
+Metric = Callable[[SampleWindow], float | str]
+"""Worker-thread function calculating a metric for the selected window."""
 
 Draw = Callable[[Figure, SampleWindow], None]
 """GUI-thread function drawing a selected window into a cleared figure."""
+
+
+def _metric_values(
+    view: SampleWindow | OverviewWindow,
+    metrics: Mapping[str, Metric],
+    custom: bool,
+    stop: Event,
+) -> dict[str, float | str]:
+    """Evaluate raw callbacks or use metrics reduced over every source sample.
+
+    Args:
+        view: Raw samples or explicit reduced data.
+        metrics: Registered raw-sample callbacks.
+        custom: Whether callbacks replace the built-in metrics.
+        stop: Cooperative cancellation flag.
+
+    Returns:
+        Metric values or per-metric explanations.
+    """
+    if isinstance(view, OverviewWindow):
+        if custom:
+            return dict.fromkeys(metrics, "Zoom in for raw-sample metrics")
+        return {
+            "Mean power": view.signal.mean_power,
+            "RMS": float(np.sqrt(view.signal.mean_power)),
+            "Peak magnitude": view.signal.peak_magnitude,
+        }
+    results: dict[str, float | str] = {}
+    for title, metric in metrics.items():
+        if stop.is_set():
+            break
+        try:
+            results[title] = metric(view)
+        except Exception as exc:
+            # Some exceptions, such as MemoryError, have no message.
+            results[title] = f"Error: {str(exc) or type(exc).__name__}"
+    return results
+
+
+@dataclass(frozen=True)
+class _LoadedWindow:
+    """Window data with display text and regions prepared in a worker."""
+
+    view: SampleWindow | OverviewWindow
+    """Raw samples or reduced data."""
+
+    metrics: dict[str, float | str]
+    """Metric values or per-metric explanations."""
+
+    count: int
+    """Number of represented samples."""
+
+    layouts: PreparedLayouts
+    """Capture segments and regions derived for the window."""
+
+    regions: tuple[Region, ...]
+    """Regions in source order."""
+
+    ordered: tuple[Region, ...]
+    """The same regions in order of their first sample."""
+
+    axis_modes: tuple[bool, bool, bool]
+    """Whether the sample, time, and timestamp axis modes apply."""
+
+    index_text: str
+    """One-line summary of the displayed index values."""
+
+    texts: dict[str, str]
+    """Bounded metadata text by viewer attribute name."""
 
 
 class MetadataText(QPlainTextEdit):
@@ -391,4 +482,305 @@ class MatplotlibPanel(QWidget):
             self.region_picked.emit(key)
 
 
-__all__ = ["Draw", "MatplotlibPanel", "MetadataText"]
+class SpectrogramPanel(MatplotlibPanel):
+    """Reusable spectrogram with local FFT and color-scale controls."""
+
+    analysis_changed = Signal()
+    """Request a new overview after changing FFT length or overlap."""
+
+    _overview: OverviewWindow | None
+    """Last reduced interval, if the selection exceeds the raw sample limit."""
+
+    _analysis_pending: bool
+    """Preserve the view when replacement FFT powers arrive."""
+
+    _frequency_source: tuple[object, ...] | None
+    """Source identity associated with retained frequency limits."""
+
+    _frequency_limits: tuple[float, float] | None
+    """Frequency zoom retained when the scrubber changes sample intervals."""
+
+    fft_size: QComboBox
+    """Requested FFT size, or automatic sizing for the selected window."""
+
+    overlap: QComboBox
+    """Fraction of overlap between consecutive FFT frames."""
+
+    window_function: QComboBox
+    """Periodic FFT window selected for spectral analysis."""
+
+    dynamic_range: QDoubleSpinBox
+    """Color range below the maximum, in dB."""
+
+    colormap: QComboBox
+    """Selected standard colormap applied to raw and reduced views."""
+
+    maximum_db: QDoubleSpinBox
+    """Fixed color maximum when automatic scaling is disabled."""
+
+    auto_level: QCheckBox
+    """Whether the color maximum follows the selected window's peak."""
+
+    _window: SampleWindow | None
+    """Last selected window, reused when display settings change."""
+
+    options: PlotOptions
+    """Coordinate mapping and overlay visibility shared with other panels."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        options: PlotOptions | None = None,
+    ) -> None:
+        """Create a spectrogram without accessing storage.
+
+        Args:
+            parent: Optional Qt parent.
+            options: Shared sample-axis and region visibility settings.
+        """
+        self._window = None
+        self.options = options or PlotOptions()
+        self._overview = None
+        self._analysis_pending = False
+        self._frequency_source = None
+        self._frequency_limits = None
+        super().__init__(self._draw_spectrogram, parent)
+        controls = QHBoxLayout()
+        self.fft_size = QComboBox()
+        self.fft_size.addItems(
+            [
+                "Auto",
+                "32",
+                "64",
+                "128",
+                "256",
+                "512",
+                "1024",
+                "2048",
+                "4096",
+                "8192",
+            ]
+        )
+        self.overlap = QComboBox()
+        self.overlap.addItems(["0%", "50%", "75%", "87.5%"])
+        self.overlap.setCurrentText("50%")
+        self.window_function = QComboBox()
+        for value, name in WINDOW_LABELS.items():
+            self.window_function.addItem(name, value)
+        self.colormap = QComboBox()
+        self.colormap.addItems(
+            ["magma", "viridis", "inferno", "cividis", "gray"]
+        )
+        self.colormap.setCurrentText("magma")
+        self.colormap.setMinimumContentsLength(10)
+        self.colormap.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.dynamic_range = QDoubleSpinBox()
+        self.dynamic_range.setRange(1, 300)
+        self.dynamic_range.setValue(80)
+        self.dynamic_range.setSuffix(" dB")
+        self.maximum_db = QDoubleSpinBox()
+        self.maximum_db.setRange(-300, 300)
+        self.maximum_db.setSuffix(" dB")
+        self.auto_level = QCheckBox("Auto level")
+        self.auto_level.setChecked(True)
+        for label, widget in (
+            ("FFT", self.fft_size),
+            ("Overlap", self.overlap),
+            ("Window", self.window_function),
+        ):
+            controls.addWidget(QLabel(label))
+            controls.addWidget(widget)
+        controls.addStretch()
+        colors = QHBoxLayout()
+        for label, color_widget in (
+            ("Colormap", self.colormap),
+            ("Range", self.dynamic_range),
+            ("Maximum", self.maximum_db),
+        ):
+            colors.addWidget(QLabel(label))
+            colors.addWidget(color_widget)
+        colors.addWidget(self.auto_level)
+        colors.addStretch()
+        cast(QVBoxLayout, self.layout()).insertLayout(0, controls)
+        cast(QVBoxLayout, self.layout()).insertLayout(1, colors)
+        self.fft_size.currentTextChanged.connect(self._analysis_refresh)
+        self.overlap.currentTextChanged.connect(self._analysis_refresh)
+        self.window_function.currentTextChanged.connect(self._analysis_refresh)
+        self.colormap.currentTextChanged.connect(self._colormap_changed)
+        self.dynamic_range.valueChanged.connect(self._refresh)
+        self.maximum_db.valueChanged.connect(self._refresh)
+        self.auto_level.toggled.connect(self._refresh)
+        self.maximum_db.setEnabled(False)
+
+    def set_window(self, window: SampleWindow | None) -> None:
+        """Cache the selection and redraw or clear the spectrogram.
+
+        Args:
+            window: Selected samples, or None to discard the old selection.
+        """
+        self._window = window
+        self._overview = None
+        self._analysis_pending = False
+        with self._frequency_view(window):
+            super().set_window(window)
+
+    @contextmanager
+    def _frequency_view(self, window: SampleWindow | None) -> Iterator[None]:
+        """Retain frequency limits across sample ranges of the same signal.
+
+        Args:
+            window: Replacement window, or None while a selection loads.
+
+        Yields:
+            Control to the drawing operation.
+        """
+        if self.figure.axes and self._frequency_source is not None:
+            self._frequency_limits = self.figure.axes[0].get_ylim()
+        if window is not None:
+            # Frequency zoom belongs to the signal, not its selected time
+            # range. Omit start/count while distinguishing items and channels.
+            key = (
+                window.recording,
+                window.item,
+                tuple(sorted(window.coordinates.items())),
+            )
+            if key != self._frequency_source:
+                self._frequency_limits = None
+            self._frequency_source = key
+        yield
+        if (
+            window is not None
+            and self._frequency_limits is not None
+            and self.figure.axes
+        ):
+            self.figure.axes[0].set_ylim(self._frequency_limits)
+
+    def analysis_settings(self) -> tuple[int | None, float, WindowFunction]:
+        """Return the requested analysis settings.
+
+        Returns:
+            FFT length, or None for automatic sizing, fractional overlap, and
+            the periodic window name.
+        """
+        size = self.fft_size.currentText()
+        return (
+            None if size == "Auto" else int(size),
+            float(self.overlap.currentText().rstrip("%")) / 100,
+            cast(WindowFunction, self.window_function.currentData()),
+        )
+
+    def set_overview(self, window: OverviewWindow) -> None:
+        """Display a reduced interval using its precomputed FFT powers.
+
+        Args:
+            window: Reduced interval matching the analysis settings.
+        """
+        self._window = None
+        self._overview = window
+        self._last_view = window
+        with (
+            self._frequency_view(window.context),
+            self.preserve_view(enabled=self._analysis_pending),
+        ):
+            self.figure.clear()
+            overview_spectrogram(
+                self.figure,
+                window,
+                dynamic_range=self.dynamic_range.value(),
+                maximum_db=None
+                if self.auto_level.isChecked()
+                else self.maximum_db.value(),
+                cmap=self.colormap.currentText(),
+                options=self.options,
+            )
+            self._remember_view()
+        self._analysis_pending = False
+        self._update_level()
+        self.canvas.draw_idle()
+
+    def _refresh(self) -> None:
+        """Redraw cached samples after changing a display setting."""
+        self.maximum_db.setEnabled(not self.auto_level.isChecked())
+        if self._overview is not None:
+            size, overlap, window_function = self.analysis_settings()
+            size = size or 256
+            hop = max(1, size - int(size * overlap))
+            if (size, hop, window_function) != (
+                self._overview.signal.fft_size,
+                self._overview.signal.hop,
+                self._overview.signal.window_function,
+            ):
+                return
+            else:
+                with self.preserve_view():
+                    self.set_overview(self._overview)
+            return
+        with self.preserve_view():
+            super().set_window(self._window)
+
+    def _analysis_refresh(self) -> None:
+        """Redraw raw data and notify consumers of new analysis settings."""
+        if self._overview is not None:
+            self._analysis_pending = True
+        else:
+            self._refresh()
+        self.analysis_changed.emit()
+
+    def _colormap_changed(self, name: str) -> None:
+        """Recolor existing artists without recomputing data or resetting zoom.
+
+        Args:
+            name: Registered Matplotlib colormap name.
+        """
+        if self.figure.axes:
+            axes = self.figure.axes[0]
+            for artist in (*axes.images, *axes.collections):
+                artist.set_cmap(name)
+            self.canvas.draw_idle()
+
+    def _draw_spectrogram(self, figure: Figure, window: SampleWindow) -> None:
+        """Apply panel settings to the standalone spectrogram drawing function.
+
+        Args:
+            figure: Figure cleared by the panel.
+            window: Cached sample window.
+        """
+        size = self.fft_size.currentText()
+        spectrogram(
+            figure,
+            window,
+            fft_size=None if size == "Auto" else int(size),
+            window_function=cast(
+                WindowFunction, self.window_function.currentData()
+            ),
+            overlap=float(self.overlap.currentText().rstrip("%")) / 100,
+            dynamic_range=self.dynamic_range.value(),
+            maximum_db=None
+            if self.auto_level.isChecked()
+            else self.maximum_db.value(),
+            cmap=self.colormap.currentText(),
+            options=self.options,
+        )
+        self._update_level()
+
+    def _update_level(self) -> None:
+        """Remember the automatic level for a later switch to fixed scaling."""
+        axes = self.figure.axes[0]
+        artists = list(axes.images) + list(axes.collections)
+        if self.auto_level.isChecked() and artists:
+            maximum = artists[0].get_clim()[1]
+            self.maximum_db.blockSignals(True)
+            self.maximum_db.setValue(maximum)
+            self.maximum_db.blockSignals(False)
+
+
+__all__ = [
+    "Draw",
+    "MatplotlibPanel",
+    "MetadataText",
+    "Metric",
+    "SpectrogramPanel",
+]
