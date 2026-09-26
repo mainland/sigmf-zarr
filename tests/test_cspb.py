@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import struct
+import tracemalloc
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, BadZipFile, ZipFile
 
 import numpy as np
 import numpy.typing as npt
@@ -96,6 +98,52 @@ def test_load_psk_mixtures_single_and_two_signal_truth(tmp_path: Path) -> None:
     assert tuple(
         signal.source_signal_index for signal in truth.records[60001].signals
     ) == (1, 2)
+
+
+def test_directory_import_protects_each_physical_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass each inspected file to the guard before opening the destination.
+
+    Args:
+        tmp_path: Temporary source directory.
+        monkeypatch: Capture the input list at the import target boundary.
+    """
+    directory = tmp_path / "samples"
+    directory.mkdir()
+    data = _complex_tim_bytes(np.ones(4, dtype=np.complex64))
+    direct = directory / "signal_1.tim"
+    direct.write_bytes(data)
+    batch = directory / "batch.zip"
+    with ZipFile(batch, "w") as archive:
+        archive.writestr("signal_2.tim", data)
+        archive.writestr("signal_3.tim", data)
+    empty = directory / "empty.zip"
+    with ZipFile(empty, "w"):
+        pass
+
+    class InputsCaptured(Exception):
+        """Stop before opening the target store."""
+
+    def capture(
+        target: Path, *, sources: Sequence[Path], **options: object
+    ) -> None:
+        """Check the set of inputs supplied for replacement protection.
+
+        Args:
+            target: Destination store path.
+            sources: Input paths protected during replacement.
+            **options: Additional store options.
+
+        Raises:
+            InputsCaptured: After recording the protected inputs.
+        """
+        assert set(sources) == {directory, direct, batch, empty}
+        raise InputsCaptured
+
+    monkeypatch.setattr("sigmf_zarr.cspb.open_import_store", capture)
+    with pytest.raises(InputsCaptured):
+        import_cspb_dataset(tmp_path / "output.zarr", directory)
 
 
 def test_import_cspb_directory_with_dense_truth_indexes(
@@ -310,6 +358,86 @@ def test_import_cspb_preserves_mixed_single_signal_truth(
     assert store.verify_integrity()
 
 
+def test_import_cspb_cleans_up_failed_recording_creation(
+    tmp_path: Path,
+) -> None:
+    """A rejected shard configuration must allow a valid retry.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    source = tmp_path / "signal_1.tim"
+    source.write_bytes(_complex_tim_bytes(np.arange(4, dtype=np.complex64)))
+    store_path = tmp_path / "store.zarr"
+    SigMFZarrStore.create(store_path)
+    with pytest.raises(ValueError, match="inner chunk size"):
+        import_cspb_dataset(store_path, source, sample_shards=(1, 1, 1))
+    assert SigMFZarrStore.open(store_path).list_recordings() == ()
+    store = import_cspb_dataset(store_path, source)
+    assert store.recordings["cspb"].samples.shape == (1, 2, 4)
+    assert store.verify_integrity()
+
+
+def test_import_cspb_failed_overwrite_restores_recording(
+    tmp_path: Path,
+) -> None:
+    """Restore an existing recording after a later input file fails.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "signal_1.tim").write_bytes(
+        _complex_tim_bytes(np.arange(4, dtype=np.complex64))
+    )
+    store_path = tmp_path / "store.zarr"
+    store = import_cspb_dataset(store_path, source)
+    original_samples = store.recordings["cspb"].samples[:]
+    original_hash = store.metadata_sha512
+    (source / "signal_2.tim").write_bytes(
+        _complex_tim_bytes(np.arange(3, dtype=np.complex64))
+    )
+    with pytest.raises(ValueError, match="shape"):
+        import_cspb_dataset(
+            store_path, source, batch_size=1, overwrite_recording=True
+        )
+    reopened = SigMFZarrStore.open(store_path)
+    np.testing.assert_array_equal(
+        reopened.recordings["cspb"].samples[:], original_samples
+    )
+    assert reopened.metadata_sha512 == original_hash
+    assert reopened.verify_integrity()
+
+
+def test_import_cspb_zip_checks_member_size_before_reading(
+    tmp_path: Path,
+) -> None:
+    """A member whose size disagrees with its header must be rejected.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    archive_path = tmp_path / "PM_Two_Batch_1.zip"
+    encoded = _complex_tim_bytes(np.ones(4, dtype=np.complex64))
+    # Declare one million samples while storing only four.
+    truncated = struct.pack("<ii", 2, 1_000_000) + encoded[8:]
+    with ZipFile(archive_path, "w") as archive:
+        archive.writestr("Batch/psk_mixtures_60001.tim", truncated)
+    truth_path = tmp_path / "PM_two_truth.txt"
+    truth_path.write_text(
+        "Index_60001 1 2 .25 -.1 3 1 10.0 .2 .1 4 2 5.0\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="header declares 8000008"):
+        import_cspb_dataset(
+            tmp_path / "dataset.zarr",
+            archive_path,
+            truth_paths=(truth_path,),
+        )
+
+
 def test_import_cspb_rejects_signal_index_beyond_int64(
     tmp_path: Path,
 ) -> None:
@@ -367,6 +495,56 @@ def test_load_cspb_truth_requires_ascii_numbers(
         load_cspb_truth(path)
 
 
+def test_import_cspb_requires_ascii_file_index(tmp_path: Path) -> None:
+    """Reject a `.tim` file name whose index uses non-ASCII digits.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    source = tmp_path / "source"
+    source.mkdir()
+    encoded = _complex_tim_bytes(np.arange(4, dtype=np.complex64))
+    (source / "signal_\u0661.tim").write_bytes(encoded)
+    store_path = tmp_path / "store.zarr"
+
+    with pytest.raises(ValueError, match="numeric index"):
+        import_cspb_dataset(store_path, source)
+
+    assert not store_path.exists()
+
+
+@pytest.mark.parametrize("container", ["directory", "zip"])
+def test_import_cspb_rejects_large_items_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container: str,
+) -> None:
+    """Check each file's declared size against the per-item limit.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest patch fixture.
+        container: Whether the `.tim` file is extracted or archived.
+    """
+    encoded = _complex_tim_bytes(np.arange(4, dtype=np.complex64))
+    if container == "zip":
+        source = tmp_path / "batch.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("signal_1.tim", encoded)
+    else:
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "signal_1.tim").write_bytes(encoded)
+    # The file holds four complex samples, or 32 bytes of float32 data.
+    monkeypatch.setattr(import_limits, "MAX_IMPORT_ITEM_BYTES", 31)
+    store_path = tmp_path / "store.zarr"
+
+    with pytest.raises(ValueError, match="importer limit"):
+        import_cspb_dataset(store_path, source)
+
+    assert not store_path.exists()
+
+
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_import_cspb_bounds_batches_by_bytes(
     tmp_path: Path,
@@ -417,6 +595,203 @@ def test_import_cspb_bounds_batches_by_bytes(
     samples = store.recordings["cspb"].samples[:]
     np.testing.assert_array_equal(samples[:, 0], signals.real)
     np.testing.assert_array_equal(samples[:, 1], signals.imag)
+
+
+def _zip_with_bad_crc(path: Path) -> None:
+    """Write a ZIP batch whose second member fails its CRC check.
+
+    Args:
+        path: ZIP archive path.
+    """
+    first = _complex_tim_bytes(np.arange(4, dtype=np.complex64))
+    second = _complex_tim_bytes(np.arange(4, 8, dtype=np.complex64))
+    with ZipFile(path, "w") as archive:
+        archive.writestr("signal_1.tim", first)
+        archive.writestr("signal_2.tim", second)
+    contents = bytearray(path.read_bytes())
+    # Stored members hold their bytes verbatim. Change the final sample.
+    offset = contents.rindex(second) + len(second) - 1
+    contents[offset] ^= 0xFF
+    path.write_bytes(bytes(contents))
+
+
+def test_import_cspb_rejects_corrupt_zip_member(tmp_path: Path) -> None:
+    """A CRC failure must raise `ValueError` and remove the new store.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    archive_path = tmp_path / "batch.zip"
+    _zip_with_bad_crc(archive_path)
+    store_path = tmp_path / "store.zarr"
+    with pytest.raises(ValueError, match="Corrupt CSPB archive") as failure:
+        import_cspb_dataset(store_path, archive_path)
+    assert isinstance(failure.value.__cause__, BadZipFile)
+    assert not store_path.exists()
+
+
+def _deflate_member_with_extra_data(
+    path: Path, member: bytes, extra: int
+) -> None:
+    """Write a ZIP whose deflate stream holds more than its member declares.
+
+    The local and central headers declare the size and CRC of `member`, but the
+    compressed stream continues with `extra` zero bytes.
+
+    Args:
+        path: ZIP archive path.
+        member: Declared member contents.
+        extra: Number of undeclared bytes after `member`.
+    """
+    with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("signal_1.tim", member + bytes(extra))
+    contents = bytearray(path.read_bytes())
+    fields = struct.pack("<I", zlib.crc32(member))
+    size = struct.pack("<I", len(member))
+    central = contents.index(b"PK\x01\x02")
+    # The local header holds the CRC at 14 and the size at 22. The central
+    # header holds them at 16 and 24.
+    contents[14:18] = fields
+    contents[22:26] = size
+    contents[central + 16 : central + 20] = fields
+    contents[central + 24 : central + 28] = size
+    path.write_bytes(bytes(contents))
+
+
+def test_import_cspb_inflates_zip_members_only_to_declared_size(
+    tmp_path: Path,
+) -> None:
+    """Stop inflating a deflate member at the size that its header declares.
+
+    The member's stream holds 32 MiB beyond the declared `.tim` file. The
+    import must not decompress it.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    values = np.arange(4, dtype=np.complex64)
+    archive_path = tmp_path / "batch.zip"
+    _deflate_member_with_extra_data(
+        archive_path, _complex_tim_bytes(values), 32 * 1024 * 1024
+    )
+
+    tracemalloc.start()
+    try:
+        store = import_cspb_dataset(tmp_path / "store.zarr", archive_path)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 8 * 1024 * 1024
+    samples = store.recordings["cspb"].samples[:]
+    np.testing.assert_array_equal(samples[0, 0], values.real)
+    np.testing.assert_array_equal(samples[0, 1], values.imag)
+
+
+def _zip_member_with_fields(
+    path: Path, *, method: int | None = None, flags: int = 0
+) -> None:
+    """Write a stored ZIP member, then change its method and flag fields.
+
+    Args:
+        path: ZIP archive path.
+        method: Compression method to declare, or `None` to keep it.
+        flags: General-purpose flag bits to set.
+    """
+    encoded = _complex_tim_bytes(np.arange(4, dtype=np.complex64))
+    with ZipFile(path, "w") as archive:
+        archive.writestr("signal_1.tim", encoded)
+    contents = bytearray(path.read_bytes())
+    central = contents.index(b"PK\x01\x02")
+    # The local header holds the flags at 6 and the method at 8. The central
+    # header holds them at 8 and 10.
+    for flag_offset in (6, central + 8):
+        (current,) = struct.unpack_from("<H", contents, flag_offset)
+        struct.pack_into("<H", contents, flag_offset, current | flags)
+        if method is not None:
+            struct.pack_into("<H", contents, flag_offset + 2, method)
+    path.write_bytes(bytes(contents))
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("bzip2", "method 12"),
+        ("lzma", "method 14"),
+        ("corrupt-lzma", "method 14"),
+        ("deflate64", "method 9"),
+        ("encrypted", "encrypted"),
+    ],
+)
+def test_import_cspb_rejects_unbounded_zip_members(
+    tmp_path: Path,
+    kind: str,
+    message: str,
+) -> None:
+    """Reject members that cannot be read with bounded memory.
+
+    CPython decompresses a whole bzip2 or LZMA stream before truncating it, and
+    cannot read deflate64 or encrypted members. Every case must raise
+    `ValueError` before the store is created.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        kind: Kind of member to write.
+        message: Expected error text.
+    """
+    archive_path = tmp_path / "batch.zip"
+    encoded = _complex_tim_bytes(np.arange(4, dtype=np.complex64))
+    if kind in {"bzip2", "lzma"}:
+        compression = ZIP_BZIP2 if kind == "bzip2" else ZIP_LZMA
+        with ZipFile(archive_path, "w", compression=compression) as archive:
+            archive.writestr("signal_1.tim", encoded)
+    elif kind == "corrupt-lzma":
+        _zip_member_with_fields(archive_path, method=ZIP_LZMA)
+    elif kind == "deflate64":
+        _zip_member_with_fields(archive_path, method=9)
+    else:
+        _zip_member_with_fields(archive_path, flags=0x01)
+    store_path = tmp_path / "store.zarr"
+
+    with pytest.raises(ValueError, match=message):
+        import_cspb_dataset(store_path, archive_path)
+
+    assert not store_path.exists()
+
+
+@pytest.mark.parametrize("target", ["file", "directory", "missing"])
+def test_import_cspb_rejects_symbolic_links(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    """Refuse to follow a link out of a source directory.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        target: Kind of object that the link names.
+    """
+    encoded = _complex_tim_bytes(np.arange(4, dtype=np.complex64))
+    source = tmp_path / "source"
+    outside = tmp_path / "outside"
+    source.mkdir()
+    outside.mkdir()
+    (source / "signal_1.tim").write_bytes(encoded)
+    (outside / "signal_2.tim").write_bytes(encoded)
+    link, destination = {
+        "file": (source / "signal_2.tim", outside / "signal_2.tim"),
+        "directory": (source / "more", outside),
+        "missing": (source / "signal_3.tim", outside / "missing.tim"),
+    }[target]
+    try:
+        link.symlink_to(destination)
+    except OSError as exc:
+        pytest.skip(f"cannot create symbolic links: {exc}")
+    store_path = tmp_path / "store.zarr"
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        import_cspb_dataset(store_path, source)
+
+    assert not store_path.exists()
 
 
 @pytest.mark.parametrize(
