@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -11,15 +14,32 @@ import pytest
 from sigmf_zarr import (
     SigMFZarrStore,
     import_radioml2016_dataset,
+    verify_inputs,
 )
 from sigmf_zarr.store import ZarrFormat
 
 torch = pytest.importorskip("torch")
+from torch import nn  # noqa: E402
 
 from examples.radioml_train import (  # noqa: E402
     create_split,
+    make_loader,
     make_model,
+    run_epoch,
 )
+from sigmf_zarr.pytorch import RecordingDataset  # noqa: E402
+
+
+def _is_training(model: nn.Module) -> bool:
+    """Read the training flag without retaining an earlier type narrowing.
+
+    Args:
+        model: Model to inspect.
+
+    Returns:
+        Whether the model is in training mode.
+    """
+    return model.training
 
 
 @pytest.fixture(params=[2, 3])
@@ -74,6 +94,148 @@ def test_split_stratification_and_independence(imported: Path) -> None:
     with pytest.raises(ValueError, match="already exists"):
         create_split(imported, recording="radioml2016", name="first", seed=1)
     assert np.array_equal(assignments, source.split("first").assignments[:])
+
+
+def test_training_updates_and_weighted_evaluation(imported: Path) -> None:
+    """Update weights only during training and count partial batches correctly.
+
+    Args:
+        imported: Synthetic imported store.
+    """
+    create_split(imported, recording="radioml2016", name="holdout")
+    device = torch.device("cpu")
+    training = make_loader(
+        imported,
+        recording="radioml2016",
+        split="holdout",
+        partition="train",
+        batch_size=3,
+        workers=0,
+        seed=42,
+        device=device,
+    )
+    validation = make_loader(
+        imported,
+        recording="radioml2016",
+        split="holdout",
+        partition="validation",
+        batch_size=3,
+        workers=0,
+        seed=42,
+        device=device,
+    )
+    assert isinstance(training.dataset, RecordingDataset)
+    assert isinstance(validation.dataset, RecordingDataset)
+    assert not set(training.dataset.source_indices) & set(
+        validation.dataset.source_indices
+    )
+    batch = next(iter(training))
+    assert batch["targets"]["modulation"].dtype == torch.int64
+    assert batch["targets"]["snr_db"].dtype == torch.int16
+    assert batch["samples"].dtype == torch.float32
+    assert batch["samples"].device.type == "cpu"
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        model = make_model(2, sample_count=16)
+        # Zero logits yield log(2) loss and predict class zero for every item.
+        output = model[-1]
+        assert isinstance(output, nn.Linear)
+        with torch.no_grad():
+            output.weight.zero_()
+            output.bias.zero_()
+        before = {
+            name: value.clone() for name, value in model.state_dict().items()
+        }
+        evaluated = run_epoch(model, validation, device)
+        assert not model.training
+        assert evaluated.count == 8
+        assert evaluated.correct == 4
+        assert evaluated.report()["loss"] == pytest.approx(np.log(2))
+        assert evaluated.by_snr == {-4: [2, 4], 8: [2, 4]}
+        assert all(
+            torch.equal(before[name], value)
+            for name, value in model.state_dict().items()
+        )
+        trained = run_epoch(
+            model,
+            training,
+            device,
+            optimizer=torch.optim.Adam(model.parameters(), lr=1e-3),
+            max_batches=2,
+        )
+        assert _is_training(model)
+        assert trained.count == 6
+        loss = trained.report()["loss"]
+        assert isinstance(loss, float)
+        assert np.isfinite(loss)
+        assert any(
+            not torch.equal(before[name], value)
+            for name, value in model.state_dict().items()
+        )
+    finally:
+        torch.set_num_threads(threads)
+        training.dataset.close()
+        validation.dataset.close()
+
+
+def test_cli_training_with_spawn(imported: Path) -> None:
+    """Exercise the documented CLI, worker transforms, and full validation.
+
+    Args:
+        imported: Synthetic imported store.
+    """
+    create_split(imported, recording="radioml2016", name="holdout")
+    manifest_path = imported.parent / "experiment.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "examples.radioml_train",
+            "train",
+            str(imported),
+            "--split",
+            "holdout",
+            "--device",
+            "cpu",
+            "--workers",
+            "1",
+            "--epochs",
+            "1",
+            "--batch-size",
+            "3",
+            "--max-train-batches",
+            "1",
+            "--manifest",
+            str(manifest_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    configuration, epoch = [
+        json.loads(line) for line in result.stdout.splitlines()
+    ]
+    assert configuration["model"] == "VT-CNN2"
+    assert configuration["labels"] == ["BPSK", "QPSK"]
+    assert configuration["split"] == "holdout"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["selection"]["item_counts"] == {
+        "train": 32,
+        "validation": 8,
+    }
+    with SigMFZarrStore.open(imported, mode="r") as store:
+        assert verify_inputs(
+            store.recordings["radioml2016"], manifest["inputs"]
+        )
+    assert epoch["train"]["count"] == 3
+    assert epoch["validation"]["count"] == 8
+    assert set(epoch["validation"]["by_snr_db"]) == {"-4", "8"}
+    assert (
+        sum(row["count"] for row in epoch["validation"]["by_snr_db"].values())
+        == 8
+    )
 
 
 @pytest.mark.parametrize("fraction", [0.0, 1.0, float("nan")])
