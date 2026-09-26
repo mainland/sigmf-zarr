@@ -11,6 +11,44 @@ from sigmf_zarr.sigmf import export_sigmf, import_sigmf
 from sigmf_zarr.store import SigMFZarrStore
 
 
+@pytest.mark.parametrize("kind", ["indexes", "extensions", "channels"])
+def test_export_requires_permission_for_metadata_loss(
+    tmp_path: Path, kind: str
+) -> None:
+    """Reject omissions even with force, and report explicitly allowed loss.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        kind: Native metadata structure without a standard representation.
+    """
+    with SigMFZarrStore.create(tmp_path / "store.zarr") as store:
+        recording = store.recordings.create(
+            "rec",
+            sample_shape=(2, 4),
+            sample_axes=("channel", "time"),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        recording.set_samples(np.arange(8, dtype=np.float32).reshape(2, 4))
+        if kind == "indexes":
+            recording.add_index(
+                "label", np.arange(4), axis="time", field="test:label"
+            )
+        elif kind == "extensions":
+            recording.add_extension_array("test/calibration", [1, 2])
+        else:
+            recording.set_channel_metadata(0, {"test:antenna": "north"})
+        target = tmp_path / "output.sigmf-meta"
+        for force in (False, True):
+            with pytest.raises(ValueError, match="allow_lossy=True"):
+                export_sigmf(store, "rec", target, force=force)
+            assert not target.exists()
+            assert not target.with_suffix(".sigmf-data").exists()
+        with pytest.warns(UserWarning, match="Standard SigMF export omits"):
+            export_sigmf(store, "rec", target, allow_lossy=True)
+        assert target.exists()
+        assert recording.verify_sha512() is False
+
+
 @pytest.mark.parametrize(
     "kind",
     [
@@ -124,6 +162,6 @@ def test_export_rejects_unrepresented_header_bytes(tmp_path: Path) -> None:
         )
         target = tmp_path / "output.sigmf-meta"
         with pytest.raises(ValueError, match="header or trailing bytes"):
-            export_sigmf(store, "rec", target, force=True)
+            export_sigmf(store, "rec", target, allow_lossy=True, force=True)
         assert not target.exists()
         assert not target.with_suffix(".sigmf-data").exists()

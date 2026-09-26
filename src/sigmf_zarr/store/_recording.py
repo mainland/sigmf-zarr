@@ -46,6 +46,7 @@ from sigmf_zarr._dtype import (
     is_numeric_sample_dtype,
     logical_sample_dtype,
 )
+from sigmf_zarr.export_plan import _check_reserved_signal_fields
 from sigmf_zarr.integrity import (
     INTEGRITY_ALGORITHM,
     INTEGRITY_ATTR,
@@ -176,35 +177,6 @@ def _check_sample_index(value: object, *, name: str) -> None:
         raise ValueError(
             f"{name} must be a nonnegative integer at most {_INT64_MAX}"
         )
-
-
-def _check_reserved_signal_fields(
-    metadata: Mapping[str, object], *, namespace: str, name: str
-) -> None:
-    """Reject fields reserved by a namespace in captures and annotations.
-
-    Args:
-        metadata: SigMF document containing captures and annotations.
-        namespace: Namespace that defines no fields in those sections.
-        name: Context included in the failure message.
-
-    Raises:
-        ValueError: If a capture or annotation uses the namespace.
-    """
-    prefix = f"{namespace}:"
-    for section in ("captures", "annotations"):
-        entries = metadata.get(section)
-        if not isinstance(entries, list):
-            continue
-        for index, entry in enumerate(entries):
-            if not isinstance(entry, dict):
-                continue
-            reserved = sorted(key for key in entry if key.startswith(prefix))
-            if reserved:
-                raise ValueError(
-                    f"{name} does not accept reserved {prefix!r} fields in "
-                    f"{section} entry {index}: {reserved}"
-                )
 
 
 def _name_preview(names: Sequence[str]) -> str:

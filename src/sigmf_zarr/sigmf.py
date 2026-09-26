@@ -10,7 +10,10 @@ import os
 import stat
 import tarfile
 import tempfile
-from collections.abc import Iterator
+import warnings
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack
+from copy import deepcopy
 from os import PathLike
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +22,7 @@ import jsonschema
 import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
+from sigmf.error import SigMFFileError
 from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import (
     SigMFFile,
@@ -31,9 +35,16 @@ from zarr.core.array import ShardsLike
 from sigmf_zarr._dtype import (
     _complex_from_iq,
     equal_sample_values,
+    has_complex_iq_planes,
     logical_sample_dtype,
 )
-from sigmf_zarr._import_target import open_import_store
+from sigmf_zarr._import_target import (
+    open_import_store,
+)
+from sigmf_zarr.export_plan import (
+    _check_reserved_signal_fields,
+    project_item_indexes,
+)
 from sigmf_zarr.integrity import integrity_is_supported
 from sigmf_zarr.json import (
     JSONObject,
@@ -49,6 +60,7 @@ from sigmf_zarr.store import (
     ZarrFormat,
 )
 from sigmf_zarr.store._transaction import (
+    collection_import_transaction,
     recording_import_transaction,
     retained_backup_directory,
 )
@@ -199,6 +211,22 @@ def sigmf_dtype_to_zarr(
     return sample_dtype, ()
 
 
+def _validate_sigmf_sample_axes(sample_axes: tuple[str, ...]) -> None:
+    """Reject sample coordinates with no standard SigMF representation.
+
+    Args:
+        sample_axes: Semantic sample axes.
+
+    Raises:
+        ValueError: If an axis is not time, I/Q, or channel.
+    """
+    unsupported = sorted(set(sample_axes) - {"time", "iq", "channel"})
+    if unsupported:
+        raise ValueError(
+            f"Standard SigMF cannot represent sample axes {unsupported!r}"
+        )
+
+
 def coerce_samples_for_sigmf(
     samples: npt.ArrayLike,
     *,
@@ -214,16 +242,24 @@ def coerce_samples_for_sigmf(
         Array suitable for writing as standard SigMF sample data.
 
     Raises:
-        ValueError: If the axes disagree with the array shape, omit time, or
-            specify an I/Q dimension of a length other than two.
+        ValueError: If the shape or axes have no standard SigMF representation,
+            or an `iq` axis holds complex values.
     """
     array = np.asarray(samples)
     if sample_axes is None:
-        if array.ndim >= 1 and array.shape[-1] == 2:
+        # A trailing length-2 axis of real values holds I/Q pairs. Complex
+        # values are already complex samples.
+        if (
+            array.ndim >= 1
+            and array.shape[-1] == 2
+            and not np.iscomplexobj(array)
+        ):
             return _complex_from_iq(array[..., 0], array[..., 1])
         return array
 
     axes = tuple(sample_axes)
+    _validate_sigmf_sample_axes(axes)
+    _require_real_iq(array.dtype, axes)
     if len(axes) != array.ndim:
         raise ValueError(
             f"sample_axes {axes!r} do not match sample shape {array.shape!r}"
@@ -248,6 +284,27 @@ def coerce_samples_for_sigmf(
     return array
 
 
+def _require_real_iq(dtype: npt.DTypeLike, sample_axes: Sequence[str]) -> None:
+    """Reject complex values in a sample array with an `iq` axis.
+
+    The `iq` axis holds the in-phase and quadrature components as separate real
+    planes. A complex plane has no standard SigMF encoding, and combining two
+    of them would discard their imaginary parts.
+
+    Args:
+        dtype: Sample array dtype.
+        sample_axes: Semantic sample axes.
+
+    Raises:
+        ValueError: If `sample_axes` has an `iq` axis and `dtype` is complex.
+    """
+    if has_complex_iq_planes(dtype, sample_axes):
+        raise ValueError(
+            "A sample array with an 'iq' axis must have a real dtype, not "
+            f"{np.dtype(dtype)}"
+        )
+
+
 def _encode_sigmf_samples(
     samples: npt.ArrayLike,
     *,
@@ -266,8 +323,10 @@ def _encode_sigmf_samples(
 
     Raises:
         ValueError: If integer I/Q values cannot be represented by the declared
-            datatype.
+            datatype, or an `iq` axis holds complex values.
     """
+    _validate_sigmf_sample_axes(sample_axes)
+    _require_real_iq(np.asarray(samples).dtype, sample_axes)
     datatype = global_metadata.get("core:datatype")
     if not isinstance(datatype, str):
         return np.ascontiguousarray(
@@ -506,11 +565,14 @@ def _sigmf_num_channels(global_metadata: JSONObject) -> int:
     return num_channels
 
 
-def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
+def _prepare_export_global_metadata(
+    recording: SigMFRecording, *, metadata: JSONObject | None = None
+) -> JSONObject:
     """Return SigMF global metadata prepared for standard export.
 
     Args:
         recording: Recording being exported.
+        metadata: Optional resolved global metadata for a selected item.
 
     Returns:
         Stripped global metadata with `core:num_channels` validated against the
@@ -520,7 +582,11 @@ def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
         ValueError: If `core:num_channels` is not a positive integer or does
             not match the derived channel count.
     """
-    metadata = strip_zarr_metadata(recording.global_metadata)
+    metadata = strip_zarr_metadata(
+        recording.global_metadata if metadata is None else metadata
+    )
+    # Every export writes a conforming pair with matching filename stems.
+    metadata.pop("core:dataset", None)
     channel_count = recording.num_channels
     field = "core:num_channels"
     declared_value = metadata.get(field)
@@ -602,26 +668,72 @@ def _validate_sample_span(
     return end
 
 
-def _validate_export_metadata(recording: SigMFRecording) -> None:
+def _validate_export_metadata(
+    recording: SigMFRecording, *, metadata: JSONObject | None = None
+) -> None:
     """Validate sample-indexed metadata before standard SigMF export.
+
+    This operation raises `ValueError` if captures or annotations are
+    inconsistent with the exported sample count.
 
     Args:
         recording: Recording to validate.
+        metadata: Optional projected metadata for a selected item.
+    """
+    _validate_sample_metadata(
+        (
+            recording.global_metadata
+            if metadata is None
+            else json_object(metadata["global"], name="global")
+        ),
+        (
+            recording.captures
+            if metadata is None
+            else json_object_list(metadata["captures"], name="captures")
+        ),
+        (
+            recording.annotations
+            if metadata is None
+            else json_object_list(metadata["annotations"], name="annotations")
+        ),
+        sample_count=recording.sample_count,
+        remedy=(
+            " Update captures before export or pass force=True to export "
+            "anyway."
+        ),
+    )
+
+
+def _validate_sample_metadata(
+    global_info: JSONObject,
+    captures: Sequence[JSONObject],
+    annotations: Sequence[JSONObject],
+    *,
+    sample_count: int,
+    remedy: str = "",
+) -> None:
+    """Validate sample-indexed metadata against a sample count.
+
+    Args:
+        global_info: Global metadata with an optional `core:offset`.
+        captures: Capture entries.
+        annotations: Annotation entries.
+        sample_count: Number of samples that the metadata describes.
+        remedy: Text appended to the message for a stale capture count.
 
     Raises:
-        ValueError: If captures or annotations are inconsistent with the
-            exported sample count.
+        ValueError: If a sample index or count is not an integer, a span lies
+            outside the samples, or the last capture's `core:sample_count` does
+            not end at the last sample.
     """
-    sample_count = recording.sample_count
     sample_offset = _metadata_integer(
-        recording.global_metadata.get("core:offset", 0),
+        global_info.get("core:offset", 0),
         field="core:offset",
         label="global metadata",
     )
     if sample_offset < 0:
         raise ValueError("core:offset must be nonnegative")
     sample_end = sample_offset + sample_count
-    captures = recording.captures
     last_capture_end: int | None = None
 
     for index, capture in enumerate(captures):
@@ -634,7 +746,7 @@ def _validate_export_metadata(recording: SigMFRecording) -> None:
         if index == len(captures) - 1:
             last_capture_end = end
 
-    for index, annotation in enumerate(recording.annotations):
+    for index, annotation in enumerate(annotations):
         _validate_sample_span(
             annotation,
             sample_count=sample_count,
@@ -646,9 +758,7 @@ def _validate_export_metadata(recording: SigMFRecording) -> None:
         raise ValueError(
             "Capture metadata describes "
             f"{last_capture_end - sample_offset} samples, "
-            "but the recording contains "
-            f"{sample_count} samples. Update captures before export or pass "
-            "force=True to export anyway."
+            f"but the recording contains {sample_count} samples.{remedy}"
         )
 
 
@@ -678,19 +788,24 @@ def _sample_chunk_size(
 
 def _iter_sigmf_data_chunks(
     recording: SigMFRecording,
+    *,
+    item_index: int | None = None,
+    global_metadata: JSONObject | None = None,
 ) -> Iterator[npt.NDArray[Any]]:
     """Yield contiguous chunks in standard SigMF dataset byte order.
 
     Args:
         recording: Recording whose samples should be encoded.
+        item_index: Optional selected batch item.
+        global_metadata: Optional resolved sample encoding metadata.
 
     Yields:
         Contiguous arrays ready to be written to a ``.sigmf-data`` file.
 
     Raises:
-        ValueError: If the recording is batched or has no sample axis.
+        ValueError: If a batch has no selected item or has no sample axis.
     """
-    if recording.batched:
+    if recording.batched and item_index is None:
         raise ValueError(
             "Standard SigMF data encoding only supports unbatched recordings"
         )
@@ -706,13 +821,20 @@ def _iter_sigmf_data_chunks(
 
     for start in range(0, sample_count, chunk_size):
         stop = min(start + chunk_size, sample_count)
-        key: list[slice] = [slice(None)] * len(samples.shape)
+        key: list[slice | int] = [slice(None)] * len(samples.shape)
         key[time_axis] = slice(start, stop)
-        yield _encode_sigmf_samples(
+        if item_index is not None:
+            key[0] = item_index
+        chunk = _encode_sigmf_samples(
             samples[tuple(key)],
             sample_axes=sample_axes,
-            global_metadata=recording.global_metadata,
+            global_metadata=(
+                recording.global_metadata
+                if global_metadata is None
+                else global_metadata
+            ),
         )
+        yield chunk
 
 
 def calculate_sha512(recording: SigMFRecording) -> str:
@@ -763,6 +885,9 @@ def verify_sha512(recording: SigMFRecording) -> bool:
 def _write_sigmf_data_file(
     recording: SigMFRecording,
     data_path: Path,
+    *,
+    item_index: int | None = None,
+    global_metadata: JSONObject | None = None,
 ) -> str:
     """Write recording samples and calculate their SHA-512 by chunk.
 
@@ -772,13 +897,17 @@ def _write_sigmf_data_file(
     Args:
         recording: Recording whose samples should be exported.
         data_path: Target ``.sigmf-data`` path.
+        item_index: Optional selected batch item.
+        global_metadata: Optional resolved sample encoding metadata.
 
     Returns:
         Lowercase SHA-512 hexadecimal digest of the written file.
     """
     digest = hashlib.sha512()
     with data_path.open("wb") as handle:
-        for chunk in _iter_sigmf_data_chunks(recording):
+        for chunk in _iter_sigmf_data_chunks(
+            recording, item_index=item_index, global_metadata=global_metadata
+        ):
             encoded = chunk.tobytes()
             handle.write(encoded)
             digest.update(encoded)
@@ -1073,6 +1202,36 @@ def _validate_import_zarr_namespace(global_info: JSONObject) -> None:
         )
 
 
+def _check_export_loss(
+    recording: SigMFRecording, *, allow_lossy: bool
+) -> None:
+    """Require explicit permission to omit native metadata structures.
+
+    Args:
+        recording: Source recording.
+        allow_lossy: Whether omissions may be reported as warnings.
+
+    Raises:
+        ValueError: If export would discard metadata without permission.
+    """
+    omitted = []
+    if len(recording.indexes) or recording.indexes.attrs:
+        omitted.append("indexes")
+    if len(recording.extensions) or recording.extensions.attrs:
+        omitted.append("extension groups or arrays")
+    if "channel" in recording.sample_axes and any(
+        recording.channel_metadata(index)
+        for index in range(recording.num_channels)
+    ):
+        omitted.append("per-channel metadata")
+    if not omitted:
+        return
+    message = "Standard SigMF export omits " + ", ".join(omitted)
+    if not allow_lossy:
+        raise ValueError(message + ". Pass allow_lossy=True to omit them")
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
 def import_sigmf(
     store_path: str | PathLike[str],
     sigmf_path: str | PathLike[str],
@@ -1231,6 +1390,26 @@ def import_sigmf(
     return recording
 
 
+def _project_item_metadata(
+    recording: SigMFRecording, item_index: int
+) -> JSONObject:
+    """Resolve one independent item's captures into absolute sample indices.
+
+    This operation raises `ValueError` if capture or annotation coordinates are
+    malformed.
+
+    Args:
+        recording: Batched source recording.
+        item_index: Nonnegative item position.
+
+    Returns:
+        Detached metadata with sorted captures and annotations. Local captures
+        win at duplicate starts. Shared acquisition fields supply defaults, but
+        timestamps never carry into local captures or subsequent items.
+    """
+    return recording.signal(item_index).metadata
+
+
 def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
     """Check exported metadata against the SigMF schema before writing data.
 
@@ -1250,7 +1429,126 @@ def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
         ) from exc
 
 
-def export_sigmf(
+def _validate_export_integrity(
+    recording: SigMFRecording, *, samples: bool = True
+) -> None:
+    """Check declared internal hashes before planning or publishing samples.
+
+    Args:
+        recording: Source recording.
+        samples: Whether to verify the whole-recording sample hash. Exports of
+            one batch item skip it, because the hash covers every item. Chunk
+            CRC32C checks the selected item's reads, and export computes
+            `core:sha512` from the emitted bytes.
+
+    Raises:
+        ValueError: If integrity metadata is unsupported or does not match.
+    """
+    if recording.integrity and not integrity_is_supported(recording.integrity):
+        raise ValueError(
+            "Recording uses an unsupported internal integrity algorithm or "
+            "version"
+        )
+    if (
+        samples
+        and recording.sample_sha512 is not None
+        and recording.sample_sha512 != recording.calculate_sample_sha512()
+    ):
+        raise ValueError(
+            "Recording internal sample SHA-512 does not match current data"
+        )
+    if (
+        recording.metadata_sha512 is not None
+        and recording.metadata_sha512 != recording.calculate_metadata_sha512()
+    ):
+        raise ValueError(
+            "Recording internal metadata SHA-512 does not match current "
+            "metadata"
+        )
+
+
+def _export_metadata(
+    recording: SigMFRecording,
+    *,
+    item_index: int | None,
+    force: bool,
+    project_indexes: Sequence[str],
+) -> JSONObject:
+    """Prepare the same metadata for preflight and actual export.
+
+    Args:
+        recording: Source recording.
+        item_index: Optional selected batch item.
+        force: Whether stale sample spans are permitted.
+        project_indexes: Explicit indexes projected to extension JSON.
+
+    Returns:
+        Detached metadata ready for serialization.
+
+    Raises:
+        ValueError: If selection, layout, or metadata is incompatible.
+    """
+    _validate_sigmf_sample_axes(recording.sample_axes)
+    _require_real_iq(recording.sample_dtype, recording.sample_axes)
+    if recording.batched and item_index is None:
+        raise ValueError("Batched export requires item_index")
+    if item_index is not None and (
+        not recording.batched
+        or type(item_index) is not int
+        or not 0 <= item_index < len(recording)
+    ):
+        raise ValueError("item_index must select an existing batch item")
+    _check_reserved_signal_fields(
+        {
+            "captures": recording.captures,
+            "annotations": recording.annotations,
+        },
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
+    projected = (
+        None
+        if item_index is None
+        else _project_item_metadata(recording, item_index)
+    )
+    if not force:
+        _validate_export_metadata(recording, metadata=projected)
+    global_metadata = _prepare_export_global_metadata(
+        recording,
+        metadata=(
+            None
+            if projected is None
+            else json_object(projected["global"], name="global")
+        ),
+    )
+    metadata: dict[str, object] = {
+        "global": global_metadata,
+        "captures": recording.captures
+        if projected is None
+        else projected["captures"],
+        "annotations": recording.annotations
+        if projected is None
+        else projected["annotations"],
+    }
+
+    export_metadata = json_object(metadata, name="export metadata")
+    _check_reserved_signal_fields(
+        export_metadata,
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
+    _validate_import_metadata(export_metadata)
+    if not isinstance(global_metadata.get("core:datatype"), str):
+        raise ValueError("Export requires a declared core:datatype")
+    return project_item_indexes(
+        recording,
+        json_object(metadata, name="export metadata"),
+        project_indexes,
+        item_index,
+    )
+
+
+def export_sigmf(  # noqa: C901
     store: SigMFZarrStore,
     recording_name: str,
     output_path: str | PathLike[str],
@@ -1258,6 +1556,8 @@ def export_sigmf(
     overwrite: bool = False,
     pretty: bool = True,
     force: bool = False,
+    allow_lossy: bool = False,
+    item_index: int | None = None,
 ) -> Path:
     """Export one recording from a SigMF-Zarr store to standard SigMF files.
 
@@ -1269,21 +1569,33 @@ def export_sigmf(
         overwrite: Whether to replace existing target files.
         pretty: Whether to pretty-print metadata JSON.
         force: Whether to export even when sample-indexed metadata appears
-            stale.
+            stale. This does not permit metadata loss.
+        allow_lossy: Whether to warn and omit native indexes, extension arrays,
+            and per-channel metadata. Defaults to rejection.
+        item_index: Nonnegative item position to export from a batch. Each
+            selected item becomes a separate standard SigMF recording.
 
     Returns:
         Written `.sigmf-meta` path.
 
     Raises:
-        ValueError: If the recording is batched, target files already exist,
-            metadata is inconsistent with the exported sample count, or
-            metadata violates the SigMF schema.
+        ValueError: If a batch has no valid selected item, target files exist,
+            metadata cannot be preserved or violates the SigMF schema, or
+            sample coordinates are invalid.
     """
     recording = store.recordings.open(recording_name)
-    if recording.batched:
+    if recording.batched and item_index is None:
         raise ValueError(
-            "Standard SigMF export only supports unbatched recordings"
+            "Standard SigMF export only supports unbatched recordings "
+            "unless item_index is selected"
         )
+    if item_index is not None and (
+        not recording.batched
+        or type(item_index) is not int
+        or not 0 <= item_index < len(recording)
+    ):
+        raise ValueError("item_index must select an existing batch item")
+    _check_export_loss(recording, allow_lossy=allow_lossy)
     if recording.integrity and not integrity_is_supported(recording.integrity):
         raise ValueError(
             "Recording uses an unsupported internal integrity algorithm or "
@@ -1304,17 +1616,51 @@ def export_sigmf(
             "Recording internal metadata SHA-512 does not match current "
             "metadata"
         )
+    _check_reserved_signal_fields(
+        {
+            "captures": recording.captures,
+            "annotations": recording.annotations,
+        },
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
+    projected = (
+        None
+        if item_index is None
+        else _project_item_metadata(recording, item_index)
+    )
     if not force:
-        _validate_export_metadata(recording)
-    global_metadata = _prepare_export_global_metadata(recording)
+        _validate_export_metadata(recording, metadata=projected)
+    global_metadata = _prepare_export_global_metadata(
+        recording,
+        metadata=(
+            None
+            if projected is None
+            else json_object(projected["global"], name="global")
+        ),
+    )
     metadata: dict[str, object] = {
-        SigMFFile.GLOBAL_KEY: global_metadata,
-        SigMFFile.CAPTURE_KEY: list(recording.captures),
-        SigMFFile.ANNOTATION_KEY: list(recording.annotations),
+        "global": global_metadata,
+        "captures": recording.captures
+        if projected is None
+        else projected["captures"],
+        "annotations": recording.annotations
+        if projected is None
+        else projected["annotations"],
     }
 
-    _validate_import_metadata(json_object(metadata, name="export metadata"))
-    sigmf_file = SigMFFile(metadata=metadata)
+    export_metadata = json_object(metadata, name="export metadata")
+    _check_reserved_signal_fields(
+        export_metadata,
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
+    _validate_import_metadata(export_metadata)
+    sigmf_file = SigMFFile(metadata=deepcopy(metadata))
+    if "core:version" in global_metadata:
+        sigmf_file.set_global_field(
+            "core:version", global_metadata["core:version"]
+        )
     _validate_sigmf_schema(sigmf_file)
     meta_path = _metadata_path(output_path)
     data_path = meta_path.with_suffix(".sigmf-data")
@@ -1338,7 +1684,16 @@ def export_sigmf(
         tmp_path = Path(tmpdir)
         tmp_meta = tmp_path / meta_path.name
         tmp_data = tmp_path / data_path.name
-        exported_sha512 = _write_sigmf_data_file(recording, tmp_data)
+        exported_sha512 = (
+            _write_sigmf_data_file(recording, tmp_data)
+            if item_index is None
+            else _write_sigmf_data_file(
+                recording,
+                tmp_data,
+                item_index=item_index,
+                global_metadata=global_metadata,
+            )
+        )
         declared_sha512 = global_metadata.get(SHA512_KEY)
         if isinstance(declared_sha512, str) and not hmac.compare_digest(
             declared_sha512.lower(), exported_sha512
@@ -1370,6 +1725,86 @@ def export_sigmf(
     return meta_path
 
 
+def _archive_collection_recording_ids(
+    collection: StandardSigMFCollection,
+    meta_files: list[Path],
+) -> tuple[str, ...]:
+    """Resolve collection identifiers and verify their exact metadata files.
+
+    Args:
+        collection: Parsed standard collection metadata.
+        meta_files: Metadata files extracted from the source archive.
+
+    Returns:
+        Recording identifiers in collection order.
+
+    Raises:
+        SigMFFileError: If a stream is missing or its metadata hash differs.
+        ValueError: If a stream contains unsupported metadata.
+    """
+    by_name = {
+        path.name.removesuffix(".sigmf-meta"): path for path in meta_files
+    }
+    recording_ids: list[str] = []
+    for stream in collection.get_collection_field("core:streams", []):
+        if set(stream) - {"name", "hash"}:
+            raise ValueError("Unsupported metadata in collection core:streams")
+        name = Path(stream["name"]).name
+        if name not in by_name:
+            name = name.removesuffix(".sigmf-meta")
+        if name not in by_name:
+            raise SigMFFileError(f"Collection stream {name!r} is missing")
+        with by_name[name].open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha512").hexdigest()
+        declared = stream.get("hash")
+        if not isinstance(declared, str) or not hmac.compare_digest(
+            declared.lower(), digest
+        ):
+            raise SigMFFileError(
+                f"Collection stream {name!r} metadata hash does not match"
+            )
+        recording_ids.append(name)
+    return tuple(recording_ids)
+
+
+def _validate_archive_contents(
+    root: Path, meta_files: list[Path], collection_files: list[Path]
+) -> None:
+    """Reject archive members that import would otherwise discard.
+
+    Args:
+        root: Extracted archive root.
+        meta_files: Recording metadata files.
+        collection_files: Collection metadata files.
+
+    Raises:
+        ValueError: If the archive has no recordings, multiple collections, or
+            auxiliary files without a supported storage representation.
+    """
+    if not meta_files:
+        raise ValueError("No SigMF recordings in archive")
+    if len(collection_files) > 1:
+        raise ValueError("Multiple SigMF collections in one archive")
+    retained = set(meta_files + collection_files)
+    for path in meta_files:
+        with path.open(encoding="utf-8") as handle:
+            metadata = json_object(json.load(handle), name="SigMF metadata")
+        _validate_import_metadata(metadata)
+        global_info = json_object(metadata.get("global", {}), name="global")
+        dataset = global_info.get("core:dataset")
+        if isinstance(dataset, str):
+            retained.add(path.parent / dataset)
+        else:
+            retained.add(path.with_suffix(".sigmf-data"))
+    extra = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and path not in retained
+    )
+    if extra:
+        raise ValueError(f"Unsupported auxiliary SigMF archive files: {extra}")
+
+
 def import_sigmf_archive(
     store_path: str | PathLike[str],
     archive_source: str | PathLike[str],
@@ -1394,10 +1829,6 @@ def import_sigmf_archive(
 
     Returns:
         Updated SigMF-Zarr store.
-
-    Raises:
-        Exception: If importing the recording fails. The original exception
-            propagates after cleanup.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
@@ -1407,7 +1838,12 @@ def import_sigmf_archive(
             archive.extractall(tmp_path, filter="data")
 
         meta_files = sorted(tmp_path.rglob("*.sigmf-meta"))
+        target_names = tuple(
+            path.name.removesuffix(".sigmf-meta") for path in meta_files
+        )
+        _validate_archive_names(target_names)
         collection_files = sorted(tmp_path.rglob("*.sigmf-collection"))
+        _validate_archive_contents(tmp_path, meta_files, collection_files)
         collection_name: str | None = None
         collection_metadata: JSONObject | None = None
         recording_ids: tuple[str, ...] = ()
@@ -1416,29 +1852,40 @@ def import_sigmf_archive(
             with collection_file.open("r", encoding="utf-8") as handle:
                 metadata = cast(dict[str, object], json.load(handle))
             collection_obj = StandardSigMFCollection(
-                metadata=metadata,
+                metadata=deepcopy(metadata),
                 base_path=collection_file.parent,
+                skip_checksums=True,
             )
-            collection_info = cast(
-                JSONObject, collection_obj.get_collection_info()
+            collection_info = json_object(
+                metadata.get("collection"), name="collection"
             )
-            recording_ids = tuple(
-                Path(stream_name).stem.replace(".sigmf", "")
-                for stream_name in collection_obj.get_stream_names()
+            recording_ids = _archive_collection_recording_ids(
+                collection_obj, meta_files
             )
             collection_metadata = dict(collection_info)
             collection_metadata.pop("core:streams", None)
-            collection_name = collection_file.stem.replace(".sigmf", "")
+            collection_name = collection_file.name.removesuffix(
+                ".sigmf-collection"
+            )
 
         store = SigMFZarrStore(
             store_path,
             overwrite=overwrite_store,
             zarr_format=zarr_format,
         )
-        imported_names: list[str] = []
-        try:
+        with ExitStack() as rollback:
+            for name in target_names:
+                rollback.enter_context(
+                    recording_import_transaction(
+                        store, name, overwrite=overwrite_recordings
+                    )
+                )
+            if collection_name is not None:
+                rollback.enter_context(
+                    collection_import_transaction(store, collection_name)
+                )
             for meta_file in meta_files:
-                recording = import_sigmf(
+                import_sigmf(
                     store_path,
                     meta_file,
                     overwrite_store=False,
@@ -1446,7 +1893,6 @@ def import_sigmf_archive(
                     automatic_sharding=automatic_sharding,
                     zarr_format=zarr_format,
                 )
-                imported_names.append(recording.name)
 
             if collection_name is not None:
                 collection = store.collections.create(
@@ -1457,68 +1903,66 @@ def import_sigmf_archive(
                 )
                 collection.update_integrity()
             store._update_metadata_integrity_when_complete()
-        except Exception:
-            # Remove only recordings created by this archive operation.
-            for imported_name in reversed(imported_names):
-                if imported_name in store.recordings:
-                    store.recordings.remove(imported_name)
-            raise
 
     return store
 
 
-# File suffixes that name SigMF files, which a directory must not use.
-_SIGMF_FILE_SUFFIXES = (".sigmf-meta", ".sigmf-data", ".sigmf-collection")
+def _validate_archive_names(names: tuple[str, ...]) -> None:
+    """Require unique, flat archive filenames without path normalization.
+
+    Args:
+        names: Recording identifiers or a collection identifier.
+
+    Raises:
+        ValueError: If names collide or contain path components.
+    """
+    if len(set(names)) != len(names):
+        raise ValueError("Archive names must be unique")
+    for name in names:
+        if not name or Path(name).name != name or name in {".", ".."}:
+            raise ValueError("Archive names must be single path components")
 
 
-def export_sigmf_archive(
+def _archive_selection(
     store: SigMFZarrStore,
-    archive_target: str | PathLike[str],
     *,
-    recording_names: list[str] | tuple[str, ...] | None = None,
-    collection_name: str | None = None,
-    overwrite: bool = False,
-    pretty: bool = True,
-    force: bool = False,
-) -> Path:
-    """Export recordings from a SigMF-Zarr store to a standard archive.
+    recording_names: Sequence[str] | None,
+    collection_name: str | None,
+) -> tuple[tuple[str, ...], SigMFCollection | None]:
+    """Resolve and check the recordings and collection for archive export.
+
+    This operation raises `KeyError` if the selected collection does not exist.
 
     Args:
         store: Source SigMF-Zarr store.
-        archive_target: Target `.sigmf` archive path.
-        recording_names: Optional recording names to export. When omitted, all
-            recordings are exported.
-        collection_name: Optional collection to include in the archive.
-        overwrite: Whether to replace an existing archive.
-        pretty: Whether to pretty-print metadata JSON.
-        force: Whether to export recordings even when sample-indexed metadata
-            appears stale.
+        recording_names: Explicit recording names, if any.
+        collection_name: Optional collection to include.
 
     Returns:
-        Written archive path.
+        Selected recording names and the opened collection, if any.
 
     Raises:
-        ValueError: If the target exists, no recordings are selected, or the
-            selected collection references recordings outside the export set.
+        ValueError: If no recordings are selected, names are not valid archive
+            members, the collection hash is stale or unsupported, or the
+            collection references recordings outside the selection.
     """
-    target = archive_path(archive_target)
-    if target.exists() and not overwrite:
-        raise ValueError(
-            "Target SigMF archive already exists. Pass overwrite=True to "
-            "replace it"
-        )
-
-    selected_recordings = tuple(
-        recording_names
-        if recording_names is not None
-        else store.list_recordings()
-    )
-    if not selected_recordings:
-        raise ValueError("No recordings selected for export")
-
     collection: SigMFCollection | None = None
     if collection_name is not None:
+        _validate_archive_names((collection_name,))
         collection = store.collections.open(collection_name)
+
+    if recording_names is not None:
+        selected_recordings = tuple(recording_names)
+    elif collection is not None:
+        # A collection may list a recording more than once. Export it once.
+        selected_recordings = tuple(dict.fromkeys(collection.recording_ids))
+    else:
+        selected_recordings = store.list_recordings()
+    if not selected_recordings:
+        raise ValueError("No recordings selected for export")
+    _validate_archive_names(selected_recordings)
+
+    if collection is not None:
         if collection.integrity and not integrity_is_supported(
             collection.integrity
         ):
@@ -1544,6 +1988,90 @@ def export_sigmf_archive(
                 f"included in the archive export: {missing}"
             )
 
+    return selected_recordings, collection
+
+
+def _reproducible_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Remove account, permission, and time details from an archive member.
+
+    Args:
+        member: Member header that `tarfile` derived from the file system.
+
+    Returns:
+        The member with UID and GID 0, empty owner names, mode `0o755` for
+        directories and `0o644` for files, and modification time 0.
+    """
+    member.uid = 0
+    member.gid = 0
+    member.uname = ""
+    member.gname = ""
+    member.mode = 0o755 if member.isdir() else 0o644
+    member.mtime = 0
+    return member
+
+
+# File suffixes that name SigMF files, which a directory must not use.
+_SIGMF_FILE_SUFFIXES = (".sigmf-meta", ".sigmf-data", ".sigmf-collection")
+
+
+def export_sigmf_archive(
+    store: SigMFZarrStore,
+    output_path: str | PathLike[str],
+    *,
+    recording_names: list[str] | tuple[str, ...] | None = None,
+    collection_name: str | None = None,
+    overwrite: bool = False,
+    pretty: bool = True,
+    force: bool = False,
+    allow_lossy: bool = False,
+) -> Path:
+    """Export recordings from a SigMF-Zarr store to a standard archive.
+
+    Members have UID and GID 0, empty owner names, mode `0o755` for directories
+    and `0o644` for files, and modification time 0, so identical exports
+    produce identical archive bytes.
+
+    This operation raises `KeyError` if a selected recording or collection does
+    not exist.
+
+    Args:
+        store: Source SigMF-Zarr store.
+        output_path: Target `.sigmf` archive path.
+        recording_names: Optional recording names to export. When omitted, the
+            selected collection's recordings are exported, or every recording
+            when no collection is selected.
+        collection_name: Optional collection to include in the archive.
+        overwrite: Whether to replace an existing archive.
+        pretty: Whether to pretty-print metadata JSON.
+        force: Whether to export recordings even when sample-indexed metadata
+            appears stale.
+        allow_lossy: Whether to warn and omit unsupported recording metadata.
+
+    Returns:
+        Written archive path.
+
+    Raises:
+        ValueError: If the target is empty or a directory name, a file or
+            symbolic link exists at the target without overwrite permission,
+            the target is neither a regular file nor a symbolic link, no
+            recordings are selected, or the selected collection violates the
+            SigMF collection schema, lists a recording more than once, or
+            references recordings outside the export set.
+    """
+    target = archive_path(output_path)
+    exists_message = (
+        "Target SigMF archive already exists. Pass overwrite=True to "
+        "replace it"
+    )
+    # A dangling symbolic link is an existing target.
+    if os.path.lexists(target) and not overwrite:
+        raise ValueError(exists_message)
+    _check_replaceable_target(target)
+
+    selected_recordings, collection = _archive_selection(
+        store, recording_names=recording_names, collection_name=collection_name
+    )
+
     target.parent.mkdir(parents=True, exist_ok=True)
     root_name = target.stem
     if root_name.endswith(_SIGMF_FILE_SUFFIXES):
@@ -1559,17 +2087,18 @@ def export_sigmf_archive(
         archive_root.mkdir()
         temporary_target = tmp_path / target.name
 
-        metafiles: list[str] = []
+        metafiles: dict[str, str] = {}
         for recording_name in selected_recordings:
             exported_meta = export_sigmf(
                 store,
                 recording_name,
-                archive_root / recording_name,
-                overwrite=True,
+                archive_root / f"{recording_name}.sigmf-meta",
+                overwrite=False,
                 pretty=pretty,
                 force=force,
+                allow_lossy=allow_lossy,
             )
-            metafiles.append(exported_meta.name)
+            metafiles[recording_name] = exported_meta.name
 
         if collection is not None:
             metadata = {
@@ -1578,20 +2107,40 @@ def export_sigmf_archive(
                 )
             }
             collection_obj = StandardSigMFCollection(
-                metafiles=metafiles,
-                metadata=metadata,
+                metafiles=[
+                    metafiles[name] for name in collection.recording_ids
+                ],
+                metadata=deepcopy(metadata),
                 base_path=archive_root,
-                skip_checksums=False,
+                # set_streams() computes hashes from the explicit filenames.
+                # Its redundant verifier misresolves IDs ending in a SigMF
+                # suffix, such as a recording named "rec.sigmf-meta".
+                skip_checksums=True,
             )
+            if "core:version" in collection.metadata:
+                collection_obj.set_collection_field(
+                    "core:version", collection.metadata["core:version"]
+                )
             collection_obj.tofile(
-                archive_root / collection.name,
+                archive_root / f"{collection.name}.sigmf-collection",
                 pretty=pretty,
                 overwrite=True,
             )
 
-        with tarfile.open(temporary_target, mode="w") as archive:
-            archive.add(archive_root, arcname=root_name)
-        temporary_target.replace(target)
+        with tarfile.open(
+            temporary_target, mode="w", format=tarfile.PAX_FORMAT
+        ) as archive:
+            # tarfile adds directory entries in sorted order.
+            archive.add(
+                archive_root, arcname=root_name, filter=_reproducible_member
+            )
+        if overwrite:
+            temporary_target.replace(target)
+        else:
+            try:
+                _publish_new_file(temporary_target, target)
+            except FileExistsError as exc:
+                raise ValueError(exists_message) from exc
 
     return target
 

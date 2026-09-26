@@ -222,8 +222,10 @@ A recording is treated as batched when
 then named `item`.
 
 SigMF-Zarr extension fields are stripped when exporting a recording back to
-standard SigMF metadata. Other extension declarations and non-`sigmf-zarr:*`
-fields are preserved.
+standard SigMF metadata. Other extension declarations and supported metadata
+values are retained, subject to the file-reference and hash adjustments in the
+[interchange contract](usage.md). Export rejects unsupported native metadata
+unless the caller explicitly permits its omission with a warning.
 
 ## Complex sample representation
 
@@ -259,8 +261,9 @@ real-valued `iq` axis representation.
 Export requires matching real or complex interpretation and exact numerical
 representability in the declared datatype. Export encodes Boolean sample
 components as 0 for false and 1 for true. It rejects discarded quadrature,
-fractional integer components, overflow, and precision loss. Quantization and
-normalization must be performed explicitly before export.
+fractional integer components, overflow, and precision loss. Permission to omit
+metadata does not authorize sample conversion. Quantization and normalization
+must be performed explicitly before export.
 
 For floating-point complex data, `cf32_*` maps to a real-valued Zarr array with
 32-bit components and `cf64_*` maps to one with 64-bit components. Import and
@@ -507,6 +510,13 @@ Each recording-level index has these attributes:
 `sigmf-zarr:invalid-reason`
 : Optional string explanation accompanying `sigmf-zarr:valid=false`. Readers
   must reject an index whose `sigmf-zarr:invalid-reason` value is not a string.
+
+`validity`
+: Reserved. Its presence declares that some index values are missing and that
+  a validity mask identifies the present values. Schema version 1 does not
+  define the mask representation. A reader that requires one value for every
+  position, such as index projection during export, must reject an index that
+  declares `validity`.
 
 An index array is a materialized metadata vector, not an automatically
 maintained secondary index. If a writer appends samples after creating an

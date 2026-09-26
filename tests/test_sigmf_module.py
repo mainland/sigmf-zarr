@@ -21,13 +21,20 @@ from sigmf.sigmffile import SigMFFile, fromfile
 
 import sigmf_zarr._import_target as import_target_module
 import sigmf_zarr.sigmf as sigmf_module
+from sigmf_zarr._dtype import _complex_from_iq
+from sigmf_zarr.export_plan import plan_sigmf_export
 from sigmf_zarr.json import (
     JSONObject,
     json_object,
     json_object_list,
     json_value,
 )
-from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
+from sigmf_zarr.store import (
+    SigMFCollection,
+    SigMFRecording,
+    SigMFZarrStore,
+    ZarrFormat,
+)
 from tests.testdata import (
     TEST_FLOAT32_DATA,
     TEST_METADATA,
@@ -168,11 +175,43 @@ def write_standard_sigmf(
 
 
 @dataclass
+class FakeMetadataGroup:
+    """Empty metadata group for sample conversion fakes."""
+
+    attrs: dict[str, object] = field(default_factory=dict)
+    """Group attributes exposed by the fixture."""
+
+    def __len__(self) -> int:
+        """Return the empty child count.
+
+        Returns:
+            Zero children.
+        """
+        return 0
+
+    def members(self) -> tuple[tuple[str, object], ...]:
+        """Return the empty child listing.
+
+        Returns:
+            No children.
+        """
+        return ()
+
+
+@dataclass
 class FakeRecording:
     """Simple fake recording used by the module tests."""
 
     name: str
     """Name used to identify the recording."""
+    indexes: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Index names requested with the samples."""
+    extensions: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Group containing extension metadata."""
+    group: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Root group for the recording."""
+    channels: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Group containing channel metadata."""
     batched: bool = False
     """Whether the sample array has an item dimension."""
     global_metadata: JSONObject = field(default_factory=dict)
@@ -193,6 +232,26 @@ class FakeRecording:
     """Stored metadata digest, when available."""
     integrity: dict[str, object] = field(default_factory=dict)
     """Stored integrity attributes."""
+
+    @property
+    def sample_dtype(self) -> str:
+        """Return the fake sample-array dtype.
+
+        Returns:
+            Sample array dtype string.
+        """
+        return str(self.samples.dtype)
+
+    def channel_metadata(self, channel_index: int) -> dict[str, object]:
+        """Return empty metadata for a fake channel.
+
+        Args:
+            channel_index: Channel position.
+
+        Returns:
+            Empty metadata object.
+        """
+        return {}
 
     def set_samples(self, samples: np.ndarray) -> None:
         """Set fake recording samples.
@@ -1514,8 +1573,10 @@ def test_import_sigmf_archive_normalizes_collection_stream_names(
     """
     archive_root = tmp_path / "bundle"
     archive_root.mkdir()
-    (archive_root / "rec-a.sigmf-meta").write_text("{}", encoding="utf-8")
-    (archive_root / "rec-b.sigmf-meta").write_text("{}", encoding="utf-8")
+    for name in ("rec-a", "rec-b"):
+        (archive_root / f"{name}.sigmf-meta").write_text(
+            json.dumps(metadata_without_hash()), encoding="utf-8"
+        )
 
     collection = StandardSigMFCollection(
         metafiles=["rec-a.sigmf-meta", "rec-b.sigmf-meta"],
@@ -1663,6 +1724,7 @@ def test_export_sigmf_archive_writes_collection_file(
         overwrite: bool = False,
         pretty: bool = True,
         force: bool = False,
+        allow_lossy: bool = False,
     ) -> Path:
         """Write fake exported SigMF files.
 
@@ -1673,11 +1735,12 @@ def test_export_sigmf_archive_writes_collection_file(
             overwrite: Whether to replace existing files.
             pretty: Whether to pretty-print JSON.
             force: Whether to bypass stale metadata validation.
+            allow_lossy: Whether metadata may be omitted.
 
         Returns:
             Written metadata path.
         """
-        del _store, overwrite, pretty, force
+        del _store, overwrite, pretty, force, allow_lossy
         meta_path = Path(output_path).with_suffix(".sigmf-meta")
         write_standard_sigmf(
             meta_path,
@@ -2024,6 +2087,125 @@ def test_sigmf_pair_replacement_restores_originals_at_every_step(
     assert data.read_bytes() == b"original data"
 
 
+def test_export_regenerates_external_dataset_reference(tmp_path: Path) -> None:
+    """Export must regenerate a dataset reference after import from raw.bin.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    source = tmp_path / "source.sigmf-meta"
+    write_standard_sigmf(source, TEST_FLOAT32_DATA, TEST_METADATA)
+    source.with_suffix(".sigmf-data").rename(tmp_path / "raw.bin")
+    metadata = json.loads(source.read_text())
+    metadata["global"]["core:dataset"] = "raw.bin"
+    source.write_text(json.dumps(metadata))
+    store_path = tmp_path / "store.zarr"
+    sigmf_module.import_sigmf(store_path, source)
+    exported = sigmf_module.export_sigmf(
+        SigMFZarrStore.open(store_path),
+        "source",
+        tmp_path / "export" / "output.sigmf-meta",
+    )
+    assert "core:dataset" not in json.loads(exported.read_text())["global"]
+    np.testing.assert_array_equal(
+        fromfile(str(exported)).read_samples(), TEST_FLOAT32_DATA
+    )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_archive_preserves_dotted_names_and_collection_subset_order(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Collection archives must preserve dotted names and ordered membership.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        zarr_format: Physical storage format.
+    """
+    names = ("rec.a", "rec.b", "other", "rec", "rec.sigmf-meta")
+    members = ("rec.sigmf-meta", "rec.b", "rec", "rec.a")
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    for index, name in enumerate(names):
+        recording = store.recordings.create(
+            name,
+            sample_dtype=np.float32,
+            sample_shape=(3,),
+            sample_axes=("time",),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        recording.set_samples(np.arange(3, dtype=np.float32) + index)
+    store.collections.create("pair.v1", recording_ids=members)
+    archive = sigmf_module.export_sigmf_archive(
+        store, tmp_path / "bundle.sigmf", collection_name="pair.v1"
+    )
+    imported = sigmf_module.import_sigmf_archive(
+        tmp_path / "imported.zarr", archive, zarr_format=zarr_format
+    )
+    # A collection export contains only the collection's recordings.
+    assert set(imported.list_recordings()) == set(members)
+    assert imported.collections.open("pair.v1").recording_ids == members
+    for index, name in enumerate(names):
+        if name in members:
+            np.testing.assert_array_equal(
+                imported.recordings.open(name).samples[:],
+                np.arange(3, dtype=np.float32) + index,
+            )
+    assert imported.verify_integrity()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "suffix", [".sigmf-data", ".sigmf-meta", ".sigmf-collection"]
+)
+def test_archive_output_name_with_sigmf_suffix_round_trips(
+    tmp_path: Path, zarr_format: ZarrFormat, suffix: str
+) -> None:
+    """A SigMF file suffix in the output stem must not name a directory.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        zarr_format: Physical storage format.
+        suffix: Suffix in the archive output stem.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "source.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(3,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    recording.set_samples(np.arange(3, dtype=np.float32))
+    archive = sigmf_module.export_sigmf_archive(
+        store, tmp_path / f"bundle{suffix}.sigmf"
+    )
+    imported = sigmf_module.import_sigmf_archive(
+        tmp_path / "imported.zarr", archive, zarr_format=zarr_format
+    )
+    np.testing.assert_array_equal(
+        imported.recordings.open("rec").samples[:],
+        np.arange(3, dtype=np.float32),
+    )
+
+
+def test_archive_rejects_duplicate_recording_names(tmp_path: Path) -> None:
+    """Repeated selections must be rejected before archive publication.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    with pytest.raises(ValueError, match="must be unique"):
+        sigmf_module.export_sigmf_archive(
+            as_store(FakeStore()),
+            tmp_path / "bundle.sigmf",
+            recording_names=["rec", "rec"],
+        )
+    assert not (tmp_path / "bundle.sigmf").exists()
+
+
 def test_sigmf_import_reads_bounded_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2181,6 +2363,199 @@ def test_export_retains_backup_when_rollback_fails(
     ).read_bytes() == b"original data"
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("failure_phase", ["recording", "collection"])
+def test_archive_failure_restores_replaced_recordings_and_collection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zarr_format: ZarrFormat,
+    failure_phase: str,
+) -> None:
+    """A late archive failure must restore originals and remove new resources.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+        zarr_format: Physical storage format.
+        failure_phase: Resource finalization at which to inject failure.
+    """
+    original_path = tmp_path / "original.zarr"
+    original = SigMFZarrStore.create(original_path, zarr_format=zarr_format)
+    recording = original.recordings.create(
+        "a",
+        sample_dtype=np.float32,
+        sample_shape=(3,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    recording.set_samples(np.array([1, 2, 3], dtype=np.float32))
+    original.collections.create(
+        "paired",
+        recording_ids=("a",),
+        metadata={"description": "original collection"},
+    )
+    original.update_integrity()
+    original_metadata = recording.global_metadata
+    incoming = SigMFZarrStore.create(
+        tmp_path / "incoming.zarr", zarr_format=zarr_format
+    )
+    for name in ("a", "b"):
+        imported = incoming.recordings.create(
+            name,
+            sample_dtype=np.float32,
+            sample_shape=(3,),
+            sample_axes=("time",),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        imported.set_samples(np.array([7, 8, 9], dtype=np.float32))
+    incoming.collections.create("paired", recording_ids=("b", "a"))
+    archive = sigmf_module.export_sigmf_archive(
+        incoming, tmp_path / "incoming.sigmf", collection_name="paired"
+    )
+    update_recording = SigMFRecording.update_integrity
+
+    def fail_late_recording(
+        resource: SigMFRecording,
+    ) -> dict[str, Any]:
+        """Reject finalizing the second recording after replacing the first.
+
+        Args:
+            resource: Imported recording.
+
+        Returns:
+            Integrity metadata for other recordings.
+
+        Raises:
+            OSError: For the second imported recording.
+        """
+        if resource.name == "b":
+            raise OSError("injected late archive failure")
+        return update_recording(resource)
+
+    def fail_collection(resource: SigMFCollection) -> None:
+        """Reject collection finalization after all recordings were written.
+
+        Args:
+            resource: Imported collection.
+
+        Raises:
+            OSError: To roll back the entire archive import.
+        """
+        raise OSError("injected late archive failure")
+
+    if failure_phase == "recording":
+        monkeypatch.setattr(
+            SigMFRecording,
+            "update_integrity",
+            fail_late_recording,
+        )
+    else:
+        monkeypatch.setattr(
+            SigMFCollection, "update_integrity", fail_collection
+        )
+    with pytest.raises(OSError, match="injected late archive"):
+        sigmf_module.import_sigmf_archive(
+            original_path, archive, overwrite_recordings=True
+        )
+
+    reopened = SigMFZarrStore.open(original_path)
+    assert reopened.list_recordings() == ("a",)
+    restored = reopened.recordings.open("a")
+    np.testing.assert_array_equal(restored.samples[:], [1, 2, 3])
+    assert restored.global_metadata == original_metadata
+    collection = reopened.collections.open("paired")
+    assert collection.recording_ids == ("a",)
+    assert collection.metadata == {"description": "original collection"}
+    assert reopened.verify_integrity()
+    assert list(tmp_path.glob(".sigmf-zarr-backup-*")) == []
+
+
+def test_archive_replacement_moves_rather_than_copies_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing recordings must not copy their previous sample data.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+    """
+    incoming = SigMFZarrStore.create(tmp_path / "incoming.zarr")
+    imported = incoming.recordings.create(
+        "a",
+        sample_shape=(3,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    imported.set_samples(np.array([7, 8, 9], dtype=np.float32))
+    archive = sigmf_module.export_sigmf_archive(
+        incoming, tmp_path / "incoming.sigmf"
+    )
+    destination = tmp_path / "destination.zarr"
+    sigmf_module.import_sigmf_archive(destination, archive)
+
+    def forbid_copy(*args: Any, **kwargs: Any) -> None:
+        """Reject a full copy of an existing resource.
+
+        Args:
+            *args: Copy arguments.
+            **kwargs: Copy options.
+
+        Raises:
+            AssertionError: Always.
+        """
+        raise AssertionError("existing recording was copied")
+
+    monkeypatch.setattr(
+        "sigmf_zarr.store._transaction.shutil.copytree", forbid_copy
+    )
+    store = sigmf_module.import_sigmf_archive(
+        destination, archive, overwrite_recordings=True
+    )
+
+    np.testing.assert_array_equal(store.recordings["a"].samples[:], [7, 8, 9])
+    assert store.verify_integrity()
+    assert list(tmp_path.glob(".sigmf-zarr-backup-*")) == []
+
+
+def test_export_rejects_complex_values_on_an_iq_axis(tmp_path: Path) -> None:
+    """Complex I/Q planes have no SigMF encoding and must not be combined.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    samples = np.array([[1 + 2j, 5 + 6j], [3 + 4j, 7 + 8j]], np.complex64)
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata={"core:datatype": "cf32_le"},
+                    captures=[{"core:sample_start": 0}],
+                    samples=samples,
+                    sample_axes=("iq", "time"),
+                )
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "out")
+    plan = plan_sigmf_export(as_store(store), "rec")
+    assert any("real dtype" in reason for reason in plan.rejected)
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module.coerce_samples_for_sigmf(
+            samples, sample_axes=("iq", "time")
+        )
+    with pytest.raises(ValueError, match="must be real"):
+        _complex_from_iq(samples[0], samples[1])
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module._encode_sigmf_samples(
+            samples,
+            sample_axes=("iq", "time"),
+            global_metadata={"core:datatype": "cf32_le"},
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
 def test_integer_complex_export_rejects_unrepresentable_values(
     tmp_path: Path, value: float
@@ -2202,39 +2577,3 @@ def test_integer_complex_export_rejects_unrepresentable_values(
         sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "output")
     assert not (tmp_path / "output.sigmf-data").exists()
     assert not (tmp_path / "output.sigmf-meta").exists()
-
-
-@pytest.mark.parametrize("zarr_format", [2, 3])
-@pytest.mark.parametrize(
-    "suffix", [".sigmf-data", ".sigmf-meta", ".sigmf-collection"]
-)
-def test_archive_output_name_with_sigmf_suffix_round_trips(
-    tmp_path: Path, zarr_format: ZarrFormat, suffix: str
-) -> None:
-    """A SigMF file suffix in the output stem must not name a directory.
-
-    Args:
-        tmp_path: Temporary directory fixture.
-        zarr_format: Physical storage format.
-        suffix: Suffix in the archive output stem.
-    """
-    store = SigMFZarrStore.create(
-        tmp_path / "source.zarr", zarr_format=zarr_format
-    )
-    recording = store.recordings.create(
-        "rec",
-        sample_shape=(3,),
-        sample_axes=("time",),
-        global_metadata={"core:datatype": "rf32_le"},
-    )
-    recording.set_samples(np.arange(3, dtype=np.float32))
-    archive = sigmf_module.export_sigmf_archive(
-        store, tmp_path / f"bundle{suffix}.sigmf"
-    )
-    imported = sigmf_module.import_sigmf_archive(
-        tmp_path / "imported.zarr", archive, zarr_format=zarr_format
-    )
-    np.testing.assert_array_equal(
-        imported.recordings.open("rec").samples[:],
-        np.arange(3, dtype=np.float32),
-    )

@@ -172,6 +172,43 @@ def recording_import_transaction(
 
 
 @contextmanager
+def collection_import_transaction(
+    store: SigMFZarrStore, collection_name: str
+) -> Iterator[None]:
+    """Restore an archive collection when any part of its import fails.
+
+    This operation raises `ValueError` if replacement uses a nonlocal backend.
+
+    Args:
+        store: Destination store with serialized writes.
+        collection_name: Collection being created or replaced.
+
+    Yields:
+        Control to the importer after preserving any existing collection.
+
+    Raises:
+        BaseException: If the protected operation fails. The original exception
+            propagates after cleanup.
+    """
+    if collection_name not in store.collections:
+        try:
+            with _settled_on_failure():
+                yield
+        except BaseException:
+            if collection_name in store.collections:
+                store._invalidate_metadata_integrity()
+                delete_node(store._collections_group, collection_name)
+            raise
+        return
+    with _existing_group_import_transaction(
+        store,
+        store._collections_group[collection_name].path,
+        backup_name="collection",
+    ):
+        yield
+
+
+@contextmanager
 def _existing_group_import_transaction(
     store: SigMFZarrStore,
     group_path: str,
