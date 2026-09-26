@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tarfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Any, cast
 import numpy as np
 import pytest
 from sigmf import DATATYPE_KEY, SAMPLE_COUNT_KEY, SAMPLE_START_KEY, SHA512_KEY
+from sigmf.error import SigMFFileError
+from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import SigMFFile, fromfile
 
 import sigmf_zarr.sigmf as sigmf_module
@@ -21,7 +24,7 @@ from sigmf_zarr.json import (
     json_object_list,
     json_value,
 )
-from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 from tests.testdata import (
     TEST_FLOAT32_DATA,
     TEST_METADATA,
@@ -313,11 +316,95 @@ class FakeRecordings:
 
 
 @dataclass
+class FakeCollection:
+    """Simple fake collection used by archive helpers."""
+
+    name: str
+    """Name used to identify the collection."""
+    metadata: JSONObject
+    """Collection metadata used by the export fixture."""
+    recording_ids: tuple[str, ...]
+    """Recording identifiers in collection order."""
+    metadata_sha512: str | None = None
+    """Stored metadata digest, when available."""
+    integrity: dict[str, object] = field(default_factory=dict)
+    """Stored integrity attributes."""
+
+    def update_integrity(self) -> dict[str, object]:
+        """Pretend to update internal integrity metadata.
+
+        Returns:
+            Empty fake integrity object.
+        """
+        return {}
+
+
+class FakeCollections:
+    """Simple collections view with create/open behavior."""
+
+    def __init__(
+        self, collections: dict[str, FakeCollection] | None = None
+    ) -> None:
+        """Initialize a fake collections view.
+
+        Args:
+            collections: Optional initial collections.
+        """
+        self._collections = {} if collections is None else collections
+
+    def open(self, collection_name: str, **kwargs: object) -> FakeCollection:
+        """Open an existing fake collection.
+
+        Args:
+            collection_name: Collection name.
+            **kwargs: Ignored open options.
+
+        Returns:
+            Fake collection.
+        """
+        del kwargs
+        return self._collections[collection_name]
+
+    def create(self, collection_name: str, **kwargs: object) -> FakeCollection:
+        """Create a fake collection.
+
+        Args:
+            collection_name: Collection name.
+            **kwargs: Creation options.
+
+        Returns:
+            Fake collection.
+        """
+        recording_ids = kwargs.get("recording_ids", ())
+        assert isinstance(recording_ids, list | tuple)
+        collection = FakeCollection(
+            name=collection_name,
+            metadata=json_object(kwargs.get("metadata", {}), name="metadata"),
+            recording_ids=tuple(recording_ids),
+        )
+        self._collections[collection_name] = collection
+        return collection
+
+    def __contains__(self, collection_name: str) -> bool:
+        """Return whether a fake collection exists.
+
+        Args:
+            collection_name: Collection identifier.
+
+        Returns:
+            Whether the collection exists.
+        """
+        return collection_name in self._collections
+
+
+@dataclass
 class FakeStore:
     """Simple fake store exposing the subset used by the module."""
 
     recordings: FakeRecordings = field(default_factory=FakeRecordings)
     """Recording registry exposed by the store."""
+    collections: FakeCollections = field(default_factory=FakeCollections)
+    """Collection registry exposed by the store."""
 
     def _update_metadata_integrity_when_complete(self) -> None:
         """Pretend to update store metadata integrity."""
@@ -1357,6 +1444,228 @@ def test_export_sigmf_removes_empty_extensions_after_stripping(
     assert "core:extensions" not in metadata["global"]
 
 
+def test_import_sigmf_archive_normalizes_collection_stream_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive import should store bare recording ids in collections.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    archive_root = tmp_path / "bundle"
+    archive_root.mkdir()
+    (archive_root / "rec-a.sigmf-meta").write_text("{}", encoding="utf-8")
+    (archive_root / "rec-b.sigmf-meta").write_text("{}", encoding="utf-8")
+
+    collection = StandardSigMFCollection(
+        metafiles=["rec-a.sigmf-meta", "rec-b.sigmf-meta"],
+        metadata={StandardSigMFCollection.COLLECTION_KEY: {}},
+        base_path=archive_root,
+        skip_checksums=False,
+    )
+    collection.tofile(archive_root / "paired", overwrite=True)
+
+    archive_path = tmp_path / "bundle.sigmf"
+    with tarfile.open(archive_path, mode="w") as archive:
+        archive.add(archive_root, arcname="bundle")
+
+    store = FakeStore()
+    imported_sources: list[Path] = []
+
+    def fake_import_sigmf(
+        store_path: str | Path,
+        sigmf_path: str | Path,
+        *,
+        recording_name: str | None = None,
+        overwrite_store: bool = False,
+        overwrite_recording: bool = False,
+        zarr_format: int = 3,
+    ) -> FakeRecording:
+        """Capture archive import source paths.
+
+        Args:
+            store_path: Target store path.
+            sigmf_path: Source metadata path.
+            recording_name: Optional recording name override.
+            overwrite_store: Whether to recreate the store.
+            overwrite_recording: Whether to replace a recording.
+            zarr_format: Physical Zarr format.
+
+        Returns:
+            Fake imported recording.
+        """
+        del (
+            store_path,
+            recording_name,
+            overwrite_store,
+            overwrite_recording,
+            zarr_format,
+        )
+        imported_sources.append(Path(sigmf_path))
+        return FakeRecording(name=Path(sigmf_path).stem)
+
+    monkeypatch.setattr(
+        sigmf_module,
+        "SigMFZarrStore",
+        lambda *args, **kwargs: store,
+    )
+    monkeypatch.setattr(sigmf_module, "import_sigmf", fake_import_sigmf)
+
+    imported = sigmf_module.import_sigmf_archive(
+        tmp_path / "store.zarr",
+        archive_path,
+    )
+
+    assert imported is as_store(store)
+    assert sorted(path.name for path in imported_sources) == [
+        "rec-a.sigmf-meta",
+        "rec-b.sigmf-meta",
+    ]
+    assert store.collections.open("paired").recording_ids == ("rec-a", "rec-b")
+
+
+def test_import_sigmf_archive_rejects_stale_metadata_hash(
+    tmp_path: Path,
+) -> None:
+    """Archive import should verify collection metadata-file hashes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    archive_root = tmp_path / "bundle"
+    archive_root.mkdir()
+    meta_path = archive_root / "rec.sigmf-meta"
+    write_standard_sigmf(meta_path, TEST_FLOAT32_DATA, TEST_METADATA)
+    collection = StandardSigMFCollection(
+        metafiles=[meta_path.name],
+        metadata={StandardSigMFCollection.COLLECTION_KEY: {}},
+        base_path=archive_root,
+        skip_checksums=False,
+    )
+    collection.tofile(archive_root / "all", overwrite=True)
+    meta_path.write_text(
+        meta_path.read_text(encoding="utf-8") + " ",
+        encoding="utf-8",
+    )
+    archive_path = tmp_path / "bundle.sigmf"
+    with tarfile.open(archive_path, mode="w") as archive:
+        archive.add(archive_root, arcname="bundle")
+
+    with pytest.raises(SigMFFileError) as excinfo:
+        sigmf_module.import_sigmf_archive(
+            tmp_path / "store.zarr",
+            archive_path,
+        )
+    assert "hash" in str(excinfo.value).lower()
+    assert "does not match" in str(excinfo.value)
+
+
+def test_export_sigmf_archive_writes_collection_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive export should write collection streams as meta filenames.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec-a": FakeRecording(name="rec-a"),
+                "rec-b": FakeRecording(name="rec-b"),
+            }
+        ),
+        collections=FakeCollections(
+            {
+                "paired": FakeCollection(
+                    name="paired",
+                    metadata={"description": "paired recordings"},
+                    recording_ids=("rec-a", "rec-b"),
+                )
+            }
+        ),
+    )
+
+    samples_by_name = {
+        "rec-a": TEST_FLOAT32_DATA.copy(),
+        "rec-b": TEST_FLOAT32_DATA[::-1].copy(),
+    }
+
+    def fake_export_sigmf(
+        _store: object,
+        recording_name: str,
+        output_path: str | Path,
+        *,
+        overwrite: bool = False,
+        pretty: bool = True,
+        force: bool = False,
+    ) -> Path:
+        """Write fake exported SigMF files.
+
+        Args:
+            _store: Source store placeholder.
+            recording_name: Recording name to export.
+            output_path: Target output path.
+            overwrite: Whether to replace existing files.
+            pretty: Whether to pretty-print JSON.
+            force: Whether to bypass stale metadata validation.
+
+        Returns:
+            Written metadata path.
+        """
+        del _store, overwrite, pretty, force
+        meta_path = Path(output_path).with_suffix(".sigmf-meta")
+        write_standard_sigmf(
+            meta_path,
+            samples_by_name[recording_name],
+            metadata_without_hash(),
+        )
+        return meta_path
+
+    monkeypatch.setattr(sigmf_module, "export_sigmf", fake_export_sigmf)
+
+    archive_path = sigmf_module.export_sigmf_archive(
+        as_store(store),
+        tmp_path / "bundle.sigmf",
+        collection_name="paired",
+        overwrite=True,
+    )
+
+    with tarfile.open(archive_path, mode="r") as archive:
+        members = archive.getnames()
+        collection_member = next(
+            name
+            for name in members
+            if name.endswith("paired.sigmf-collection")
+        )
+        handle = archive.extractfile(collection_member)
+        assert handle is not None
+        archive_collection = StandardSigMFCollection(
+            metadata=json.load(handle)
+        )
+        streams = archive_collection.get_collection_field("core:streams", [])
+        for stream in streams:
+            recording_name = stream["name"]
+            meta_member = next(
+                name
+                for name in members
+                if name.endswith(f"/{recording_name}.sigmf-meta")
+            )
+            meta_handle = archive.extractfile(meta_member)
+            assert meta_handle is not None
+            assert (
+                stream["hash"]
+                == hashlib.sha512(meta_handle.read()).hexdigest()
+            )
+
+    assert tuple(archive_collection.get_stream_names()) == (
+        "rec-a",
+        "rec-b",
+    )
+
+
 def test_sigmf_dtype_to_zarr_for_real_samples() -> None:
     """Real SigMF datatypes should map to scalar Zarr samples."""
     dtype, sample_shape = sigmf_module.sigmf_dtype_to_zarr("rf32_le")
@@ -1382,3 +1691,39 @@ def test_sigmf_dtype_to_zarr_for_complex_float64_samples() -> None:
     assert big_dtype == np.dtype("<f8")
     assert little_shape == (2,)
     assert big_shape == (2,)
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "suffix", [".sigmf-data", ".sigmf-meta", ".sigmf-collection"]
+)
+def test_archive_output_name_with_sigmf_suffix_round_trips(
+    tmp_path: Path, zarr_format: ZarrFormat, suffix: str
+) -> None:
+    """A SigMF file suffix in the output stem must not name a directory.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        zarr_format: Physical storage format.
+        suffix: Suffix in the archive output stem.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "source.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(3,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    recording.set_samples(np.arange(3, dtype=np.float32))
+    archive = sigmf_module.export_sigmf_archive(
+        store, tmp_path / f"bundle{suffix}.sigmf"
+    )
+    imported = sigmf_module.import_sigmf_archive(
+        tmp_path / "imported.zarr", archive, zarr_format=zarr_format
+    )
+    np.testing.assert_array_equal(
+        imported.recordings.open("rec").samples[:],
+        np.arange(3, dtype=np.float32),
+    )
