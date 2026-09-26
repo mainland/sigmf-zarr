@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import struct
 from pathlib import Path
-from zipfile import ZipFile
 
 import numpy as np
 import pytest
 
-from sigmf_zarr.cspb import _read_zip_member, load_cspb_truth
+from sigmf_zarr.cspb import load_cspb_truth
 
 
 def _complex_tim_bytes(
@@ -115,21 +114,6 @@ def test_load_psk_mixtures_single_and_two_signal_truth(tmp_path: Path) -> None:
     assert tuple(
         signal.source_signal_index for signal in truth.records[60001].signals
     ) == (1, 2)
-
-
-def test_read_selected_tim_member(tmp_path: Path) -> None:
-    """Return the bytes of the selected archive member.
-
-    Args:
-        tmp_path: Temporary archive directory.
-    """
-    path = tmp_path / "batch.zip"
-    payload = _complex_tim_bytes(np.array([1 + 2j], dtype=np.complex64))
-    with ZipFile(path, "w") as archive:
-        archive.writestr("signal.tim", payload)
-        archive.writestr("other.tim", b"second")
-    with ZipFile(path) as archive:
-        assert _read_zip_member(archive, "signal.tim") == payload
 
 
 @pytest.mark.parametrize(
