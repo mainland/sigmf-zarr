@@ -7,8 +7,8 @@ import os
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
-from threading import Event, get_ident
-from typing import NoReturn, TypedDict, Unpack
+from threading import Event, current_thread, get_ident, main_thread
+from typing import Any, NoReturn, TypedDict, Unpack
 
 import numpy as np
 import pytest
@@ -23,19 +23,26 @@ from matplotlib.figure import Figure
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
+    QPlainTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
 )
 
+import sigmf_zarr.viewer.presentation as presentation
+from sigmf_zarr.json import JSONObject, JSONValue
 from sigmf_zarr.store import SigMFZarrStore
 from sigmf_zarr.viewer import DatasetSource, SampleWindow
 from sigmf_zarr.viewer._display import (
+    MAX_METADATA_TEXT,
     MAX_TOOLTIP_TEXT,
     bounded_json,
 )
 from sigmf_zarr.viewer._tasks import Tasks
+from sigmf_zarr.viewer.captures import sigmf_regions
 from sigmf_zarr.viewer.plots import mean_power, peak_magnitude, rms, spectrum
 from sigmf_zarr.viewer.qt import DatasetViewer, MatplotlibPanel
+from sigmf_zarr.viewer.regions import MAX_LISTED_REGIONS
+from tests.testdata import plant_metadata
 
 
 @pytest.fixture(scope="module")
@@ -503,6 +510,64 @@ def test_slider_coalesces_reads(
     assert viewer.grab().save(str(tmp_path / "viewer-slider.png"))
 
 
+@pytest.mark.parametrize("count", [0, 1])
+def test_empty_and_single_item_slider(
+    app: QApplication,
+    tmp_path: Path,
+    count: int,
+) -> None:
+    """Empty and singleton recordings must not permit invalid item movement.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary directory.
+        count: Number of source items.
+    """
+    path = tmp_path / "data.zarr"
+    store = SigMFZarrStore.create(path)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 8),
+        sample_axes=("iq", "time"),
+    )
+    recording.append_samples(np.zeros((count, 2, 8), dtype=np.float32))
+    viewer = DatasetViewer(DatasetSource(path), default_panels=False)
+    try:
+        wait_for(
+            app,
+            lambda: (
+                viewer.status.text() == "No matching items"
+                if count == 0
+                else "Samples [0, 8)" in viewer.status.text()
+            ),
+        )
+        assert not viewer.item_slider.isEnabled()
+        assert not viewer.item_position.isEnabled()
+        assert not viewer.previous_item.isEnabled()
+        assert not viewer.next_item.isEnabled()
+        assert not viewer.tabs.isTabVisible(
+            viewer.tabs.indexOf(viewer.indexes)
+        )
+        assert not viewer.tabs.isTabVisible(
+            viewer.tabs.indexOf(viewer.region_browser)
+        )
+        assert json.loads(viewer.recording_metadata.toPlainText())["global"]
+        if count:
+            assert (
+                viewer.item_metadata.toPlainText()
+                == "No stored item metadata."
+            )
+        else:
+            assert viewer.item_metadata.toPlainText() == ""
+        assert viewer.item_position.value() == count
+        viewer.step_item(1)
+        assert viewer.item_slider.value() == 0
+    finally:
+        viewer.close()
+        app.processEvents()
+
+
 def test_metadata_scopes_remain_separate(
     app: QApplication, viewer: DatasetViewer
 ) -> None:
@@ -541,6 +606,143 @@ def test_metadata_scopes_remain_separate(
     viewer.tabs.setCurrentWidget(viewer.recording_metadata)
     wait_for(app, lambda: "Item 0 |" in viewer.status.text())
     assert viewer.tabs.currentWidget() is viewer.recording_metadata
+
+
+def test_region_tab_follows_item_metadata(
+    app: QApplication, tmp_path: Path
+) -> None:
+    """Region tabs must appear only for items with captures or annotations.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary dataset directory.
+    """
+    path = tmp_path / "regions.zarr"
+    store = SigMFZarrStore.create(path)
+    recording = store.recordings.create(
+        "rec", batched=True, sample_shape=(8,), sample_axes=("time",)
+    )
+    recording.append_samples(np.ones((3, 8), dtype=np.float32))
+    recording.set_item_metadata(
+        [
+            {},
+            {
+                "annotations": [
+                    {"core:sample_start": 1, "core:sample_count": 2}
+                ]
+            },
+            {"captures": [{"core:sample_start": 0}]},
+        ]
+    )
+    viewer = DatasetViewer(DatasetSource(path), default_panels=False)
+    try:
+        for item in (0, 1, 2, 0):
+            if viewer._info is not None:
+                viewer.item_slider.setValue(item)
+
+            def loaded(item: int = item) -> bool:
+                """Return whether the requested item is displayed.
+
+                Args:
+                    item: Item expected in the viewer.
+
+                Returns:
+                    Whether the viewer displays the requested selection.
+                """
+                return f"Item {item} | Samples" in viewer.status.text()
+
+            wait_for(app, loaded)
+            visible = viewer.tabs.isTabVisible(
+                viewer.tabs.indexOf(viewer.region_browser)
+            )
+            assert visible == (item != 0)
+            assert not viewer.tabs.isTabVisible(
+                viewer.tabs.indexOf(viewer.indexes)
+            )
+    finally:
+        viewer.close()
+        app.processEvents()
+
+
+def test_annotation_numbers_outside_float_range(
+    app: QApplication, tmp_path: Path
+) -> None:
+    """A frequency edge beyond the float range must not block display.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary dataset directory.
+    """
+    path = tmp_path / "large.zarr"
+    store = SigMFZarrStore.create(path)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(64,),
+        sample_axes=("time",),
+    )
+    plant_metadata(
+        recording,
+        global_metadata={"core:sample_rate": 10**400},
+        annotations=[
+            {
+                "core:sample_start": 8,
+                "core:sample_count": 16,
+                "core:freq_lower_edge": 10**400,
+                "core:freq_upper_edge": 10**401,
+            }
+        ],
+    )
+    viewer = DatasetViewer(DatasetSource(path))
+    try:
+        wait_for(app, lambda: "Samples [0, 64)" in viewer.status.text())
+        assert "Error" not in viewer.status.text()
+        assert viewer.tabs.isTabVisible(
+            viewer.tabs.indexOf(viewer.region_browser)
+        )
+    finally:
+        viewer.close()
+        app.processEvents()
+
+
+def test_redraw_prepares_regions_once(
+    app: QApplication,
+    viewer: DatasetViewer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regions are prepared once per window load, outside the GUI thread.
+
+    Display-only redraws reuse them.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated item viewer with recording and item scopes.
+        monkeypatch: Fixture counting region preparation.
+    """
+    scopes: list[str] = []
+    original = sigmf_regions
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        """Count one region preparation.
+
+        Args:
+            *args: Positional arguments of the original function.
+            **kwargs: Keyword arguments of the original function.
+
+        Returns:
+            Regions from the original function.
+        """
+        scopes.append(kwargs.get("scope", "recording"))
+        gui_thread.append(current_thread() is main_thread())
+        return original(*args, **kwargs)
+
+    gui_thread: list[bool] = []
+    monkeypatch.setattr(presentation, "sigmf_regions", counted)
+    viewer.show_captures.setChecked(False)
+    assert scopes == []
+    viewer.step_item(1)
+    wait_for(app, lambda: "Item 1 |" in viewer.status.text())
+    assert scopes == ["recording", "item"]
+    assert gui_thread == [False, False]
 
 
 def test_channel_metadata_follows_coordinate(
@@ -919,6 +1121,128 @@ def test_plot_navigation_links_scrubber(
         app, lambda: panel._window is not None and panel._window.item == 1
     )
     assert panel.figure.axes[0].get_ylim() != (-0.1, 0.1)
+
+
+def test_annotation_hover_json(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hover must show escaped source JSON without changing the selected tab.
+
+    Args:
+        app: Offscreen Qt application.
+        monkeypatch: Fixture replacing tooltip display.
+    """
+    from PySide6.QtWidgets import QToolTip
+
+    from sigmf_zarr.viewer.qt import SpectrogramPanel
+
+    annotation: JSONObject = {
+        "core:sample_start": 8,
+        "core:sample_count": 16,
+        "core:description": "Packet <test>",
+        "core:freq_lower_edge": -0.2,
+        "core:freq_upper_edge": 0.2,
+    }
+    metadata: JSONObject = {
+        "global": {"core:sample_rate": 1},
+        "annotations": [annotation],
+    }
+    window = SampleWindow(
+        "test", None, 0, {}, np.ones(32, dtype=complex), metadata, {}
+    )
+    panel = SpectrogramPanel()
+    shown = []
+    hidden = []
+
+    def show_tooltip(position: object, text: str, widget: object) -> None:
+        """Record tooltip contents.
+
+        Args:
+            position: Screen position.
+            text: Escaped JSON in HTML preformatted text.
+            widget: Tooltip parent.
+        """
+        shown.append(text)
+
+    monkeypatch.setattr(QToolTip, "showText", show_tooltip)
+    monkeypatch.setattr(QToolTip, "hideText", lambda: hidden.append(True))
+    try:
+        panel.resize(900, 600)
+        panel.show()
+        panel.set_window(window)
+        panel.canvas.draw()
+        x, y = panel.figure.axes[0].transData.transform((16, 0))
+        event = MouseEvent("motion_notify_event", panel.canvas, x, y)
+        panel.canvas.callbacks.process("motion_notify_event", event)
+        assert "Packet &lt;test&gt;" in shown[-1]
+        assert "core:sample_start" in shown[-1]
+        assert "&quot;" in shown[-1]
+        hidden.clear()
+        event = MouseEvent("motion_notify_event", panel.canvas, 0, 0)
+        panel.canvas.callbacks.process("motion_notify_event", event)
+        assert hidden
+    finally:
+        panel.close()
+        app.processEvents()
+
+
+def test_large_metadata_is_bounded_and_deferred(
+    app: QApplication, tmp_path: Path
+) -> None:
+    """Metadata size must not determine the GUI work of a window load.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary directory.
+    """
+    path = tmp_path / "annotations.zarr"
+    store = SigMFZarrStore.create(path)
+    rec = store.recordings.create(
+        "rec", batched=True, sample_shape=(2, 64), sample_axes=("iq", "time")
+    )
+    rec.append_samples(np.ones((1, 2, 64), dtype=np.float32))
+    count = 2 * MAX_LISTED_REGIONS
+    annotations: list[JSONValue] = [
+        {
+            "core:sample_start": i % 60,
+            "core:sample_count": 4,
+            "core:description": f"region {i} " + "x" * 120,
+        }
+        for i in range(count)
+    ]
+    rec.set_item_metadata([{"annotations": annotations}])
+    store.close()
+    viewer = DatasetViewer(DatasetSource(path))
+    viewer.resize(1200, 850)
+    viewer.show()
+    try:
+        wait_for(app, lambda: "Samples [0, 64)" in viewer.status.text())
+        listing = viewer.region_browser.listing
+        assert listing.count() == MAX_LISTED_REGIONS + 1
+        assert (
+            listing.item(MAX_LISTED_REGIONS)
+            .text()
+            .endswith("more regions not listed")
+        )
+        assert len(viewer.timeline._visible_regions()) == MAX_LISTED_REGIONS
+        # Hidden metadata tabs hold their text until shown.
+        editor = viewer.item_metadata
+        assert viewer.tabs.currentWidget() is not editor
+        assert QPlainTextEdit.toPlainText(editor) == ""
+        viewer.tabs.setCurrentWidget(editor)
+        text = QPlainTextEdit.toPlainText(editor)
+        assert text.endswith(
+            f"... (truncated after {MAX_METADATA_TEXT:,} characters)"
+        )
+        assert len(text) < MAX_METADATA_TEXT + 100
+        # A region beyond the list can still be inspected by key.
+        key = viewer._regions[-1].key
+        viewer.region_browser.select_key(key)
+        assert viewer.region_browser.metadata.toPlainText().startswith(key)
+        assert viewer.region_browser.select_interval.isEnabled()
+    finally:
+        viewer.close()
+        app.processEvents()
 
 
 def test_index_names_keep_exact_identity(

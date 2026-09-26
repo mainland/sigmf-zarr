@@ -435,3 +435,121 @@ def test_full_signal_and_selected_range(
     finally:
         widget.close()
         app.processEvents()
+
+
+def test_region_inspection_and_axis_controls(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Picking regions and changing axes must preserve metadata and selection.
+
+    Args:
+        app: Qt application.
+        tmp_path: Temporary store directory.
+        monkeypatch: Guard against display-only sample reads.
+    """
+    path = tmp_path / "regions.zarr"
+    store = SigMFZarrStore.create(path)
+    recording = store.recordings.create(
+        "signal",
+        batched=False,
+        sample_dtype="float32",
+        sample_shape=(4000,),
+        sample_axes=("time",),
+        global_metadata={"core:sample_rate": 1000},
+        captures=[
+            {"core:sample_start": 0, "core:datetime": "2025-01-01T00:00:00Z"},
+            {
+                "core:sample_start": 2000,
+                "core:datetime": "2025-01-01T00:01:00Z",
+            },
+        ],
+        annotations=[
+            {
+                "core:sample_start": 500,
+                "core:sample_count": 150,
+                "core:label": "Burst",
+            }
+        ],
+    )
+    recording.set_samples(np.ones(4000, dtype=np.float32))
+    source = DatasetSource(path)
+    widget = DatasetViewer(source)
+    widget.resize(1200, 950)
+    widget.show()
+    try:
+        wait_for(
+            app, lambda: "signal | Samples [0, 4000)" in widget.status.text()
+        )
+        assert widget.region_browser.listing.count() == 3
+        panel = spectrogram_panel(widget)
+        assert len(panel.figure.axes[0].images) == 2
+        panel.canvas.draw()
+        x, y = panel.figure.axes[0].transData.transform((575, 0))
+        point = QPoint(
+            round(x / panel.canvas.device_pixel_ratio),
+            round(panel.canvas.height() - y / panel.canvas.device_pixel_ratio),
+        )
+        QTest.mouseClick(panel.canvas, Qt.MouseButton.LeftButton, pos=point)
+        assert widget.tabs.currentWidget() is panel
+        QTest.mouseDClick(panel.canvas, Qt.MouseButton.LeftButton, pos=point)
+        assert widget.tabs.currentWidget() is widget.region_browser
+        assert "Burst" in widget.region_browser.metadata.toPlainText()
+        assert widget.timeline.selection == (0, 4000)
+        widget.tabs.setCurrentWidget(panel)
+
+        def no_reads(*args: Any, **kwargs: Any) -> NoReturn:
+            """Fail if display settings trigger sample reads.
+
+            Args:
+                *args: Positional arguments supplied by the caller.
+                **kwargs: Keyword arguments supplied by the caller.
+
+            Raises:
+                AssertionError: If display settings trigger a sample read.
+            """
+            raise AssertionError("Display settings read samples")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(source, "read_window", no_reads)
+            patch.setattr(source, "read_overview", no_reads)
+            patch.setattr(source, "read_peaks", no_reads)
+            widget.axis_mode.setCurrentIndex(2)
+            widget.show_captures.setChecked(False)
+            assert widget.timeline.selection == (0, 4000)
+            assert len(panel.figure.axes[0].images) == 2
+            assert panel.figure.axes[0].images[1].get_extent()[0] > 50
+            assert all(
+                region.kind == "annotation"
+                for region in widget.timeline._regions
+            )
+            widget.show_annotations.setChecked(False)
+            assert not panel.figure.axes[0].patches
+            widget.show_annotations.setChecked(True)
+            # The annotation band remains in stored sample coordinates.
+            point = QPoint(
+                round(widget.timeline._pixel(575)),
+                int(widget.timeline._track().top()) + 17,
+            )
+            QTest.mouseClick(
+                widget.timeline, Qt.MouseButton.LeftButton, pos=point
+            )
+            assert widget.tabs.currentWidget() is panel
+            QTest.mouseDClick(
+                widget.timeline, Qt.MouseButton.LeftButton, pos=point
+            )
+            assert widget.tabs.currentWidget() is widget.region_browser
+            assert (
+                "recording/annotations/0"
+                in widget.region_browser.metadata.toPlainText()
+            )
+            assert "Burst" in widget.region_browser.metadata.toPlainText()
+        widget.region_browser.select_interval.click()
+        wait_for(app, lambda: "Samples [500, 650)" in widget.status.text())
+        assert widget.timeline.selection == (500, 650)
+        assert widget.tabs.currentWidget() is panel
+        widget.tree.setCurrentItem(tree_item(widget.tree, 1))
+        assert widget.region_browser.listing.count() == 0
+        assert not widget.timeline._regions
+    finally:
+        widget.close()
+        app.processEvents()

@@ -99,6 +99,7 @@ from sigmf_zarr.viewer.presentation import (
     shared_layouts,
     window_regions,
 )
+from sigmf_zarr.viewer.region_qt import RegionBrowser
 from sigmf_zarr.viewer.regions import Region
 from sigmf_zarr.viewer.timeline import RangeSelector
 from sigmf_zarr.viewer.windows import WINDOW_LABELS, WindowFunction
@@ -950,6 +951,9 @@ class DatasetViewer(QWidget):
     timeline: RangeSelector
     """Reusable range selector spanning the full selected signal."""
 
+    region_browser: RegionBrowser
+    """Read-only capture and annotation inspector."""
+
     axis_mode: QComboBox
     """Sample index, elapsed sample time, or capture timestamp selection."""
 
@@ -1139,6 +1143,7 @@ class DatasetViewer(QWidget):
         if default_panels:
             waterfall = SpectrogramPanel(options=self._plot_options)
             self._default_panels.append(waterfall)
+            waterfall.region_picked.connect(self._inspect_region)
             self._spectrogram_panel = waterfall
             waterfall.analysis_changed.connect(self._analysis_requested)
             waterfall.time_navigated.connect(
@@ -1169,6 +1174,7 @@ class DatasetViewer(QWidget):
                 self._default_panels.append(panel)
                 if title == "Frequency":
                     self._frequency_panel = panel
+                panel.region_picked.connect(self._inspect_region)
                 if title == "Time":
                     self._time_panels.append(panel)
                     panel.time_navigated.connect(
@@ -1191,6 +1197,11 @@ class DatasetViewer(QWidget):
             editor = MetadataText()
             setattr(self, attribute, editor)
             self.tabs.addTab(editor, title)
+        self.region_browser = RegionBrowser()
+        self.region_browser.interval_selected.connect(
+            self._select_region_interval
+        )
+        self.tabs.addTab(self.region_browser, "Captures and annotations")
         self.tabs.currentChanged.connect(self._tab_changed)
         self.tabs.tabBar().tabBarClicked.connect(self._tab_changed)
         self.show_resolved.toggled.connect(self._metadata_visibility)
@@ -1254,6 +1265,9 @@ class DatasetViewer(QWidget):
         timeline_layout.setContentsMargins(0, 0, 0, 0)
         self.timeline = RangeSelector()
         self.timeline.range_changed.connect(self._range_changed)
+        self.timeline.region_selected.connect(
+            lambda region: self._inspect_region(region.key)
+        )
         self.timeline.visible_range_changed.connect(
             lambda start, stop: self._update_range_text()
         )
@@ -1762,6 +1776,25 @@ class DatasetViewer(QWidget):
             )
         )
 
+    def _inspect_region(self, key: str) -> None:
+        """Open the original metadata for a picked source region.
+
+        Args:
+            key: Source region identifier.
+        """
+        self.region_browser.select_key(key)
+        self.tabs.setCurrentWidget(self.region_browser)
+
+    def _select_region_interval(self, start: int, stop: int) -> None:
+        """Select the inspected source interval and return to a plot.
+
+        Args:
+            start: Inclusive stored sample coordinate.
+            stop: Exclusive stored sample coordinate.
+        """
+        self._show_recording()
+        self.timeline.set_range(start, stop)
+
     def _reset_timeline(self) -> None:
         """Select the whole signal and build its overview in a worker."""
         if self._updating or self._info is None or self._item is None:
@@ -2031,6 +2064,7 @@ class DatasetViewer(QWidget):
         self._regions = loaded.regions
         self._ordered_regions = loaded.ordered
         self._axis_availability(loaded.axis_modes)
+        self.region_browser.set_regions(self._regions)
         self._metadata_visibility()
         self._update_timeline_regions()
         if self.timeline.selection == (0, self.timeline.extent):
@@ -2109,6 +2143,7 @@ class DatasetViewer(QWidget):
                 and self.show_resolved.isChecked(),
             ),
             (self.collection_metadata, collection),
+            (self.region_browser, info is not None and bool(self._regions)),
         ):
             self.tabs.setTabVisible(self.tabs.indexOf(editor), visible)
         self._changing_tabs = False
@@ -2187,6 +2222,7 @@ class DatasetViewer(QWidget):
         self._navigating_panel = None
         self._regions = self._ordered_regions = ()
         pin_layouts(None)
+        self.region_browser.set_regions(())
         self._metadata_visibility()
         self.timeline.set_regions(())
         self.metric_text.clear()
