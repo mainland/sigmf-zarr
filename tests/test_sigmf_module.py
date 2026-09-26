@@ -168,11 +168,33 @@ def write_standard_sigmf(
 
 
 @dataclass
+class FakeMetadataGroup:
+    """Empty metadata group for sample conversion fakes."""
+
+    attrs: dict[str, object] = field(default_factory=dict)
+    """Group attributes exposed by the fixture."""
+
+    def __len__(self) -> int:
+        """Return the empty child count.
+
+        Returns:
+            Zero children.
+        """
+        return 0
+
+
+@dataclass
 class FakeRecording:
     """Simple fake recording used by the module tests."""
 
     name: str
     """Name used to identify the recording."""
+    indexes: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Index names requested with the samples."""
+    extensions: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Group containing extension metadata."""
+    channels: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Group containing channel metadata."""
     batched: bool = False
     """Whether the sample array has an item dimension."""
     global_metadata: JSONObject = field(default_factory=dict)
@@ -193,6 +215,17 @@ class FakeRecording:
     """Stored metadata digest, when available."""
     integrity: dict[str, object] = field(default_factory=dict)
     """Stored integrity attributes."""
+
+    def channel_metadata(self, channel_index: int) -> dict[str, object]:
+        """Return empty metadata for a fake channel.
+
+        Args:
+            channel_index: Channel position.
+
+        Returns:
+            Empty metadata object.
+        """
+        return {}
 
     def set_samples(self, samples: np.ndarray) -> None:
         """Set fake recording samples.

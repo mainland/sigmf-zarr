@@ -781,6 +781,12 @@ Export checks the prepared metadata against the SigMF schema before writing any
 output and raises `ValueError` if it does not conform. For example, captures
 and annotations must be ordered by `core:sample_start`.
 
+Export rejects indexes, extension groups or arrays, and nonempty per-channel
+metadata because they have no selected interchange representation. Pass
+`allow_lossy=True` to omit them with a warning. `force=True` and `--force`
+bypass stale sample span checks only. They do not authorize metadata loss or
+bypass hash checks.
+
 When importing standard SigMF, `core:num_channels` is mapped to an explicit
 SigMF-Zarr `channel` axis. A real two-channel SigMF stream imports as
 `("channel", "time")`. A complex two-channel stream imports as

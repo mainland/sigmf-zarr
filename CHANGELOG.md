@@ -168,6 +168,8 @@ complete.
 - Import and export standard SigMF recordings, archives, and collections.
   Preserve and verify standard SigMF dataset hashes.
 - Reject unsupported input metadata before destination creation.
+- Require explicit permission, and warn, before omitting native indexes,
+  extension arrays, or channel metadata during standard export.
 - Check exported metadata against the SigMF schema before writing output.
 - Reject export targets that are empty or end in `.` or `..`.
 - Reject export targets that end in `/` or `/.`. Roll back export

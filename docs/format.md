@@ -223,7 +223,8 @@ then named `item`.
 
 SigMF-Zarr extension fields are stripped when exporting a recording back to
 standard SigMF metadata. Other extension declarations and non-`sigmf-zarr:*`
-fields are preserved.
+fields are preserved. Export rejects unsupported native metadata unless the
+caller explicitly permits its omission with a warning.
 
 ## Complex sample representation
 
@@ -259,8 +260,9 @@ real-valued `iq` axis representation.
 Export requires matching real or complex interpretation and exact numerical
 representability in the declared datatype. Export encodes Boolean sample
 components as 0 for false and 1 for true. It rejects discarded quadrature,
-fractional integer components, overflow, and precision loss. Quantization and
-normalization must be performed explicitly before export.
+fractional integer components, overflow, and precision loss. Permission to omit
+metadata does not authorize sample conversion. Quantization and normalization
+must be performed explicitly before export.
 
 For floating-point complex data, `cf32_*` maps to a real-valued Zarr array with
 32-bit components and `cf64_*` maps to one with 64-bit components. Import and

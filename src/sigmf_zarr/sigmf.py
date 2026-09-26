@@ -10,6 +10,7 @@ import os
 import stat
 import tarfile
 import tempfile
+import warnings
 from collections.abc import Iterator
 from os import PathLike
 from pathlib import Path
@@ -1073,6 +1074,36 @@ def _validate_import_zarr_namespace(global_info: JSONObject) -> None:
         )
 
 
+def _check_export_loss(
+    recording: SigMFRecording, *, allow_lossy: bool
+) -> None:
+    """Require explicit permission to omit native metadata structures.
+
+    Args:
+        recording: Source recording.
+        allow_lossy: Whether omissions may be reported as warnings.
+
+    Raises:
+        ValueError: If export would discard metadata without permission.
+    """
+    omitted = []
+    if len(recording.indexes) or recording.indexes.attrs:
+        omitted.append("indexes")
+    if len(recording.extensions) or recording.extensions.attrs:
+        omitted.append("extension groups or arrays")
+    if "channel" in recording.sample_axes and any(
+        recording.channel_metadata(index)
+        for index in range(recording.num_channels)
+    ):
+        omitted.append("per-channel metadata")
+    if not omitted:
+        return
+    message = "Standard SigMF export omits " + ", ".join(omitted)
+    if not allow_lossy:
+        raise ValueError(message + ". Pass allow_lossy=True to omit them")
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
 def import_sigmf(
     store_path: str | PathLike[str],
     sigmf_path: str | PathLike[str],
@@ -1258,6 +1289,7 @@ def export_sigmf(
     overwrite: bool = False,
     pretty: bool = True,
     force: bool = False,
+    allow_lossy: bool = False,
 ) -> Path:
     """Export one recording from a SigMF-Zarr store to standard SigMF files.
 
@@ -1269,21 +1301,25 @@ def export_sigmf(
         overwrite: Whether to replace existing target files.
         pretty: Whether to pretty-print metadata JSON.
         force: Whether to export even when sample-indexed metadata appears
-            stale.
+            stale. This does not permit metadata loss.
+        allow_lossy: Whether to warn and omit native indexes, extension arrays,
+            and per-channel metadata. Defaults to rejection.
 
     Returns:
         Written `.sigmf-meta` path.
 
     Raises:
         ValueError: If the recording is batched, target files already exist,
-            metadata is inconsistent with the exported sample count, or
-            metadata violates the SigMF schema.
+            metadata cannot be preserved without `allow_lossy`, metadata is
+            inconsistent with the exported sample count, or metadata violates
+            the SigMF schema.
     """
     recording = store.recordings.open(recording_name)
     if recording.batched:
         raise ValueError(
             "Standard SigMF export only supports unbatched recordings"
         )
+    _check_export_loss(recording, allow_lossy=allow_lossy)
     if recording.integrity and not integrity_is_supported(recording.integrity):
         raise ValueError(
             "Recording uses an unsupported internal integrity algorithm or "
