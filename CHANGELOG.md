@@ -169,8 +169,9 @@ complete.
 
 ### Dataset importers
 
-- Import RadioML 2016 and RadioML 2018 datasets in bounded batches.
-- Limit each RadioML 2018 batch to about 64 MiB of samples as well as
+- Import RadioML 2016, RadioML 2018, and Chad Spooner CSPB datasets in bounded
+  batches.
+- Limit each RadioML 2018 and CSPB batch to about 64 MiB of samples as well as
   `batch_size` items. Reject an item, or a RadioML 2018 HDF5 chunk, larger than
   64 MiB before reading it.
 - Read RadioML 2018 data only from the named HDF5 file. Reject datasets with
@@ -178,11 +179,14 @@ complete.
 - Record `radioml:source_dataset` from `import_radioml2018_dataset()` only when
   `source_dataset` is given, as the other RadioML importers do. The command
   line still defaults it to the source file name without its suffix.
+- Require ASCII decimal numbers in CSPB truth files and `.tim` file names,
+  rejecting underscores and other Unicode digits.
 - Load RadioML pickles with a restricted opcode interpreter that never calls a
   function named by the file, accepts only plain integer and floating-point
   arrays, checks declared array sizes against the file size before
   allocating, and bounds opcode count and nesting depth. Reject pickle entries
-  with no items.
+  with no items. Check each CSPB ZIP member's declared size against its `.tim`
+  header before reading it.
 - Export `load_radioml2016_pickle()` from `sigmf_zarr`, and accept `str` paths
   as well as path-like objects.
 - Replace an existing target with `overwrite_store` only when it is an empty
@@ -196,6 +200,10 @@ complete.
   of the binary pickle opcodes and dictionaries to 65,536 entries.
 - Combine RadioML 2016 buckets into writes of up to `batch_size` items, and
   reject mappings with more than 4,096 buckets.
+- Accept only stored and deflate CSPB ZIP members, and inflate a member at
+  most one byte past the size that its `.tim` header declares. Reject
+  symbolic links in CSPB source directories. Require CSPB truth integers to
+  fit `int64`, and at most 32,768 modulation labels.
 - Allow only the gzip, shuffle, and fletcher32 HDF5 filters in RadioML 2018
   files, inflate gzip chunks with a bound, verify Fletcher-32 checksums, and
   disable HDF5 plugin loading during import. Require scalar numeric label

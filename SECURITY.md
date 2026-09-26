@@ -55,15 +55,15 @@ the metadata is therefore at most about 40 MB. A pickle that breaks any of
 these rules raises `ValueError`. Pickle files are therefore subject to the same
 guidance as the other untrusted inputs below.
 
-SigMF archives, HDF5 files, JSON metadata, and Zarr stores should be treated
-as untrusted data. Run imports with operating system permissions appropriate
-for the output location and apply external resource limits when processing
-unknown or unusually large datasets.
+SigMF archives, HDF5 files, ZIP files, `.tim` files, JSON metadata, and Zarr
+stores should be treated as untrusted data. Run imports with operating system
+permissions appropriate for the output location and apply external resource
+limits when processing unknown or unusually large datasets.
 
 The RadioML 2018 importer reads only the named HDF5 file and rejects external
-raw storage, virtual datasets, and external links. The RadioML 2018 importer
-rejects an item larger than 64 MiB before reading it and reads batches of at
-most 64 MiB of samples.
+raw storage, virtual datasets, and external links. The RadioML 2018 and CSPB
+importers reject an item larger than 64 MiB before reading it and read batches
+of at most 64 MiB of samples.
 
 RadioML 2018 HDF5 inputs may use only the gzip, shuffle, and fletcher32
 filters. The importer rejects any other filter before reading data, and
@@ -77,6 +77,10 @@ checksum. Label and SNR elements must be scalar numbers. The declared item
 count can still exceed the file size when datasets hold only fill values. The
 label arrays then use 4 bytes per declared item, and the import reads every
 declared item.
+
+CSPB directory import rejects symbolic links anywhere in the source tree, so
+an extracted dataset cannot pull other local files into a store. A source
+path that the caller names may itself be a link.
 
 With `overwrite_store`, an importer replaces only an absent target, an empty
 directory, or a SigMF-Zarr store, and refuses a local target that equals or
@@ -119,5 +123,11 @@ stores, apply an address-space or container memory limit, and configure
 backend timeouts and response-size limits in `storage_options` where the
 backend supports them.
 
-SigMF archive import extracts the complete archive into the system temporary
-directory, which must have space for the extracted files.
+Some imports hold or extract a whole input before writing it:
+
+- The CSPB importer decompresses each `.tim` ZIP member in memory. It accepts
+  only stored and deflate members. It requires the member's declared size to
+  equal the size that its `.tim` header declares, and inflates a member at most
+  one byte past that size.
+- SigMF archive import extracts the complete archive into the system temporary
+  directory, which must have space for the extracted files.
