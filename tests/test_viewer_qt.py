@@ -20,8 +20,12 @@ pytest.importorskip("matplotlib")
 
 from matplotlib.backend_bases import MouseButton, MouseEvent
 from matplotlib.figure import Figure
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QFormLayout,
     QLabel,
     QPlainTextEdit,
     QTreeWidget,
@@ -208,6 +212,94 @@ def test_item_slider_and_precise_navigation(
     wait_for(app, lambda: "Item 128 |" in viewer.status.text())
     viewer.timeline.set_range(28, 32)
     wait_for(app, lambda: "Samples [28, 32)" in viewer.status.text())
+
+
+def test_filters_and_selected_index_values(
+    app: QApplication, viewer: DatasetViewer
+) -> None:
+    """Index queries should filter original items and display decoded labels.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    viewer.index_selection.item(0).setSelected(True)
+    wait_for(
+        app,
+        lambda: "BPSK" in viewer.index_text.text(),
+    )
+    viewer.index_query.setPlainText('label(class) == "QPSK"\nand snr >= 3')
+    viewer.apply_filters()
+    wait_for(app, lambda: viewer.item_slider.maximum() == 63)
+    wait_for(app, lambda: "Item 3 |" in viewer.status.text())
+    assert viewer.item_position.value() == 1
+    assert "Original item 3" in viewer.selection_text.text()
+    assert "QPSK" in viewer.index_text.text()
+    viewer.step_item(1)
+    wait_for(app, lambda: "Item 5 |" in viewer.status.text())
+    viewer.index_query.setPlainText("snr > 1000")
+    viewer.apply_filters()
+    wait_for(app, lambda: viewer.status.text() == "No matching items")
+    assert not viewer.item_slider.isEnabled()
+    assert viewer._item is None
+    assert viewer.metadata.toPlainText() == ""
+    assert "shared" in viewer.recording_metadata.toPlainText()
+    assert viewer.item_metadata.toPlainText() == ""
+    assert viewer.index_text.text() == ""
+    assert not viewer.item_navigation.isVisible()
+    assert all(not viewer.tabs.isTabVisible(i) for i in range(4))
+    assert not viewer.item_position.isEnabled()
+
+
+def test_query_error_retains_previous_selection(
+    app: QApplication, viewer: DatasetViewer
+) -> None:
+    """Bad expressions must report errors without publishing partial results.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    viewer.index_query.setPlainText("[")
+    viewer.apply_filters()
+    wait_for(app, lambda: viewer.status.text().startswith("Error:"))
+    assert len(viewer._positions) == 130
+    viewer.cancel_filter()
+    assert "previous selection retained" in viewer.status.text()
+
+
+def test_multiline_query_keyboard_controls(
+    app: QApplication, viewer: DatasetViewer
+) -> None:
+    """Keyboard controls support multiline queries and restoring all items.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    viewer.activateWindow()
+    viewer.index_query.setFocus()
+    wait_for(app, viewer.index_query.hasFocus)
+    QTest.keyClicks(viewer.index_query, "snr >= 125")
+    QTest.keyClick(viewer.index_query, Qt.Key.Key_Return)
+    QTest.keyClicks(viewer.index_query, 'and label(class) == "QPSK"')
+    assert "\n" in viewer.index_query.toPlainText()
+    assert len(viewer._positions) == 130
+    QTest.keyClick(
+        viewer.index_query,
+        Qt.Key.Key_Return,
+        Qt.KeyboardModifier.ControlModifier,
+    )
+    wait_for(app, lambda: "Item 125 |" in viewer.status.text())
+    assert list(viewer._positions) == [125, 127, 129]
+    viewer.index_query.clear()
+    QTest.keyClick(
+        viewer.index_query,
+        Qt.Key.Key_Enter,
+        Qt.KeyboardModifier.ControlModifier,
+    )
+    wait_for(app, lambda: len(viewer._positions) == 130)
+    assert viewer.applied.text() == "Applied: All items"
 
 
 def test_custom_panels_and_worker_metrics(
@@ -704,6 +796,71 @@ def test_annotation_numbers_outside_float_range(
         app.processEvents()
 
 
+def test_store_names_are_plain_text(app: QApplication, tmp_path: Path) -> None:
+    """Names from a store must not be rendered as Qt rich text.
+
+    An image element in rich text makes Qt read the referenced file.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary dataset and image directory.
+    """
+    image = tmp_path / "large.png"
+    picture = QImage(800, 600, QImage.Format.Format_RGB32)
+    picture.fill(0xFF0000)
+    assert picture.save(str(image))
+    # Recording names cannot contain "/", but an HTML entity can encode it.
+    recording = f'R<img src="{str(image).replace("/", "&#47;")}">'
+    axis = f'<img src="{image}">'
+    path = tmp_path / "names.zarr"
+    store = SigMFZarrStore.create(path)
+    rec = store.recordings.create(
+        recording,
+        batched=True,
+        sample_shape=(1, 2, 8),
+        sample_axes=(axis, "iq", "time"),
+    )
+    rec.append_samples(np.ones((2, 1, 2, 8), dtype=np.float32))
+    store.collections.create("<b>Group<b>", recording_ids=[recording])
+    viewer = DatasetViewer(DatasetSource(path))
+    viewer.resize(1200, 850)
+    viewer.show()
+    try:
+        wait_for(app, lambda: "Samples [0, 8)" in viewer.status.text())
+        assert viewer.status.text().startswith(recording)
+        row = viewer.axis_form.itemAt(0, QFormLayout.ItemRole.LabelRole)
+        assert row is not None
+        axis_label = row.widget()
+        assert isinstance(axis_label, QLabel)
+        assert axis_label.text() == axis
+        for label in (
+            viewer.status,
+            viewer.metric_text,
+            viewer.range_text,
+            viewer.selection_text,
+            viewer.index_text,
+            viewer.applied,
+            axis_label,
+        ):
+            assert label.textFormat() == Qt.TextFormat.PlainText
+        assert all(
+            label.textFormat() == Qt.TextFormat.PlainText
+            for label in viewer.findChildren(QLabel)
+            if "<" in label.text()
+        )
+        # A rendered image would size the labels to the picture.
+        assert viewer.status.sizeHint().height() < 100
+        assert axis_label.sizeHint().height() < 100
+        viewer.tree.setCurrentItem(tree_item(viewer.tree, 0, 0))
+        wait_for(
+            app, lambda: viewer.status.text() == "Collection: <b>Group<b>"
+        )
+        assert viewer.status.textFormat() == Qt.TextFormat.PlainText
+    finally:
+        viewer.close()
+        app.processEvents()
+
+
 def test_redraw_prepares_regions_once(
     app: QApplication,
     viewer: DatasetViewer,
@@ -1184,6 +1341,36 @@ def test_annotation_hover_json(
     finally:
         panel.close()
         app.processEvents()
+
+
+def test_error_without_message_names_its_type(app: QApplication) -> None:
+    """An exception with an empty message must still be identifiable.
+
+    Args:
+        app: Offscreen Qt application.
+    """
+    parent = QLabel()
+    errors: list[str] = []
+    tasks = Tasks(parent, errors.append, lambda *args: None)
+
+    def fail(stop: Event, progress: Callable[[int, int], None]) -> NoReturn:
+        """Fail as an exhausted allocation does.
+
+        Args:
+            stop: Cancellation flag.
+            progress: Progress callback.
+
+        Raises:
+            MemoryError: Always.
+        """
+        raise MemoryError
+
+    try:
+        tasks.submit("window", fail, lambda result: None)
+        wait_for(app, lambda: bool(errors))
+        assert errors == ["MemoryError"]
+    finally:
+        tasks.close()
 
 
 def test_large_metadata_is_bounded_and_deferred(

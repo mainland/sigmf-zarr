@@ -1031,6 +1031,12 @@ class DatasetViewer(QWidget):
     selection_text: QLabel
     """Number of items in the completed selection."""
 
+    index_query: QPlainTextEdit
+    """Core index-only query expression, independent of displayed indexes."""
+
+    applied: QLabel
+    """Definition of the last completed filter selection."""
+
     source: DatasetSource
     """Read-only data source shared by the browser and worker operations."""
 
@@ -1240,6 +1246,7 @@ class DatasetViewer(QWidget):
         form.addRow("Displayed indexes", self.index_selection)
         self.show_resolved = QCheckBox("Show resolved item metadata")
         form.addRow(self.show_resolved)
+        self._build_filters(form)
         self.axis_form = QFormLayout()
         form.addRow(self.axis_form)
         scroll = self.controls_scroll = QScrollArea()
@@ -1357,6 +1364,44 @@ class DatasetViewer(QWidget):
         navigation_layout.addWidget(self.item_slider)
         self.previous_item.setEnabled(False)
         self.next_item.setEnabled(False)
+
+    def _build_filters(self, form: QFormLayout) -> None:
+        """Add a multiline index query editor and execution controls.
+
+        Args:
+            form: Control layout receiving the filter editor.
+        """
+        self.index_query = QPlainTextEdit()
+        self.index_query.setAccessibleName("Index query")
+        self.index_query.setMinimumHeight(120)
+        self.index_query.setTabChangesFocus(True)
+        self.index_query.setPlaceholderText(
+            'label(mod_class_id) == "QPSK"\nand snr_db >= 10'
+        )
+        self.index_query.setToolTip(
+            "Compare index values with ==, !=, <, <=, >, >=, or in. "
+            "Combine with and, or, not, and parentheses. "
+            'Use label(name) for labels and index("path/name") for paths. '
+            "Press Ctrl+Enter to apply the query."
+        )
+        for key in ("Ctrl+Return", "Ctrl+Enter"):
+            shortcut = QShortcut(QKeySequence(key), self.index_query)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            shortcut.activated.connect(self.apply_filters)
+        form.addRow(QLabel("Index query"))
+        form.addRow(self.index_query)
+        buttons = QHBoxLayout()
+        apply = QPushButton("Apply query")
+        apply.clicked.connect(self.apply_filters)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.cancel_filter)
+        buttons.addWidget(apply)
+        buttons.addWidget(cancel)
+        form.addRow(buttons)
+        self.applied = QLabel("No query applied")
+        self.applied.setTextFormat(Qt.TextFormat.PlainText)
+        self.applied.setWordWrap(True)
+        form.addRow(self.applied)
 
     def add_panel(
         self,
@@ -1530,6 +1575,8 @@ class DatasetViewer(QWidget):
         self.previous_item.setEnabled(False)
         self.next_item.setEnabled(False)
         self.index_selection.clear()
+        self.index_query.clear()
+        self.applied.setText("No query applied")
         self.selection_text.clear()
         self._coordinates.clear()
         while self.axis_form.rowCount():
@@ -1572,6 +1619,8 @@ class DatasetViewer(QWidget):
             entry = QListWidgetItem(escape_text(name))
             entry.setData(Qt.ItemDataRole.UserRole, (name,))
             self.index_selection.addItem(entry)
+        self.index_query.clear()
+        self.applied.setText("No query applied")
         self._coordinates.clear()
         while self.axis_form.rowCount():
             self.axis_form.removeRow(0)
@@ -2245,6 +2294,43 @@ class DatasetViewer(QWidget):
         """Clear the selected item and all dependent displays."""
         self._item = None
         self._clear_display()
+
+    def apply_filters(self) -> None:
+        """Run the edited filter definition without replacing results early."""
+        if self._info is None:
+            return
+        if not self._info.batched:
+            self._error("Item filtering requires a batched recording")
+            return
+        name = self._info.name
+        index_query = self.index_query.toPlainText().strip() or None
+        self.status.setText("Filtering...")
+        self._tasks.submit(
+            "filter",
+            lambda stop, report: self.source.filter(
+                name,
+                index_query=index_query,
+                cancelled=stop.is_set,
+                progress=report,
+            ),
+            lambda result: self._filtered(result, index_query or ""),
+        )
+
+    def _filtered(self, result: object, description: str) -> None:
+        """Publish a completed filter selection and restart item navigation.
+
+        Args:
+            result: Matching original positions.
+            description: Applied filter definition.
+        """
+        self._positions = cast(npt.NDArray[np.int64], result)
+        self.applied.setText("Applied: " + (description or "All items"))
+        self._reset_items()
+
+    def cancel_filter(self) -> None:
+        """Keep the last completed selection when cancelling a filter."""
+        self._tasks.cancel("filter")
+        self.status.setText("Filter cancelled; previous selection retained")
 
     def _progress(self, key: str, examined: int, total: int) -> None:
         """Display background filter progress.
