@@ -580,6 +580,13 @@ print(raw_ids)
 array values. It includes invalid indexes so they remain discoverable. Opening
 the selected index checks its structure. No first match is chosen as a default.
 
+Use `attributes` in `add_index()` for descriptive JSON metadata such as a
+measurement definition or source reference. Additional attributes must not
+override `axis`, `field`, `kind`, `unit`, `labels`, `sigmf-zarr:valid`, or
+`sigmf-zarr:invalid-reason`. Invalid attributes are rejected before an existing
+index is replaced. Updating metadata or samples does not automatically refresh
+measurements, labels, or other index values.
+
 For consumers that need raw IDs with checked lookup metadata,
 `sigmf_zarr.indexes.validate_categorical_values(values, labels=labels)` validates
 the supplied vector and returns a detached JSON lookup table. It does not read

@@ -84,7 +84,8 @@ complete.
   recording that validation reports.
 - Restore the `item_metadata` shape when `mutate_item_metadata()` resizes it,
   as `mutate_samples()` does for samples.
-- Reject a Boolean `schema_version`.
+- Reject a Boolean `schema_version`, and reject a non-string index `unit` in
+  `add_index()`.
 - Make an `append_samples()` call with zero items or samples a no-op that
   keeps every hash, and reject one that passes `capture`, because a capture
   must describe at least one sample.
@@ -275,6 +276,11 @@ complete.
   files, inflate gzip chunks with a bound, verify Fletcher-32 checksums, and
   disable HDF5 plugin loading during import. Require scalar numeric label
   and SNR elements, and at most 32,768 classes.
+
+### Indexes
+
+- Accept additional descriptive index attributes with protected base fields,
+  and require nonempty `field` and `kind` descriptors.
 
 ### Command line
 

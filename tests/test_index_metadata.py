@@ -11,6 +11,7 @@ from zarr.core.array import Array
 
 from sigmf_zarr import SigMFRecording, SigMFZarrStore, validate_store
 from sigmf_zarr.indexes import validate_categorical_values
+from sigmf_zarr.json import JSONObject
 from sigmf_zarr.store import ZarrFormat
 
 
@@ -131,6 +132,143 @@ def test_categorical_validation(values: Any, labels: object) -> None:
         validate_categorical_values(values, labels=labels)
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "axis",
+        "field",
+        "labels",
+        "unit",
+        "kind",
+        "sigmf-zarr:valid",
+        "sigmf-zarr:invalid-reason",
+    ],
+)
+def test_attributes_cannot_override_index_contract(
+    recording: SigMFRecording, key: str
+) -> None:
+    """Invalid replacement attributes fail before touching the existing index.
+
+    Args:
+        recording: Example recording.
+        key: Attribute owned by the index model.
+    """
+    recording.update_integrity()
+    before = recording.integrity
+    with pytest.raises(ValueError, match="override"):
+        recording.add_index(
+            "class_id",
+            [1, 1, 1],
+            axis="item",
+            field="example:class",
+            overwrite=True,
+            attributes={key: "override"},
+        )
+    assert recording.index("class_id")[:].tolist() == [0, 1, 0]
+    assert recording.integrity == before
+
+
+def test_descriptive_attributes(recording: SigMFRecording) -> None:
+    """Persist detached provenance without introducing a binding.
+
+    Args:
+        recording: Example recording.
+    """
+    attributes: dict[str, JSONObject] = {
+        "measurement": {"definition": "source"}
+    }
+    index = recording.add_index(
+        "snr",
+        [1, 2, 3],
+        axis="item",
+        field="example:snr",
+        attributes=attributes,
+    )
+    attributes["measurement"]["definition"] = "changed"
+    assert index.attrs["measurement"] == {"definition": "source"}
+
+
+def test_invalid_attributes_fail_before_replacement(
+    recording: SigMFRecording,
+) -> None:
+    """Reject non-JSON provenance before deleting an existing array.
+
+    Args:
+        recording: Example recording.
+    """
+    with pytest.raises(ValueError, match="finite"):
+        recording.add_index(
+            "class_id",
+            [1, 1, 1],
+            axis="item",
+            field="example:class",
+            overwrite=True,
+            attributes={"measurement": float("nan")},
+        )
+    assert recording.index("class_id")[:].tolist() == [0, 1, 0]
+
+
+@pytest.mark.parametrize("key", ["field", "kind"])
+def test_required_descriptors_are_checked_on_read_and_mutation(
+    recording: SigMFRecording, key: str
+) -> None:
+    """Missing descriptors must prevent reads, validation, and certification.
+
+    Args:
+        recording: Example recording in either physical format.
+        key: Required descriptor to remove.
+    """
+    original = recording.index("class_id").attrs[key]
+    with (
+        pytest.raises(ValueError, match=key),
+        recording.mutate_index("class_id") as index,
+    ):
+        del index.attrs[key]
+    with pytest.raises(ValueError, match="invalid"):
+        recording.index("class_id")
+
+    # A separately produced store may omit descriptors without an invalid
+    # marker. Its reader must apply the same structural contract.
+    array = recording._indexes_group["class_id"]
+    del array.attrs["sigmf-zarr:valid"]
+    with pytest.raises(ValueError, match=key):
+        recording.index("class_id")
+    report = validate_store(recording._store, require_integrity=True)
+    assert not report.valid
+    assert any(key in issue.message for issue in report.issues)
+    with pytest.raises(ValueError, match=key):
+        recording._store.update_integrity()
+
+    with recording.mutate_index("class_id") as index:
+        index.attrs[key] = original
+    recording._store.update_integrity()
+    assert validate_store(recording._store, require_integrity=True).valid
+
+
+@pytest.mark.parametrize("key", ["field", "kind"])
+@pytest.mark.parametrize("value", ["", None, 12])
+def test_invalid_descriptors_do_not_replace_an_index(
+    recording: SigMFRecording, key: str, value: Any
+) -> None:
+    """Reject malformed descriptors before changing an existing index.
+
+    Args:
+        recording: Example recording in either physical format.
+        key: Required descriptor to replace.
+        value: Invalid descriptor value.
+    """
+    recording._store.update_integrity()
+    attributes = dict(recording.index("class_id").attrs)
+    descriptors = {"field": "example:class", "kind": "metadata", key: value}
+    with pytest.raises(ValueError, match=key):
+        recording.add_index(
+            "class_id", [1, 1, 1], axis="item", overwrite=True, **descriptors
+        )
+    np.testing.assert_array_equal(recording.index("class_id")[:], [0, 1, 0])
+    assert dict(recording.index("class_id").attrs) == attributes
+    assert recording._store.verify_integrity()
+
+
 def test_validation_reports_non_group_containers(
     recording: SigMFRecording,
 ) -> None:
@@ -146,3 +284,20 @@ def test_validation_reports_non_group_containers(
     assert not report.valid
     assert [issue.path for issue in report.issues] == ["recordings/rec"]
     assert "'indexes' must be a group" in report.issues[0].message
+
+
+def test_add_index_rejects_non_string_unit(recording: SigMFRecording) -> None:
+    """The optional unit descriptor must be a string.
+
+    Args:
+        recording: Example recording.
+    """
+    with pytest.raises(ValueError, match="unit must be a string"):
+        recording.add_index(
+            "snr_db",
+            np.zeros(3),
+            axis="item",
+            field="radioml:snr",
+            unit=cast(Any, 5),
+        )
+    assert "snr_db" not in recording.indexes

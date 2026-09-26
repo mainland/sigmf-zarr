@@ -488,12 +488,13 @@ Each recording-level index has these attributes:
   `channel`, or a custom sample axis.
 
 `field`
-: Required. Metadata field represented by the index, such as
+: Required nonempty string. Metadata field represented by the index, such as
   `radioml:snr`, `radioml:mod_class`, or an application-specific namespaced
   field.
 
 `kind`
-: Required. Describes the index kind. The default value is `metadata`.
+: Required nonempty string. Describes the index kind. The default value is
+  `metadata`.
 
 `unit`
 : Optional string. Unit for numeric values, such as `dB` or `Hz`.

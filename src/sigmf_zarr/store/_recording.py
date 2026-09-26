@@ -72,6 +72,8 @@ from sigmf_zarr.json import (
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store._common import (
     DEFAULT_SAMPLE_CHUNK_BYTES,
+    INDEX_INVALID_REASON_FIELD,
+    INDEX_VALID_FIELD,
     ChecksumName,
     ZarrFormat,
     _check_array_dtype,
@@ -1989,6 +1991,12 @@ class SigMFRecording:
                 f"Index {index_name!r} must be one-dimensional, got "
                 f"shape {index.shape}"
             )
+        for key in ("field", "kind"):
+            value = index.attrs.get(key)
+            if not isinstance(value, str) or not value:
+                return (
+                    f"Index {index_name!r} requires a nonempty string {key!r}"
+                )
         axis = index.attrs.get("axis")
         if not isinstance(axis, str) or axis not in self.runtime_axes:
             return f"Index {index_name!r} has invalid axis {axis!r}"
@@ -3683,6 +3691,7 @@ class SigMFRecording:
         kind: str = "metadata",
         unit: str | None = None,
         labels: list[JSONValue] | tuple[JSONValue, ...] | None = None,
+        attributes: Mapping[str, JSONValue] | None = None,
         overwrite: bool = False,
         chunks: tuple[int] | None = None,
     ) -> ReadOnlyArray:
@@ -3699,6 +3708,8 @@ class SigMFRecording:
             kind: Index kind. Defaults to `metadata`.
             unit: Optional value unit.
             labels: Optional labels or lookup values for integer indexes.
+            attributes: Additional descriptive JSON attributes. Must not
+                override base index attributes or managed mutation markers.
             overwrite: Whether an existing index may be replaced.
             chunks: Optional chunk shape.
 
@@ -3706,9 +3717,36 @@ class SigMFRecording:
             Created index array.
 
         Raises:
-            ValueError: If values are not one-dimensional, the axis is not
-                present, or the index length does not match the axis length.
+            ValueError: If `index_name` is malformed, values are not
+                one-dimensional or are an object array with a value that is not
+                a string, the axis is not present, the index length does not
+                match the axis length, a required descriptor is malformed,
+                `unit` is not a string, additional attributes are invalid or
+                reserved, or `overwrite` targets a group.
         """
+        _check_array_target(
+            self._indexes_group, index_name, kind="Index", overwrite=overwrite
+        )
+        for key, value in (("field", field), ("kind", kind)):
+            # Untyped callers can pass any value.
+            if not isinstance(value, str) or not value:  # type: ignore[redundant-expr]
+                raise ValueError(f"Index {key} must be a nonempty string")
+        if unit is not None and not isinstance(unit, str):
+            raise ValueError("Index unit must be a string")
+        extra = json_object(dict(attributes or {}), name="index attributes")
+        reserved = {
+            "axis",
+            "field",
+            "kind",
+            "unit",
+            "labels",
+            INDEX_VALID_FIELD,
+            INDEX_INVALID_REASON_FIELD,
+        }
+        if conflicts := reserved.intersection(extra):
+            raise ValueError(
+                f"Cannot override index attributes: {sorted(conflicts)}"
+            )
         value_array = np.asarray(values)
         if value_array.ndim != 1:
             raise ValueError(
@@ -3723,6 +3761,7 @@ class SigMFRecording:
             )
 
         attrs: JSONObject = {
+            **extra,
             "axis": axis,
             "field": field,
             "kind": kind,
