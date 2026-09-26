@@ -1720,6 +1720,29 @@ def test_sigmf_dtype_to_zarr_for_complex_float64_samples() -> None:
     assert big_shape == (2,)
 
 
+@pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
+def test_integer_complex_export_rejects_unrepresentable_values(
+    tmp_path: Path, value: float
+) -> None:
+    """Integer encoders must reject fractional, non-finite, or overflowing I/Q.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        value: Component that cannot be represented as signed 16-bit integer.
+    """
+    recording = FakeRecording(
+        name="rec",
+        samples=np.array([[value], [1.0]]),
+        sample_axes=("iq", "time"),
+        global_metadata={"core:datatype": "ci16_le"},
+    )
+    store = FakeStore(recordings=FakeRecordings({"rec": recording}))
+    with pytest.raises(ValueError, match="cannot be represented"):
+        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "output")
+    assert not (tmp_path / "output.sigmf-data").exists()
+    assert not (tmp_path / "output.sigmf-meta").exists()
+
+
 @pytest.mark.parametrize("zarr_format", [2, 3])
 @pytest.mark.parametrize(
     "suffix", [".sigmf-data", ".sigmf-meta", ".sigmf-collection"]

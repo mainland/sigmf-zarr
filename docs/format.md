@@ -256,6 +256,12 @@ interleaved byte stream, so `<c8` samples with `core:datatype` `cf32_le` export
 as interleaved 32-bit I/Q components. Standard SigMF import always produces the
 real-valued `iq` axis representation.
 
+Export requires matching real or complex interpretation and exact numerical
+representability in the declared datatype. Export encodes Boolean sample
+components as 0 for false and 1 for true. It rejects discarded quadrature,
+fractional integer components, overflow, and precision loss. Quantization and
+normalization must be performed explicitly before export.
+
 For floating-point complex data, `cf32_*` maps to a real-valued Zarr array with
 32-bit components and `cf64_*` maps to one with 64-bit components. Import and
 export preserve the declared byte order in the standard SigMF representation.

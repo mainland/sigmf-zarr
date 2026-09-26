@@ -28,6 +28,7 @@ from zarr.core.array import ShardsLike
 
 from sigmf_zarr._dtype import (
     _complex_from_iq,
+    equal_sample_values,
     logical_sample_dtype,
 )
 from sigmf_zarr._import_target import open_import_store
@@ -233,21 +234,6 @@ def coerce_samples_for_sigmf(
     return array
 
 
-def _sigmf_storage_dtype(
-    recording: SigMFRecording,
-) -> np.dtype[Any] | None:
-    """Return the raw on-disk dtype declared for standard SigMF export.
-
-    Args:
-        recording: Recording being exported.
-
-    Returns:
-        Declared raw dataset dtype, or `None` when no safe direct mapping is
-        available.
-    """
-    return _sigmf_storage_dtype_from_metadata(recording.global_metadata)
-
-
 def _sigmf_storage_dtype_from_metadata(
     global_metadata: JSONObject,
 ) -> np.dtype[Any] | None:
@@ -289,6 +275,104 @@ def _array_sigmf_sha512(
     if storage_dtype is not None:
         encoded = np.asarray(encoded, dtype=storage_dtype)
     return hashlib.sha512(np.ascontiguousarray(encoded).tobytes()).hexdigest()
+
+
+def _encode_sigmf_samples(
+    samples: npt.ArrayLike,
+    *,
+    sample_axes: tuple[str, ...],
+    global_metadata: JSONObject,
+) -> npt.NDArray[Any]:
+    """Encode samples in the exact component order and dtype SigMF declares.
+
+    Args:
+        samples: Logical sample tensor.
+        sample_axes: Semantic sample axes.
+        global_metadata: Standard SigMF global metadata.
+
+    Returns:
+        Contiguous array in standard dataset byte order.
+
+    Raises:
+        ValueError: If integer I/Q values cannot be represented by the declared
+            datatype.
+    """
+    datatype = global_metadata.get("core:datatype")
+    if not isinstance(datatype, str):
+        return np.ascontiguousarray(
+            coerce_samples_for_sigmf(samples, sample_axes=sample_axes)
+        )
+    info = dtype_info(datatype)
+    storage_dtype = np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
+    array = np.asarray(samples)
+    is_complex = "iq" in sample_axes or np.iscomplexobj(array)
+    if bool(info["is_complex"]) != is_complex:
+        raise ValueError(
+            f"Sample complexity does not match core:datatype {datatype!r}"
+        )
+    # Keep explicit I/Q planes in their original dtype until the round trip
+    # below. Combining int64 planes into complex128 can round an integer.
+    paired_float = "iq" in sample_axes and storage_dtype.kind == "c"
+    if "iq" in sample_axes:
+        iq_axis = sample_axes.index("iq")
+        if array.shape[iq_axis] != 2:
+            raise ValueError(
+                "Complex SigMF encoding requires two I/Q components"
+            )
+        encoded = np.moveaxis(
+            array, (sample_axes.index("time"), iq_axis), (0, -1)
+        )
+    elif info["is_complex"] and info["is_fixedpoint"]:
+        values = coerce_samples_for_sigmf(array, sample_axes=sample_axes)
+        encoded = np.stack((values.real, values.imag), axis=-1)
+    else:
+        encoded = coerce_samples_for_sigmf(array, sample_axes=sample_axes)
+    wire_dtype = (
+        np.dtype(cast(np.dtype[Any], info["component_dtype"]))
+        if paired_float
+        else storage_dtype
+    )
+    if storage_dtype.kind in "iu":
+        _validate_integer_components(encoded, storage_dtype)
+    with np.errstate(over="ignore", invalid="ignore"):
+        result = np.ascontiguousarray(encoded, dtype=wire_dtype)
+        restored = result.astype(encoded.dtype)
+    if not equal_sample_values(encoded, restored):
+        raise ValueError(
+            f"Samples cannot be represented losslessly by {datatype!r}"
+        )
+    if paired_float:
+        return result.view(storage_dtype)[..., 0]
+    return result
+
+
+def _validate_integer_components(
+    components: npt.NDArray[Any],
+    dtype: np.dtype[Any],
+) -> None:
+    """Check integer component representability before encoding.
+
+    Args:
+        components: Real-valued I/Q components.
+        dtype: Declared integer storage dtype.
+
+    Raises:
+        ValueError: If values are fractional, non-finite, or out of range.
+    """
+    if components.size == 0:
+        return
+    limits = np.iinfo(dtype)
+    if (
+        components.dtype.kind not in "biuf"
+        or not np.all(np.isfinite(components))
+        or (
+            components.dtype.kind == "f"
+            and np.any(components != np.trunc(components))
+        )
+        or int(components.min()) < limits.min
+        or int(components.max()) > limits.max
+    ):
+        raise ValueError(f"Sample components cannot be represented by {dtype}")
 
 
 def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
@@ -648,19 +732,16 @@ def _iter_sigmf_data_chunks(
         sample_count=sample_count,
         time_axis=time_axis,
     )
-    storage_dtype = _sigmf_storage_dtype(recording)
 
     for start in range(0, sample_count, chunk_size):
         stop = min(start + chunk_size, sample_count)
         key: list[slice] = [slice(None)] * len(samples.shape)
         key[time_axis] = slice(start, stop)
-        chunk = coerce_samples_for_sigmf(
+        yield _encode_sigmf_samples(
             samples[tuple(key)],
             sample_axes=sample_axes,
+            global_metadata=recording.global_metadata,
         )
-        if storage_dtype is not None:
-            chunk = np.asarray(chunk, dtype=storage_dtype)
-        yield np.ascontiguousarray(chunk)
 
 
 def calculate_sha512(recording: SigMFRecording) -> str:
