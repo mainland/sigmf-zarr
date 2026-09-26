@@ -825,6 +825,15 @@ wheels = [
 ]
 
 [[package]]
+name = "jmespath"
+version = "1.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d3/59/322338183ecda247fb5d1763a6cbe46eff7222eaeebafd9fa65d4bf5cb11/jmespath-1.1.0.tar.gz", hash = "sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d", size = 27377, upload-time = "2026-01-22T16:35:26.279Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl", hash = "sha256:a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64", size = 20419, upload-time = "2026-01-22T16:35:24.919Z" },
+]
+
+[[package]]
 name = "jsonschema"
 version = "4.26.0"
 source = { registry = "https://pypi.org/simple" }
@@ -849,6 +858,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/19/74/a633ee74eb36c44aa6d1095e7cc5569bebf04342ee146178e2d36600708b/jsonschema_specifications-2025.9.1.tar.gz", hash = "sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d", size = 32855, upload-time = "2025-09-08T01:34:59.186Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl", hash = "sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe", size = 18437, upload-time = "2025-09-08T01:34:57.871Z" },
+]
+
+[[package]]
+name = "lark"
+version = "1.3.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/34/28fff3ab31ccff1fd4f6c7c7b0ceb2b6968d8ea4950663eadcb5720591a0/lark-1.3.1.tar.gz", hash = "sha256:b426a7a6d6d53189d318f2b6236ab5d6429eaf09259f1ca33eb716eed10d2905", size = 382732, upload-time = "2025-10-27T18:25:56.653Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/82/3d/14ce75ef66813643812f3093ab17e46d3a206942ce7376d31ec2d36229e7/lark-1.3.1-py3-none-any.whl", hash = "sha256:c629b661023a014c37da873b4ff58a817398d12635d3bbb2c5a03be7fe5d1e12", size = 113151, upload-time = "2025-10-27T18:25:54.882Z" },
 ]
 
 [[package]]
@@ -1832,6 +1850,7 @@ dependencies = [
     { name = "crc32c" },
     { name = "h5py" },
     { name = "jsonschema" },
+    { name = "lark" },
     { name = "numcodecs" },
     { name = "numpy" },
     { name = "sigmf" },
@@ -1842,6 +1861,9 @@ dependencies = [
 pytorch = [
     { name = "torch", version = "2.15.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin'" },
+]
+query = [
+    { name = "jmespath" },
 ]
 
 [package.dev-dependencies]
@@ -1855,7 +1877,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
-    { name = "sigmf-zarr", extra = ["pytorch"] },
+    { name = "sigmf-zarr", extra = ["pytorch", "query"] },
     { name = "sp-repo-review", extra = ["cli"] },
     { name = "sphinx" },
     { name = "tox" },
@@ -1876,14 +1898,16 @@ test = [
 requires-dist = [
     { name = "crc32c", specifier = ">=2.4" },
     { name = "h5py", specifier = ">=3.11" },
+    { name = "jmespath", marker = "extra == 'query'", specifier = ">=1.0.1" },
     { name = "jsonschema", specifier = ">=4.0" },
+    { name = "lark", specifier = ">=1.2.2" },
     { name = "numcodecs", specifier = ">=0.14" },
     { name = "numpy", specifier = ">=2.0.2" },
     { name = "sigmf", specifier = ">=1.11.0" },
     { name = "torch", marker = "extra == 'pytorch'", specifier = ">=2.6", index = "https://download.pytorch.org/whl/cpu" },
     { name = "zarr", specifier = ">=3.2" },
 ]
-provides-extras = ["pytorch"]
+provides-extras = ["pytorch", "query"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1896,7 +1920,7 @@ dev = [
     { name = "pytest", specifier = ">=9.0" },
     { name = "pytest-cov", specifier = ">=7.0" },
     { name = "ruff", specifier = "==0.15.15" },
-    { name = "sigmf-zarr", extras = ["pytorch"] },
+    { name = "sigmf-zarr", extras = ["pytorch", "query"] },
     { name = "sp-repo-review", extras = ["cli"], specifier = "==2026.8.14" },
     { name = "sphinx", specifier = "==9.1.0" },
     { name = "tox", specifier = ">=4.30" },

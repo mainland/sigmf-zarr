@@ -15,6 +15,7 @@ pages are also available in the repository:
 - [Chad Spooner CSPB datasets](https://github.com/mainland/sigmf-zarr/blob/main/docs/cspb.md)
 - [Panoradio HF dataset](https://github.com/mainland/sigmf-zarr/blob/main/docs/panoradio.md)
 - [PyTorch datasets](https://github.com/mainland/sigmf-zarr/blob/main/docs/pytorch.md)
+- [Index queries](https://github.com/mainland/sigmf-zarr/blob/main/docs/query.md)
 - [RFML dataset profile](https://github.com/mainland/sigmf-zarr/blob/main/docs/rfml.md)
 - [Format model](https://github.com/mainland/sigmf-zarr/blob/main/docs/format.md)
 - [Provenance and input bindings](https://github.com/mainland/sigmf-zarr/blob/main/docs/provenance.md)

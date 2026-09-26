@@ -11,6 +11,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any, Protocol
 
+import numpy as np
+import numpy.typing as npt
+
 
 class _ChunkedVector(Protocol):
     """One-dimensional array that supports contiguous slicing."""
@@ -66,4 +69,71 @@ def chunk_spans(
         position = end
 
 
-__all__ = ["chunk_spans"]
+class SpanReader:
+    """Read consecutive spans of a one-dimensional array chunk by chunk.
+
+    A read extends to the end of the last chunk it touches, and later reads
+    within that range use the retained values. For reads in ascending order,
+    each stored chunk decodes once. Retained memory is at most one requested
+    span plus one chunk.
+    """
+
+    _array: _ChunkedVector
+    """Source array."""
+
+    _length: int
+    """Source length."""
+
+    _chunk: int
+    """Stored chunk length."""
+
+    _start: int
+    """Inclusive start of the retained values."""
+
+    _stop: int
+    """Exclusive end of the retained values."""
+
+    _values: npt.NDArray[Any]
+    """Retained decoded values."""
+
+    def __init__(self, array: _ChunkedVector) -> None:
+        """Wrap an array without reading it.
+
+        Args:
+            array: One-dimensional source array.
+        """
+        self._array = array
+        self._length = int(array.shape[0])
+        self._chunk = max(int(array.chunks[0]), 1)
+        self._start = self._stop = 0
+        self._values = np.empty(0)
+
+    def read(self, start: int, stop: int) -> npt.NDArray[Any]:
+        """Return values in one span.
+
+        Args:
+            start: Inclusive start, at least zero.
+            stop: Exclusive end, at most the array length.
+
+        Returns:
+            Decoded values. The result may share memory with retained values,
+            so callers must not modify it.
+        """
+        if self._start <= start and stop <= self._stop:
+            return self._values[start - self._start : stop - self._start]
+        end = min(-(-stop // self._chunk) * self._chunk, self._length)
+        if self._start <= start < self._stop:
+            # Keep the retained tail rather than decoding its chunk again.
+            values = np.concatenate(
+                (
+                    self._values[start - self._start :],
+                    np.asarray(self._array[self._stop : end]),
+                )
+            )
+        else:
+            values = np.asarray(self._array[start:end])
+        self._start, self._stop, self._values = start, end, values
+        return values[: stop - start]
+
+
+__all__ = ["SpanReader", "chunk_spans"]
