@@ -54,11 +54,6 @@ complete.
 - Require index and extension-array names to identify one array below their
   group. Reject empty, `.`, and `..` segments, and never treat or replace a
   group as an index.
-- Define the reserved index attribute `validity`, which declares missing
-  values, and reject indexes that declare it wherever dense values are
-  required.
-- Reject object index values that are not strings instead of storing their
-  `str()` text.
 - Treat a store location string as a URL only when it starts with an explicit
   scheme, such as `s3://`, `file://`, or `memory://`. Any other string, and
   every path-like object, names a local directory, so `#` and `?` are literal.
@@ -279,8 +274,15 @@ complete.
 
 ### Indexes
 
+- Discover indexes by descriptive field, and decode selected category IDs
+  explicitly without synchronizing independent JSON metadata.
+- Define the reserved index attribute `validity`, which declares missing
+  values, and reject indexes that declare it wherever dense values are
+  required.
 - Accept additional descriptive index attributes with protected base fields,
   and require nonempty `field` and `kind` descriptors.
+- Reject object index values that are not strings instead of storing their
+  `str()` text.
 
 ### Command line
 

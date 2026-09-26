@@ -11,7 +11,7 @@ from zarr.core.array import Array
 
 from sigmf_zarr import SigMFRecording, SigMFZarrStore, validate_store
 from sigmf_zarr.indexes import validate_categorical_values
-from sigmf_zarr.json import JSONObject
+from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.store import ZarrFormat
 
 
@@ -107,6 +107,82 @@ def test_discovery_reads_only_descriptors(
 
 
 @pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        (1, ["QPSK"]),
+        (-1, ["BPSK"]),
+        ([2, 1, 2, 0], ["BPSK", "QPSK", "BPSK", "BPSK"]),
+        ((-1, 1), ["BPSK", "QPSK"]),
+        ([], []),
+        (slice(None, None, -1), ["BPSK", "QPSK", "BPSK"]),
+        (slice(0, 3, 2), ["BPSK", "BPSK"]),
+        (slice(2, 1), []),
+    ],
+)
+def test_decode_selection(
+    recording: SigMFRecording, selection: Any, expected: list[str]
+) -> None:
+    """Decode bounded selections while preserving order and shape.
+
+    Args:
+        recording: Example recording.
+        selection: Requested positions.
+        expected: Corresponding labels.
+    """
+    result = recording.decode_index("class_id", selection=selection)
+    assert result.ndim == 1
+    assert result.tolist() == expected
+    assert recording.index("class_id").dtype == np.dtype("int16")
+
+
+@pytest.mark.parametrize("selection", [3, -4, [0, 2**100]])
+def test_decode_rejects_out_of_range_positions(
+    recording: SigMFRecording, selection: Any
+) -> None:
+    """Reject invalid positions before narrowing their integer dtype.
+
+    Args:
+        recording: Example recording.
+        selection: Invalid position selection.
+    """
+    with pytest.raises(IndexError):
+        recording.decode_index("class_id", selection=selection)
+
+
+@pytest.mark.parametrize("selection", [True, [0, True], [1.0], "1"])
+def test_decode_rejects_noninteger_positions(
+    recording: SigMFRecording, selection: Any
+) -> None:
+    """Do not interpret Boolean masks or floats as positional selections.
+
+    Args:
+        recording: Example recording.
+        selection: Invalid selection type.
+    """
+    with pytest.raises(TypeError):
+        recording.decode_index("class_id", selection=selection)
+
+
+def test_decoding_checks_selected_values_only(
+    recording: SigMFRecording,
+) -> None:
+    """An invalid category outside the selection does not trigger a full scan.
+
+    Args:
+        recording: Example recording.
+    """
+    with recording.mutate_index("class_id") as index:
+        index[1] = 99
+    assert recording.decode_index("class_id", selection=[2, 0]).tolist() == [
+        "BPSK",
+        "BPSK",
+    ]
+    with pytest.raises(ValueError, match="outside"):
+        recording.decode_index("class_id", selection=1)
+    assert recording.index("class_id")[1] == 99
+
+
+@pytest.mark.parametrize(
     ("values", "labels"),
     [
         ([True], ["a"]),
@@ -130,6 +206,46 @@ def test_categorical_validation(values: Any, labels: object) -> None:
     """
     with pytest.raises(ValueError, match=r"Categorical|finite"):
         validate_categorical_values(values, labels=labels)
+
+
+def test_json_lookup_values_are_independent(recording: SigMFRecording) -> None:
+    """Nested JSON labels retain a one-dimensional result with detached copies.
+
+    Args:
+        recording: Example recording.
+    """
+    with recording.mutate_index("class_id") as index:
+        index.attrs["labels"] = [[1, 2], {"mode": "QPSK"}]
+    result = recording.decode_index("class_id", selection=[0, 0, 1])
+    assert result.shape == (3,)
+    result[0].append(3)
+    result[2]["mode"] = "changed"
+    assert result[1] == [1, 2]
+    assert recording.index("class_id").attrs["labels"] == [
+        [1, 2],
+        {"mode": "QPSK"},
+    ]
+
+
+def test_metadata_and_indexes_remain_independent(
+    recording: SigMFRecording,
+) -> None:
+    """JSON and sample edits neither synchronize nor invalidate category IDs.
+
+    Args:
+        recording: Example recording.
+    """
+    recording.set_item_metadata(
+        [{"global": {"example:class": "new"}}, {}, {}], overwrite=True
+    )
+    with recording.mutate_samples() as samples:
+        samples[:] = 1
+    first = recording.resolved_item_metadata(0)["global"]
+    second = recording.resolved_item_metadata(1)["global"]
+    assert json_object(first, name="global")["example:class"] == "new"
+    assert json_object(second, name="global")["example:class"] == "shared"
+    assert recording.decode_index("class_id", selection=0).tolist() == ["BPSK"]
+    assert validate_store(recording._store, verify_integrity=False).valid
 
 
 @pytest.mark.parametrize(
@@ -301,3 +417,18 @@ def test_add_index_rejects_non_string_unit(recording: SigMFRecording) -> None:
             unit=cast(Any, 5),
         )
     assert "snr_db" not in recording.indexes
+
+
+def test_decode_index_rejects_deep_labels(recording: SigMFRecording) -> None:
+    """Labels too deep to detach raise `ValueError`.
+
+    Args:
+        recording: Example recording.
+    """
+    deep: Any = "BPSK"
+    for _ in range(900):
+        deep = [deep]
+    recording._indexes_group["class_id"].attrs["labels"] = [deep, "QPSK"]
+
+    with pytest.raises(ValueError, match="nested too deeply"):
+        recording.decode_index("class_id", selection=0)

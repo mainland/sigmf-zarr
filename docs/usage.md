@@ -573,12 +573,21 @@ indexes and select one explicitly:
 names = recording.find_indexes("radioml:mod_class", axis="item")
 print(names)
 raw_ids = recording.index("mod_class_id")[[2, 0, 2]]
-print(raw_ids)
+labels = recording.decode_index("mod_class_id", selection=[2, 0, 2])
+print(raw_ids, labels)
 ```
 
 `find_indexes()` returns sorted names, including nested names, without reading
 array values. It includes invalid indexes so they remain discoverable. Opening
 the selected index checks its structure. No first match is chosen as a default.
+
+`decode_index()` maps selected integer IDs through the `labels` table. It
+returns a one-dimensional object array even for an integer selection. Integer
+sequences and slices preserve order and duplicates. Negative positions and
+reverse slices are supported. Invalid lookup metadata, Boolean or noninteger
+IDs, and out-of-range selected IDs raise errors. JSON lookup values, including
+objects and lists, are detached from storage and from other result entries.
+Raw index reads continue to return the original dtype and values.
 
 Use `attributes` in `add_index()` for descriptive JSON metadata such as a
 measurement definition or source reference. Additional attributes must not
