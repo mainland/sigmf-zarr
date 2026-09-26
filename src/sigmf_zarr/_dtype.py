@@ -118,3 +118,42 @@ def equal_sample_values(
             original.real, restored.real, equal_nan=True
         ) and np.array_equal(original.imag, restored.imag, equal_nan=True)
     return np.array_equal(original, restored, equal_nan=True)
+
+
+def _complex_from_iq(
+    real: npt.ArrayLike,
+    imag: npt.ArrayLike,
+) -> npt.NDArray[Any]:
+    """Combine separate I/Q components in their NumPy result dtype.
+
+    Args:
+        real: In-phase components.
+        imag: Quadrature components.
+
+    Returns:
+        Complex array with independently assigned real and imaginary parts.
+
+    Raises:
+        ValueError: If the component arrays have different shapes or either is
+            complex.
+    """
+    real_array = np.asarray(real)
+    imag_array = np.asarray(imag)
+    if np.iscomplexobj(real_array) or np.iscomplexobj(imag_array):
+        raise ValueError("I/Q components must be real, not complex")
+    if real_array.shape != imag_array.shape:
+        raise ValueError(
+            "I and Q components must have the same shape, got "
+            f"{real_array.shape} and {imag_array.shape}"
+        )
+    complex_dtype = np.result_type(
+        real_array.dtype,
+        imag_array.dtype,
+        np.complex64,
+    )
+    # Constructing with real + 1j * imag may promote or narrow intermediates.
+    # Assign the components directly into the selected complex dtype.
+    result = np.empty(real_array.shape, dtype=complex_dtype)
+    result.real = real_array
+    result.imag = imag_array
+    return result
