@@ -5,4 +5,5 @@ include SECURITY.md
 include uv.lock
 recursive-include docs *.md *.py
 recursive-include tests *.py
+recursive-include examples *.py
 prune .vscode

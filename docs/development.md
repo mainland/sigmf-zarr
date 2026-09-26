@@ -67,10 +67,10 @@ Install the pre-commit hooks once per clone:
 ```
 
 The hooks run Ruff lint and format checks, pydoclint, strict mypy over `src`,
-`tests`, and `docs/conf.py`, sp-repo-review, codespell, rumdl, zizmor, and
-basic file checks. The Ruff, pydoclint, mypy, and sp-repo-review hooks run from
-`.venv`, so they use the versions that the lock pins. The hooks check files and
-never rewrite them. Format Python sources with Ruff:
+`tests`, `examples`, and `docs/conf.py`, sp-repo-review, codespell, rumdl,
+zizmor, and basic file checks. The Ruff, pydoclint, mypy, and sp-repo-review
+hooks run from `.venv`, so they use the versions that the lock pins. The hooks
+check files and never rewrite them. Format Python sources with Ruff:
 
 ```bash
 .venv/bin/python -m ruff format

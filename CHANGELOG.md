@@ -53,16 +53,16 @@ complete.
 - Require recording and collection names to identify immediate child groups.
   Require collection recording identifiers to name existing recordings, and
   reject removal of a referenced recording.
-- Require index and extension-array names to identify one array below their
-  group. Reject empty, `.`, and `..` segments, and never treat or replace a
-  group as an index.
+- Require index, split, and extension-array names to identify one array below
+  their group. Reject empty, `.`, and `..` segments, and never treat or replace
+  a group as an index.
 - Treat a store location string as a URL only when it starts with an explicit
   scheme, such as `s3://`, `file://`, or `memory://`. Any other string, and
   every path-like object, names a local directory, so `#` and `?` are literal.
 - Reserve the Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`,
   `.zmetadata`, and `zarr.json` in both Zarr formats. Recording and collection
-  names and segments of index and extension-array names must not use them,
-  and validation reports a recording or collection that does.
+  names and segments of index, split, and extension-array names must not use
+  them, and validation reports a recording or collection that does.
 - Reject direct assignment of `sigmf-zarr` storage fields and keys with lone
   surrogates through `set_global_field()`, and maintain the canonical storage
   extension declaration in `core:extensions`.
@@ -140,7 +140,8 @@ complete.
   Bindings captured by an earlier development build on a recording with
   `core:sha512` must be captured again.
 - Compare input bindings by canonical JSON, so integers, floats, and Booleans
-  are distinct, and reject malformed bindings in `verify_inputs()`.
+  are distinct, and reject malformed bindings in `verify_inputs()` and
+  `add_split()`.
 - Normalize `.` and `..` components in file manifest paths before removing
   duplicates, and reject paths outside the manifest root.
 - Never read Zarr consolidated metadata. Every group, including nested
@@ -283,7 +284,7 @@ complete.
   disable HDF5 plugin loading during import. Require scalar numeric label
   and SNR elements, and at most 32,768 classes.
 
-### Indexes
+### Indexes and splits
 
 - Discover indexes by descriptive field, and decode selected category IDs
   explicitly without synchronizing independent JSON metadata.
@@ -292,6 +293,10 @@ complete.
   required.
 - Accept additional descriptive index attributes with protected base fields,
   and require nonempty `field` and `kind` descriptors.
+- Store multiple named split schemes with compact assignments, read-only
+  views, provenance, and explicit group-isolation validation, including
+  isolation of reused constituent sources. Reject grouping indexes with a
+  `validity` mask and empty-string group identities when a split is created.
 - Reject object index values that are not strings instead of storing their
   `str()` text.
 

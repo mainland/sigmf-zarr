@@ -69,23 +69,24 @@ groups. Identifiers must not be `.` or `..`, contain `/` or `\`, or contain a
 NUL character.
 
 Recording and collection identifiers, and every `/`-separated segment of an
-index or extension-array name, must be Unicode text without control characters
-or lone surrogates. These are the code points in Unicode categories `Cc` and
-`Cs`. A lone surrogate has no UTF-8 encoding. Python uses one to represent a
-file-name byte that is not valid UTF-8. A control character, such as a line
-feed or an escape, can forge terminal output when a name is printed. Writers
-reject such names. Validation reports such a name for any node below the root.
+index, split, or extension-array name, must be Unicode text without control
+characters or lone surrogates. These are the code points in Unicode categories
+`Cc` and `Cs`. A lone surrogate has no UTF-8 encoding. Python uses one to
+represent a file-name byte that is not valid UTF-8. A control character, such
+as a line feed or an escape, can forge terminal output when a name is printed.
+Writers reject such names. Validation reports such a name for any node below
+the root.
 
 Names compare by Unicode code point without normalization. Canonically
 equivalent names in different normalization forms identify distinct resources.
 
 The Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`,
 and `zarr.json` are reserved in both Zarr formats. A recording or collection
-identifier must not be a reserved name. No `/`-separated segment of an index or
-extension-array name may be a reserved name. In each Zarr format, a child with
-such a name either replaces its parent's metadata document or is omitted from
-group listings. Validation reports a recording or collection with a reserved
-name.
+identifier must not be a reserved name. No `/`-separated segment of an index,
+split, or extension-array name may be a reserved name. In each Zarr format, a
+child with such a name either replaces its parent's metadata document or is
+omitted from group listings. Validation reports a recording or collection with
+a reserved name.
 
 ### Physical Zarr format
 
@@ -529,8 +530,8 @@ Each recording-level index has these attributes:
 : Reserved. Its presence declares that some index values are missing and that
   a validity mask identifies the present values. Schema version 1 does not
   define the mask representation. A reader that requires one value for every
-  position, such as index projection during export, must reject an index that
-  declares `validity`.
+  position, such as splits and index projection during export, must reject an
+  index that declares `validity`.
 
 An index array is a materialized metadata vector, not an automatically
 maintained secondary index. Its `field` attribute is descriptive. Multiple
@@ -546,6 +547,57 @@ samples after creating an
 axis-aligned index, the index becomes invalid and the writer must update or
 replace it before use. Integrity recalculation must reject a store containing
 an invalid index rather than hashing it as current.
+
+### Named split convention
+
+An item-aligned index with `field="sigmf-zarr:split"`, `kind="split"`,
+integer assignments, and unique nonempty string `labels` describes a named
+partition scheme. Multiple schemes may share that field value. Index names
+identify schemes, and no scheme is the default.
+
+Optional provenance attributes are `split_type`, `method`, `seed`,
+`group_index`, `group_sources`, `inputs`, `description`, and `generator`.
+The split API supports
+`holdout`, `kfold`, and `custom` types and `published`, `random`, `group_random`,
+`chronological`, and `custom` methods. A seed is a nonnegative integer.
+`group_random` requires `group_index` or `group_sources`. These attributes record
+how assignments were produced and which source to check. They do not establish
+live dependencies.
+
+Explicit split validation requires valid category IDs, at least two occupied
+partitions, and no empty declared partition. A declared grouping index must be
+a dense item index without a `validity` mask. Each group identity must be an
+integer or a nonempty string and must occur in one partition only.
+Generic index validation still checks structure, independently of split
+semantics. Source changes do not invalidate stored splits. Nullable splits are
+unsupported. No schema version change is required.
+
+`group_sources` selects a resolved global `field` containing a component list
+and an `identity` key within each component. An optional `fallback_index`
+supplies a single source identity only when the field is absent. Empty lists
+represent known empty scenes. Missing or malformed identities must fail
+validation. Integer and nonempty string identities are scoped to the recording.
+Each constituent identity must occur in one partition only. This also isolates
+transitively connected mixtures. The descriptor does not claim physical emitter
+or acquisition-session independence.
+
+`inputs` may contain an explicit binding produced by `capture_inputs()` before
+the split is written. It must have the version-1 binding structure that the
+[provenance documentation](provenance.md) defines. `verify_inputs()` checks
+whether the bound inputs are current separately.
+
+## JSON metadata
+
+Attributes and JSON-string array entries hold JSON values. Numbers must be
+finite, object keys must be strings, and strings must have a UTF-8 encoding.
+
+The Python implementation accepts lists and objects nested at most 128 levels
+deep. This is an implementation limit, not a format rule. It keeps nested
+values within the interpreter recursion limit, so every reader in the package
+can process any value that the writer accepts.
+
+When a JSON document contains duplicate object keys, readers use the last
+value for each key. The Python writers do not produce duplicate keys.
 
 ## Logical integrity
 
