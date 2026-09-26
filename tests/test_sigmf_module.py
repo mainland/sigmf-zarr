@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tarfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Any, cast
 import numpy as np
 import pytest
 from sigmf import DATATYPE_KEY, SAMPLE_COUNT_KEY, SAMPLE_START_KEY, SHA512_KEY
+from sigmf.error import SigMFFileError
+from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import SigMFFile, fromfile
 
 import sigmf_zarr.sigmf as sigmf_module
@@ -1439,6 +1442,123 @@ def test_export_sigmf_removes_empty_extensions_after_stripping(
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
 
     assert "core:extensions" not in metadata["global"]
+
+
+def test_import_sigmf_archive_normalizes_collection_stream_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive import should store bare recording ids in collections.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    archive_root = tmp_path / "bundle"
+    archive_root.mkdir()
+    (archive_root / "rec-a.sigmf-meta").write_text("{}", encoding="utf-8")
+    (archive_root / "rec-b.sigmf-meta").write_text("{}", encoding="utf-8")
+
+    collection = StandardSigMFCollection(
+        metafiles=["rec-a.sigmf-meta", "rec-b.sigmf-meta"],
+        metadata={StandardSigMFCollection.COLLECTION_KEY: {}},
+        base_path=archive_root,
+        skip_checksums=False,
+    )
+    collection.tofile(archive_root / "paired", overwrite=True)
+
+    archive_path = tmp_path / "bundle.sigmf"
+    with tarfile.open(archive_path, mode="w") as archive:
+        archive.add(archive_root, arcname="bundle")
+
+    store = FakeStore()
+    imported_sources: list[Path] = []
+
+    def fake_import_sigmf(
+        store_path: str | Path,
+        sigmf_path: str | Path,
+        *,
+        recording_name: str | None = None,
+        overwrite_store: bool = False,
+        overwrite_recording: bool = False,
+        zarr_format: int = 3,
+    ) -> FakeRecording:
+        """Capture archive import source paths.
+
+        Args:
+            store_path: Target store path.
+            sigmf_path: Source metadata path.
+            recording_name: Optional recording name override.
+            overwrite_store: Whether to recreate the store.
+            overwrite_recording: Whether to replace a recording.
+            zarr_format: Physical Zarr format.
+
+        Returns:
+            Fake imported recording.
+        """
+        del (
+            store_path,
+            recording_name,
+            overwrite_store,
+            overwrite_recording,
+            zarr_format,
+        )
+        imported_sources.append(Path(sigmf_path))
+        return FakeRecording(name=Path(sigmf_path).stem)
+
+    monkeypatch.setattr(
+        sigmf_module,
+        "SigMFZarrStore",
+        lambda *args, **kwargs: store,
+    )
+    monkeypatch.setattr(sigmf_module, "import_sigmf", fake_import_sigmf)
+
+    imported = sigmf_module.import_sigmf_archive(
+        tmp_path / "store.zarr",
+        archive_path,
+    )
+
+    assert imported is as_store(store)
+    assert sorted(path.name for path in imported_sources) == [
+        "rec-a.sigmf-meta",
+        "rec-b.sigmf-meta",
+    ]
+    assert store.collections.open("paired").recording_ids == ("rec-a", "rec-b")
+
+
+def test_import_sigmf_archive_rejects_stale_metadata_hash(
+    tmp_path: Path,
+) -> None:
+    """Archive import should verify collection metadata-file hashes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    archive_root = tmp_path / "bundle"
+    archive_root.mkdir()
+    meta_path = archive_root / "rec.sigmf-meta"
+    write_standard_sigmf(meta_path, TEST_FLOAT32_DATA, TEST_METADATA)
+    collection = StandardSigMFCollection(
+        metafiles=[meta_path.name],
+        metadata={StandardSigMFCollection.COLLECTION_KEY: {}},
+        base_path=archive_root,
+        skip_checksums=False,
+    )
+    collection.tofile(archive_root / "all", overwrite=True)
+    meta_path.write_text(
+        meta_path.read_text(encoding="utf-8") + " ",
+        encoding="utf-8",
+    )
+    archive_path = tmp_path / "bundle.sigmf"
+    with tarfile.open(archive_path, mode="w") as archive:
+        archive.add(archive_root, arcname="bundle")
+
+    with pytest.raises(SigMFFileError) as excinfo:
+        sigmf_module.import_sigmf_archive(
+            tmp_path / "store.zarr",
+            archive_path,
+        )
+    assert "hash" in str(excinfo.value).lower()
+    assert "does not match" in str(excinfo.value)
 
 
 def test_sigmf_dtype_to_zarr_for_real_samples() -> None:

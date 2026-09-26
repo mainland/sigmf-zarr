@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import stat
+import tarfile
 import tempfile
 from collections.abc import Iterator, Sequence
 from os import PathLike
@@ -16,6 +18,7 @@ import jsonschema
 import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
+from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import SigMFFile, dtype_info, fromfile
 
 from sigmf_zarr._dtype import (
@@ -346,6 +349,54 @@ def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
             stripped[key] = cast(JSONValue, extensions)
 
     return stripped
+
+
+def _export_target(path: str | PathLike[str]) -> Path:
+    """Require an export target to name a file.
+
+    Args:
+        path: User-provided target path or stem.
+
+    Returns:
+        Target as a path.
+
+    Raises:
+        ValueError: If `path` is empty, ends with a path separator, or its
+            final component is `.` or `..`.
+    """
+    # Path() drops a trailing separator and a final "." component, so inspect
+    # the path as written.
+    final = os.fspath(path)
+    for separator in (os.sep, os.altsep):
+        if separator:
+            final = final.rpartition(separator)[2]
+    if final in {"", ".", ".."}:
+        raise ValueError(
+            f"Export target {os.fspath(path)!r} must name a file, not a "
+            "directory"
+        )
+    return Path(path)
+
+
+def archive_path(path: str | PathLike[str]) -> Path:
+    """Normalize a target path to the standard `.sigmf` suffix.
+
+    This operation raises `ValueError` if `path` is empty, ends with a path
+    separator, or its final component is `.` or `..`.
+
+    Args:
+        path: User-provided archive target path or stem. A stem may contain
+            dots, which are retained.
+
+    Returns:
+        Path ending with `.sigmf`.
+    """
+    target = _export_target(path)
+    return (
+        target
+        if target.suffix == ".sigmf"
+        else target.with_name(f"{target.name}.sigmf")
+    )
 
 
 def _metadata_path(path: str | PathLike[str]) -> Path:
@@ -1009,12 +1060,107 @@ def export_sigmf(
     return meta_path
 
 
+def import_sigmf_archive(
+    store_path: str | PathLike[str],
+    archive_source: str | PathLike[str],
+    *,
+    overwrite_store: bool = False,
+    overwrite_recordings: bool = False,
+    zarr_format: ZarrFormat | None = None,
+) -> SigMFZarrStore:
+    """Import a standard SigMF archive into a SigMF-Zarr store.
+
+    Args:
+        store_path: Target SigMF-Zarr store path.
+        archive_source: Source `.sigmf` archive path.
+        overwrite_store: Whether to recreate the target store root.
+        overwrite_recordings: Whether to replace existing recordings.
+        zarr_format: Optional physical Zarr format requirement. Existing stores
+            are auto-detected when omitted. New stores default to Zarr format
+            3.
+
+    Returns:
+        Updated SigMF-Zarr store.
+
+    Raises:
+        Exception: If importing the recording fails. The original exception
+            propagates after cleanup.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        with tarfile.open(archive_source, mode="r") as archive:
+            # The data filter rejects archive members that could escape the
+            # temporary extraction directory.
+            archive.extractall(tmp_path, filter="data")
+
+        meta_files = sorted(tmp_path.rglob("*.sigmf-meta"))
+        collection_files = sorted(tmp_path.rglob("*.sigmf-collection"))
+        collection_name: str | None = None
+        collection_metadata: JSONObject | None = None
+        recording_ids: tuple[str, ...] = ()
+        if collection_files:
+            collection_file = collection_files[0]
+            with collection_file.open("r", encoding="utf-8") as handle:
+                metadata = cast(dict[str, object], json.load(handle))
+            collection_obj = StandardSigMFCollection(
+                metadata=metadata,
+                base_path=collection_file.parent,
+            )
+            collection_info = cast(
+                JSONObject, collection_obj.get_collection_info()
+            )
+            recording_ids = tuple(
+                Path(stream_name).stem.replace(".sigmf", "")
+                for stream_name in collection_obj.get_stream_names()
+            )
+            collection_metadata = dict(collection_info)
+            collection_metadata.pop("core:streams", None)
+            collection_name = collection_file.stem.replace(".sigmf", "")
+
+        store = SigMFZarrStore(
+            store_path,
+            overwrite=overwrite_store,
+            zarr_format=zarr_format,
+        )
+        imported_names: list[str] = []
+        try:
+            for meta_file in meta_files:
+                recording = import_sigmf(
+                    store_path,
+                    meta_file,
+                    overwrite_store=False,
+                    overwrite_recording=overwrite_recordings,
+                    zarr_format=zarr_format,
+                )
+                imported_names.append(recording.name)
+
+            if collection_name is not None:
+                collection = store.collections.create(
+                    collection_name,
+                    metadata=collection_metadata,
+                    recording_ids=recording_ids,
+                    overwrite=True,
+                )
+                collection.update_integrity()
+            store._update_metadata_integrity_when_complete()
+        except Exception:
+            # Remove only recordings created by this archive operation.
+            for imported_name in reversed(imported_names):
+                if imported_name in store.recordings:
+                    store.recordings.remove(imported_name)
+            raise
+
+    return store
+
+
 __all__ = [
+    "archive_path",
     "calculate_sha512",
     "coerce_samples_for_sigmf",
     "coerce_sigmf_samples",
     "export_sigmf",
     "import_sigmf",
+    "import_sigmf_archive",
     "sigmf_dtype_to_zarr",
     "sigmf_sample_axes",
     "strip_zarr_metadata",
