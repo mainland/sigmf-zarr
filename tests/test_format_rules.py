@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
+import numpy as np
 import pytest
+import zarr
 
+from sigmf_zarr.json import json_object
 from sigmf_zarr.store import SigMFZarrStore
 from sigmf_zarr.store._common import ZarrFormat
 from sigmf_zarr.validation import ValidationReport, validate_store
@@ -24,6 +28,132 @@ def _issues(report: ValidationReport) -> list[tuple[str, str]]:
         Issue paths paired with messages.
     """
     return [(issue.path, issue.message) for issue in report.issues]
+
+
+def _raw_group(store_path: Path, path: str) -> zarr.Group:
+    """Open a group for editing as another Zarr tool would.
+
+    Args:
+        store_path: Store root.
+        path: Group path relative to the root.
+
+    Returns:
+        Writable group.
+    """
+    return zarr.open_group(store_path, path=path, mode="r+")
+
+
+def _set_global_field(group: zarr.Group, field: str, value: object) -> None:
+    """Replace one field of a recording's `global` attribute.
+
+    Args:
+        group: Recording group.
+        field: Global metadata field.
+        value: New value.
+    """
+    metadata = json_object(group.attrs["global"], name="global")
+    metadata[field] = cast(Any, value)
+    group.attrs["global"] = metadata
+
+
+def _single_recording(store_path: Path, zarr_format: ZarrFormat) -> None:
+    """Create a store with one small unbatched recording.
+
+    Args:
+        store_path: Store root.
+        zarr_format: Physical Zarr format.
+    """
+    SigMFZarrStore.create(
+        store_path, zarr_format=zarr_format
+    ).recordings.create("rec", sample_shape=(4,), sample_dtype=np.int8)
+
+
+@FORMATS
+def test_schema_version_must_be_integer(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """The floating-point value `1.0` is not the schema version `1`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    _single_recording(store_path, zarr_format)
+    _raw_group(store_path, "").attrs["schema_version"] = 1.0
+
+    with pytest.raises(ValueError, match="schema version"):
+        validate_store(store_path)
+
+
+@FORMATS
+@pytest.mark.parametrize(
+    "spelling", ["int8", "i1", "=i1", ">i1", "<i1", "b", "byte"]
+)
+def test_sample_dtype_must_be_canonical(
+    tmp_path: Path, zarr_format: ZarrFormat, spelling: str
+) -> None:
+    """Only the NumPy `.str` form of the sample dtype is accepted.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        spelling: Non-canonical spelling of `|i1`.
+    """
+    store_path = tmp_path / "store.zarr"
+    _single_recording(store_path, zarr_format)
+    group = _raw_group(store_path, "recordings/rec")
+    _set_global_field(group, "sigmf-zarr:dtype", spelling)
+
+    assert _issues(validate_store(store_path)) == [
+        (
+            "recordings/rec",
+            f"Recording 'rec' 'sigmf-zarr:dtype' value {spelling!r} is not "
+            "the canonical dtype string '|i1'",
+        )
+    ]
+
+
+@FORMATS
+def test_complex_dtype_with_iq_axis_is_rejected(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """A complex element already holds I and Q, so `iq` is contradictory.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    message = "must not contain an 'iq' axis"
+    with pytest.raises(ValueError, match=message):
+        store.recordings.create(
+            "bad",
+            sample_shape=(2, 8),
+            sample_axes=("iq", "time"),
+            sample_dtype=np.complex64,
+        )
+    assert "bad" not in store.recordings
+    store.recordings.create(
+        "rec",
+        sample_shape=(2, 8),
+        sample_axes=("channel", "time"),
+        sample_dtype=np.complex64,
+    )
+    group = _raw_group(store_path, "recordings/rec")
+    _set_global_field(group, "sigmf-zarr:sample-axes", ["iq", "time"])
+    _set_global_field(group, "sigmf-zarr:num-channels", 1)
+    channels = group["channels"]
+    assert isinstance(channels, zarr.Group)
+    for name in channels.group_keys():
+        del group[f"channels/{name}"]
+
+    with pytest.raises(ValueError, match=message):
+        SigMFZarrStore.open(store_path, mode="r").recordings.open("rec")
+    report = validate_store(store_path)
+    assert [issue.path for issue in report.issues] == ["recordings/rec"]
+    assert message in report.issues[0].message
 
 
 def _remove_node_document(

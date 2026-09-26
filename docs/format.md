@@ -154,7 +154,9 @@ core schema for every field that they contain. In particular, `core:datatype`,
 `core:version`, `core:sample_rate`, `core:sha512`, `core:sample_start`, and
 `core:sample_count` must have the types and forms that the schema defines, and
 captures and annotations must be sorted by `core:sample_start`. A recording may
-omit `core:datatype` until export.
+omit `core:datatype` until export. `validate_store()` checks the shared
+recording metadata against the schema of the installed sigmf package, but not
+per-item metadata.
 
 SigMF-Zarr-specific recording metadata is represented as a SigMF extension in
 the recording `global` object. A recording must declare exactly one
@@ -185,7 +187,8 @@ The extension defines these `global` fields. Every field is required:
   format 2, where the array dtype carries a byte order, the `samples` array
   dtype must equal this value. Writers convert big-endian sample values to
   little-endian byte order, so one source records the same dtype and metadata
-  hashes in both Zarr formats.
+  hashes in both Zarr formats. `validate_store()` reports a dtype of another
+  kind, a big-endian value, and a non-canonical spelling.
 
 `sigmf-zarr:sample-shape`
 : Shape of one logical sample tensor. For an unbatched recording, this is the
@@ -241,11 +244,11 @@ imaginary part. Each element then holds the I/Q pair that an `iq` axis would
 otherwise hold, so a single channel uses `(time)` and multiple channels use
 `(channel, time)`. A recording with a complex sample dtype must not declare an
 `iq` axis, which would give a second place for the I and Q components. Writers
-reject the combination at creation, and readers reject it when the recording
-opens. Export writes these values as the same interleaved byte stream, so `<c8`
-samples with `core:datatype` `cf32_le` export as interleaved 32-bit I/Q
-components. Standard SigMF import always produces the real-valued `iq` axis
-representation.
+reject the combination at creation, readers reject it when the recording opens,
+and `validate_store()` reports it. Export writes these values as the same
+interleaved byte stream, so `<c8` samples with `core:datatype` `cf32_le` export
+as interleaved 32-bit I/Q components. Standard SigMF import always produces the
+real-valued `iq` axis representation.
 
 For floating-point complex data, `cf32_*` maps to a real-valued Zarr array with
 32-bit components and `cf64_*` maps to one with 64-bit components. Import and

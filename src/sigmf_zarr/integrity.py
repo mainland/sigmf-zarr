@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterator
 from typing import Any, cast
 
@@ -24,6 +25,24 @@ INTEGRITY_ALGORITHM = "sha512"
 
 INTEGRITY_VERSION = 1
 """Canonical integrity payload version."""
+
+_SHA512_DIGEST = re.compile(r"[0-9a-fA-F]{128}")
+"""Exact hexadecimal syntax shared by core and native SHA-512 digests."""
+
+
+def _is_sha512_digest(value: object) -> bool:
+    """Return whether a value is exactly one SHA-512 hexadecimal digest.
+
+    Args:
+        value: Candidate digest.
+
+    Returns:
+        True if the value has 128 hexadecimal digits.
+    """
+    return (
+        isinstance(value, str) and _SHA512_DIGEST.fullmatch(value) is not None
+    )
+
 
 ARRAY_SLAB_BYTES = 16 * 1024 * 1024
 """Nominal uncompressed size of one hashed array slab."""
