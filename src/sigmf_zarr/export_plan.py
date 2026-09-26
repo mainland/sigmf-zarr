@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from contextlib import suppress
 from copy import deepcopy
@@ -12,6 +13,7 @@ import jsonschema
 import numpy as np
 from jsonschema import ValidationError
 from sigmf import schema as sigmf_schema
+from sigmf.error import SigMFFileError
 from sigmf.sigmffile import SigMFFile
 
 from sigmf_zarr.json import (
@@ -22,7 +24,7 @@ from sigmf_zarr.json import (
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 
 if TYPE_CHECKING:
-    from sigmf_zarr.store import SigMFRecording
+    from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 
 
 @dataclass(frozen=True)
@@ -344,4 +346,100 @@ def project_item_indexes(
     return result
 
 
-__all__ = ["SigMFExportPlan"]
+def plan_sigmf_export(
+    store: SigMFZarrStore,
+    recording_name: str,
+    *,
+    item_index: int | None = None,
+    project_indexes: Sequence[str] = (),
+    force: bool = False,
+    verify_samples: bool = True,
+) -> SigMFExportPlan:
+    """Inspect an export without creating files or changing the source.
+
+    Export revalidates independently, so a plan is not safe to reuse after a
+    source mutation. Sample verification streams the selected signal and also
+    verifies declared recording integrity. For one batch item, it verifies the
+    recording metadata hash but not the whole-recording sample hash. Unknown
+    field meanings are preserved as JSON, not certified by this operation.
+
+    Args:
+        store: Open source store.
+        recording_name: Existing recording name.
+        item_index: Selected batch item, or None for an unbatched recording.
+        project_indexes: Explicit item indexes to preserve in extension JSON.
+        force: Permit stale sample-span metadata, matching export behavior.
+        verify_samples: Stream samples to check exact encoding and hashes.
+
+    Returns:
+        Structured dispositions, metadata, and any rejection diagnostics.
+
+    Raises:
+        KeyError: If the recording or a projected index does not exist.
+    """  # pydoclint noqa: DOC503
+    from sigmf_zarr.sigmf import (
+        _export_metadata,
+        _iter_sigmf_data_chunks,
+        _validate_export_integrity,
+    )
+
+    metadata: JSONObject = {}
+    omitted: tuple[str, ...] = ()
+    rejected: tuple[str, ...] = ()
+    verified = False
+    recording = store.recordings[recording_name]
+    resolve_projected_indexes(recording, project_indexes)
+    try:
+        metadata = _export_metadata(
+            recording,
+            item_index=item_index,
+            force=force,
+            project_indexes=project_indexes,
+        )
+        omitted = export_omissions(recording, project_indexes)
+        global_info = json_object(metadata["global"], name="global")
+        if "core:version" not in global_info:
+            # Report the version that sigmf-python writes.
+            global_info["core:version"] = SigMFFile().get_global_field(
+                "core:version"
+            )
+            metadata["global"] = global_info
+        # Use SigMF's selected core schema. Extension payloads are preserved,
+        # but checking their scientific meanings requires their own validator.
+        validate_sigmf_schema(metadata)
+        if verify_samples:
+            _validate_export_integrity(recording, samples=item_index is None)
+            global_info = json_object(metadata["global"], name="global")
+            digest = hashlib.sha512()
+            for chunk in _iter_sigmf_data_chunks(
+                recording,
+                item_index=item_index,
+                global_metadata=global_info,
+            ):
+                digest.update(chunk.tobytes())
+            declared = global_info.get("core:sha512")
+            if (
+                isinstance(declared, str)
+                and declared.lower() != digest.hexdigest()
+            ):
+                raise ValueError("core:sha512 does not match exported samples")
+            global_info["core:sha512"] = digest.hexdigest()
+            metadata["global"] = global_info
+            verified = True
+    except (ValueError, SigMFFileError) as exc:
+        rejected = (str(exc),)
+    translated = [f"indexes/{name}" for name in project_indexes]
+    if item_index is not None:
+        translated.insert(0, "item capture coordinates")
+    return SigMFExportPlan(
+        metadata,
+        ("global", "captures", "annotations") if metadata else (),
+        tuple(translated),
+        ("core:sha512", "dataset filename"),
+        omitted,
+        rejected,
+        verified,
+    )
+
+
+__all__ = ["SigMFExportPlan", "plan_sigmf_export"]

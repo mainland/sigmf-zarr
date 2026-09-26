@@ -39,7 +39,12 @@ from sigmf_zarr._dtype import (
     has_complex_iq_planes,
     logical_sample_dtype,
 )
-from sigmf_zarr._import_target import open_import_store
+from sigmf_zarr._import_target import (
+    open_import_store,
+)
+from sigmf_zarr.export_plan import (
+    project_item_indexes,
+)
 from sigmf_zarr.integrity import integrity_is_supported
 from sigmf_zarr.json import (
     JSONObject,
@@ -1634,23 +1639,109 @@ def _project_item_metadata(
     return recording.signal(item_index).metadata
 
 
-def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
-    """Check exported metadata against the SigMF schema before writing data.
+def _validate_export_integrity(
+    recording: SigMFRecording, *, samples: bool = True
+) -> None:
+    """Check declared internal hashes before planning or publishing samples.
 
     Args:
-        sigmf_file: Standard SigMF file holding the prepared metadata.
+        recording: Source recording.
+        samples: Whether to verify the whole-recording sample hash. Exports of
+            one batch item skip it, because the hash covers every item. Chunk
+            CRC32C checks the selected item's reads, and export computes
+            `core:sha512` from the emitted bytes.
 
     Raises:
-        ValueError: If the metadata violates the SigMF schema, including
-            unsorted capture or annotation starts.
+        ValueError: If integrity metadata is unsupported or does not match.
     """
-    try:
-        sigmf_file.validate()
-    except jsonschema.exceptions.ValidationError as exc:
+    if recording.integrity and not integrity_is_supported(recording.integrity):
         raise ValueError(
-            f"Exported metadata does not satisfy the SigMF schema: "
-            f"{exc.message}"
-        ) from exc
+            "Recording uses an unsupported internal integrity algorithm or "
+            "version"
+        )
+    if (
+        samples
+        and recording.sample_sha512 is not None
+        and recording.sample_sha512 != recording.calculate_sample_sha512()
+    ):
+        raise ValueError(
+            "Recording internal sample SHA-512 does not match current data"
+        )
+    if (
+        recording.metadata_sha512 is not None
+        and recording.metadata_sha512 != recording.calculate_metadata_sha512()
+    ):
+        raise ValueError(
+            "Recording internal metadata SHA-512 does not match current "
+            "metadata"
+        )
+
+
+def _export_metadata(
+    recording: SigMFRecording,
+    *,
+    item_index: int | None,
+    force: bool,
+    project_indexes: Sequence[str],
+) -> JSONObject:
+    """Prepare the same metadata for preflight and actual export.
+
+    Args:
+        recording: Source recording.
+        item_index: Optional selected batch item.
+        force: Whether stale sample spans are permitted.
+        project_indexes: Explicit indexes projected to extension JSON.
+
+    Returns:
+        Detached metadata ready for serialization.
+
+    Raises:
+        ValueError: If selection, layout, or metadata is incompatible.
+    """
+    _validate_sigmf_sample_axes(recording.sample_axes)
+    _require_real_iq(recording.sample_dtype, recording.sample_axes)
+    if recording.batched and item_index is None:
+        raise ValueError("Batched export requires item_index")
+    if item_index is not None and (
+        not recording.batched
+        or type(item_index) is not int
+        or not 0 <= item_index < len(recording)
+    ):
+        raise ValueError("item_index must select an existing batch item")
+    projected = (
+        None
+        if item_index is None
+        else _project_item_metadata(recording, item_index)
+    )
+    if not force:
+        _validate_export_metadata(recording, metadata=projected)
+    global_metadata = _prepare_export_global_metadata(
+        recording,
+        metadata=(
+            None
+            if projected is None
+            else json_object(projected["global"], name="global")
+        ),
+    )
+    metadata: dict[str, object] = {
+        "global": global_metadata,
+        "captures": recording.captures
+        if projected is None
+        else projected["captures"],
+        "annotations": recording.annotations
+        if projected is None
+        else projected["annotations"],
+    }
+
+    _validate_import_metadata(json_object(metadata, name="export metadata"))
+    if not isinstance(global_metadata.get("core:datatype"), str):
+        raise ValueError("Export requires a declared core:datatype")
+    return project_item_indexes(
+        recording,
+        json_object(metadata, name="export metadata"),
+        project_indexes,
+        item_index,
+    )
 
 
 def export_sigmf(
@@ -1842,42 +1933,12 @@ def _archive_collection_recording_ids(
     return tuple(recording_ids)
 
 
-def _validate_archive_contents(
-    root: Path, meta_files: list[Path], collection_files: list[Path]
-) -> None:
-    """Reject archive members that import would otherwise discard.
+# Leading bytes of compressed streams that tarfile would otherwise expand.
 
-    Args:
-        root: Extracted archive root.
-        meta_files: Recording metadata files.
-        collection_files: Collection metadata files.
+# File suffixes that name SigMF files, which a directory must not use.
 
-    Raises:
-        ValueError: If the archive has no recordings, multiple collections, or
-            auxiliary files without a supported storage representation.
-    """
-    if not meta_files:
-        raise ValueError("No SigMF recordings in archive")
-    if len(collection_files) > 1:
-        raise ValueError("Multiple SigMF collections in one archive")
-    retained = set(meta_files + collection_files)
-    for path in meta_files:
-        with path.open(encoding="utf-8") as handle:
-            metadata = json_object(json.load(handle), name="SigMF metadata")
-        _validate_import_metadata(metadata)
-        global_info = json_object(metadata.get("global", {}), name="global")
-        dataset = global_info.get("core:dataset")
-        if isinstance(dataset, str):
-            retained.add(path.parent / dataset)
-        else:
-            retained.add(path.with_suffix(".sigmf-data"))
-    extra = sorted(
-        str(path.relative_to(root))
-        for path in root.rglob("*")
-        if path.is_file() and path not in retained
-    )
-    if extra:
-        raise ValueError(f"Unsupported auxiliary SigMF archive files: {extra}")
+# Errors that a malformed header, member name, or member layout causes,
+# rather than the file system that holds or receives the files.
 
 
 def import_sigmf_archive(
@@ -2231,3 +2292,60 @@ __all__ = [
     "strip_zarr_metadata",
     "verify_sha512",
 ]
+
+
+def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
+    """Check exported metadata against the SigMF schema before writing data.
+
+    Args:
+        sigmf_file: Standard SigMF file holding the prepared metadata.
+
+    Raises:
+        ValueError: If the metadata violates the SigMF schema, including
+            unsorted capture or annotation starts.
+    """
+    try:
+        sigmf_file.validate()
+    except jsonschema.exceptions.ValidationError as exc:
+        raise ValueError(
+            f"Exported metadata does not satisfy the SigMF schema: "
+            f"{exc.message}"
+        ) from exc
+
+
+def _validate_archive_contents(
+    root: Path, meta_files: list[Path], collection_files: list[Path]
+) -> None:
+    """Reject archive members that import would otherwise discard.
+
+    Args:
+        root: Extracted archive root.
+        meta_files: Recording metadata files.
+        collection_files: Collection metadata files.
+
+    Raises:
+        ValueError: If the archive has no recordings, multiple collections, or
+            auxiliary files without a supported storage representation.
+    """
+    if not meta_files:
+        raise ValueError("No SigMF recordings in archive")
+    if len(collection_files) > 1:
+        raise ValueError("Multiple SigMF collections in one archive")
+    retained = set(meta_files + collection_files)
+    for path in meta_files:
+        with path.open(encoding="utf-8") as handle:
+            metadata = json_object(json.load(handle), name="SigMF metadata")
+        _validate_import_metadata(metadata)
+        global_info = json_object(metadata.get("global", {}), name="global")
+        dataset = global_info.get("core:dataset")
+        if isinstance(dataset, str):
+            retained.add(path.parent / dataset)
+        else:
+            retained.add(path.with_suffix(".sigmf-data"))
+    extra = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and path not in retained
+    )
+    if extra:
+        raise ValueError(f"Unsupported auxiliary SigMF archive files: {extra}")
