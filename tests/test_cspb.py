@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sigmf_zarr.cspb import load_cspb_truth
+from sigmf_zarr.cspb import _directory_tim_entries, load_cspb_truth
 
 
 def test_load_cspb_ml_truth_file(tmp_path: Path) -> None:
@@ -62,3 +62,15 @@ def test_load_psk_mixtures_single_and_two_signal_truth(tmp_path: Path) -> None:
     assert tuple(
         signal.source_signal_index for signal in truth.records[60001].signals
     ) == (1, 2)
+
+
+def test_tim_names_retain_their_signal_index(tmp_path: Path) -> None:
+    """Read the numeric identity independently of directory enumeration.
+
+    Args:
+        tmp_path: Temporary source directory.
+    """
+    for name in ("signal_10.tim", "signal_2.tim"):
+        (tmp_path / name).touch()
+    entries, _ = _directory_tim_entries(tmp_path)
+    assert sorted(entry.signal_index for entry in entries) == [2, 10]

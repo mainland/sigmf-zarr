@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from typing import Literal
-from zipfile import ZIP_DEFLATED, ZIP_STORED
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
 
@@ -18,7 +20,6 @@ from sigmf_zarr.json import JSONObject, JSONValue
 logger = logging.getLogger(__name__)
 
 CSPBTruthFormat = Literal["cspb-ml", "psk-mixtures"]
-"""Supported Spooner truth-file layouts."""
 
 CSPB_MODULATION_CLASSES: tuple[str, ...] = (
     "BPSK",
@@ -32,23 +33,18 @@ CSPB_MODULATION_CLASSES: tuple[str, ...] = (
     "SQPSK",
     "GMSK",
 )
-"""Stable modulation label order covering the published CSPB datasets."""
 
 _SIGNAL_INDEX_PATTERN = re.compile(r"([0-9]+)\.tim$", re.IGNORECASE)
 
 _INTEGER_PATTERN = re.compile(r"[+-]?[0-9]+")
-"""ASCII decimal integer with an optional sign."""
 
 _FLOAT_PATTERN = re.compile(
     r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
 )
-"""ASCII decimal number, optionally with a fraction and an exponent."""
 
 _INT64 = np.iinfo(np.int64)
-"""Range of integer truth fields, which are stored as `int64` indexes."""
 
 _MAX_MODULATION_CLASSES = int(np.iinfo(np.int16).max) + 1
-"""Largest label count whose identifiers fit the `int16` class index."""
 
 _ZIP_METHODS = (ZIP_STORED, ZIP_DEFLATED)
 """ZIP compression methods whose output `ZipExtFile.read(n)` bounds."""
@@ -160,6 +156,23 @@ class CSPBTruth:
 
     records: dict[int, CSPBTruthRecord]
     """Truth records keyed by signal-file index."""
+
+
+@dataclass(frozen=True)
+class _TimEntry:
+    """Location of one direct or ZIP-contained ``.tim`` file."""
+
+    container: Path
+    """Direct ``.tim`` path or containing ZIP path."""
+
+    member: str | None
+    """ZIP member name, or ``None`` for a direct file."""
+
+    source_name: str
+    """Human-readable source filename stored in the output index."""
+
+    signal_index: int
+    """Numeric signal identifier parsed from the filename."""
 
 
 def _parse_int(value: str, *, field: str, line_number: int) -> int:
@@ -520,9 +533,223 @@ def load_cspb_truth(path: str | PathLike[str]) -> CSPBTruth:
     return CSPBTruth(format=truth_format, records=records)
 
 
+def _signal_index(name: str) -> int:
+    """Extract the trailing numeric index from a ``.tim`` filename.
+
+    Args:
+        name: Direct path or ZIP member name.
+
+    Returns:
+        Parsed positive signal index.
+
+    Raises:
+        ValueError: If the filename does not end in ``N.tim`` or the index is
+            not positive or does not fit in int64.
+    """
+    match = _SIGNAL_INDEX_PATTERN.search(Path(name).name)
+    if match is None:
+        raise ValueError(
+            f"CSPB .tim filename must end in a numeric index: {name!r}"
+        )
+    signal_index = int(match.group(1))
+    if signal_index <= 0:
+        raise ValueError(f"CSPB signal index must be positive: {name!r}")
+    # The signal_id index stores int64 values.
+    if signal_index > np.iinfo(np.int64).max:
+        raise ValueError(f"CSPB signal index does not fit in int64: {name!r}")
+    return signal_index
+
+
+def _zip_tim_entries(
+    path: Path,
+    *,
+    source_root: Path | None,
+) -> list[_TimEntry]:
+    """List ``.tim`` members in one ZIP archive.
+
+    Args:
+        path: ZIP archive path.
+        source_root: Optional directory used to make source names relative.
+
+    Returns:
+        Discovered entries.
+
+    Raises:
+        ValueError: If the ZIP archive is invalid, a filename lacks an index,
+            or a member is encrypted or uses a compression method other than
+            stored or deflate.
+    """
+    try:
+        with ZipFile(path) as archive:
+            # Discover names without extracting archives to disk. Archives are
+            # reopened once and retained only while samples are streamed.
+            infos = [
+                info
+                for info in archive.infolist()
+                if not info.is_dir() and info.filename.lower().endswith(".tim")
+            ]
+    except BadZipFile as exc:
+        raise ValueError(f"Invalid ZIP archive {str(path)!r}") from exc
+    # Check every member before any samples are copied, rather than failing
+    # partway through the import.
+    for info in infos:
+        _check_zip_member(info)
+    members = [info.filename for info in infos]
+
+    archive_name = (
+        str(path.relative_to(source_root))
+        if source_root is not None
+        else path.name
+    )
+    return [
+        _TimEntry(
+            container=path,
+            member=member,
+            source_name=f"{archive_name}:{member}",
+            signal_index=_signal_index(member),
+        )
+        for member in members
+    ]
+
+
+def _direct_tim_entry(path: Path, *, source_root: Path | None) -> _TimEntry:
+    """Describe one direct ``.tim`` file.
+
+    Args:
+        path: Direct ``.tim`` path.
+        source_root: Optional directory used to make the source name relative.
+
+    Returns:
+        Discovered entry.
+    """
+    source_name = (
+        str(path.relative_to(source_root))
+        if source_root is not None
+        else path.name
+    )
+    return _TimEntry(
+        container=path,
+        member=None,
+        source_name=source_name,
+        signal_index=_signal_index(path.name),
+    )
+
+
+def _raise_walk_error(error: OSError) -> None:
+    """Report a directory that `os.walk` cannot list.
+
+    Args:
+        error: Listing error.
+
+    Raises:
+        OSError: Always, so that an unreadable directory is not skipped.
+    """  # pydoclint noqa: DOC503
+    raise error
+
+
+def _directory_tim_entries(source: Path) -> tuple[list[_TimEntry], list[Path]]:
+    """Discover direct and archived ``.tim`` files in a directory tree.
+
+    This operation raises `OSError` if a directory cannot be listed.
+
+    Args:
+        source: Source directory.
+
+    Returns:
+        Discovered entries and the physical files inspected, in path order.
+
+    Raises:
+        ValueError: If the tree contains a symbolic link or junction.
+    """
+    paths: list[Path] = []
+    for directory, subdirectories, files in os.walk(
+        source, onerror=_raise_walk_error
+    ):
+        for name in (*subdirectories, *files):
+            path = Path(directory, name)
+            # A link could pull data from outside the source into a store that
+            # the user later shares. Refuse links instead of following or
+            # silently skipping them.
+            if path.is_symlink() or path.is_junction():
+                raise ValueError(
+                    "CSPB source directory contains the symbolic link "
+                    f"{str(path.relative_to(source))!r}. Directory import "
+                    "does not follow links"
+                )
+        paths.extend(Path(directory, name) for name in files)
+    entries: list[_TimEntry] = []
+    inputs = [source]
+    for path in sorted(paths):
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix == ".tim":
+            entries.append(_direct_tim_entry(path, source_root=source))
+        elif suffix == ".zip":
+            entries.extend(_zip_tim_entries(path, source_root=source))
+        else:
+            continue
+        inputs.append(path)
+    return entries, inputs
+
+
+def _sort_unique_tim_entries(
+    entries: Sequence[_TimEntry],
+) -> list[_TimEntry]:
+    """Validate signal indexes and sort entries by index.
+
+    Args:
+        entries: Entries to validate.
+
+    Returns:
+        Entries sorted by numeric signal index.
+
+    Raises:
+        ValueError: If two entries use the same signal index.
+    """
+    by_index: dict[int, _TimEntry] = {}
+    for entry in entries:
+        previous = by_index.get(entry.signal_index)
+        if previous is not None:
+            raise ValueError(
+                f"Duplicate CSPB signal index {entry.signal_index}: "
+                f"{previous.source_name!r} and {entry.source_name!r}"
+            )
+        by_index[entry.signal_index] = entry
+    # Numeric order, rather than filename order, preserves alignment with the
+    # truth files when identifiers have different digit counts.
+    return [by_index[index] for index in sorted(by_index)]
+
+
+def _check_zip_member(info: ZipInfo) -> None:
+    """Reject a ZIP member that the importer cannot read with bounded memory.
+
+    Args:
+        info: Member description from the central directory.
+
+    Raises:
+        ValueError: If the member is encrypted or patched, or uses a
+            compression method other than stored or deflate.
+    """
+    if info.flag_bits & _ZIP_UNSUPPORTED_FLAGS:
+        raise ValueError(
+            f"CSPB archive member {info.filename!r} is encrypted or patched"
+        )
+    # CPython limits deflate output to each read's request, but decompresses a
+    # whole bzip2 or LZMA stream before truncating it to the declared size.
+    if info.compress_type not in _ZIP_METHODS:
+        raise ValueError(
+            f"CSPB archive member {info.filename!r} uses ZIP compression "
+            f"method {info.compress_type}. CSPB import reads only stored and "
+            "deflate members"
+        )
+
+
 __all__ = [
+    "CSPB_MODULATION_CLASSES",
     "CSPBSignalMetadata",
     "CSPBTruth",
+    "CSPBTruthFormat",
     "CSPBTruthRecord",
     "load_cspb_truth",
 ]
