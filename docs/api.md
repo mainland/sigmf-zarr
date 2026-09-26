@@ -77,6 +77,14 @@
    :undoc-members:
 ```
 
+## RadioML
+
+```{eval-rst}
+.. automodule:: sigmf_zarr.radioml2016
+   :members:
+   :undoc-members:
+```
+
 ## Command line
 
 ```{eval-rst}

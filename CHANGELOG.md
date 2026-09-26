@@ -165,10 +165,26 @@ complete.
   Preserve and verify standard SigMF dataset hashes.
 - Check exported metadata against the SigMF schema before writing output.
 - Reject export targets that are empty or end in `.` or `..`.
+
+### Dataset importers
+
+- Import RadioML 2016 datasets in bounded batches.
+- Load RadioML pickles with a restricted opcode interpreter that never calls a
+  function named by the file, accepts only plain integer and floating-point
+  arrays, checks declared array sizes against the file size before
+  allocating, and bounds opcode count and nesting depth. Reject pickle entries
+  with no items.
 - Replace an existing target with `overwrite_store` only when it is an empty
   directory or a SigMF-Zarr store, and refuse a target that equals or
-  contains an input. A failed import removes only a directory that it created,
+  contains an input. Check sample chunk and shard options before replacing
+  anything. A failed import removes only a directory that it created,
   identified by device and inode.
+- Accept only `(str, int)` pickle keys with a label of at most 256
+  characters, an `int16` SNR other than a Boolean, and total label text no
+  longer than the file. Limit text integers and memo indexes to the ranges
+  of the binary pickle opcodes and dictionaries to 65,536 entries.
+- Combine RadioML 2016 buckets into writes of up to `batch_size` items, and
+  reject mappings with more than 4,096 buckets.
 
 ### Command line
 

@@ -303,6 +303,8 @@ class SigMFRecordings:
     def _discard(self, recording_name: str) -> None:
         """Delete a recording without checking collection references.
 
+        Import rollback uses this to remove a recording that it created.
+
         Args:
             recording_name: Existing recording name.
         """
