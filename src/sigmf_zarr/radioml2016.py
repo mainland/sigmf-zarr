@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import _codecs
 import io
 import math
+import warnings
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -26,12 +28,34 @@ _MAX_TUPLE_DEPTH = 2
 _MAX_TUPLE_LENGTH = 32
 """Maximum tuple length, which also bounds the number of array dimensions."""
 
+_MAX_NUMBER_LINE = 32
+"""Maximum length of a text integer or memo index argument."""
+
+
+_MAX_LONG_BYTES = 8
+"""Maximum length of a binary integer argument."""
+
+_INT_RANGE = range(-(1 << 63), 1 << 63)
+"""Integers that a binary integer argument of `_MAX_LONG_BYTES` can hold.
+
+Text integers are limited to the same range. Python does not randomize
+integer hashes, and a wider range would let a pickle choose many distinct
+integers with one hash value.
+"""
+
 
 _MAX_LABEL_LENGTH = 256
 """Maximum length of a modulation label in characters."""
 
 _SNR_RANGE = range(np.iinfo(np.int16).min, np.iinfo(np.int16).max + 1)
 """SNR values that the `int16` SNR index can hold."""
+
+_BUFFER_BYTES = 1 << 16
+"""Byte strings of at least this length are kept as mutable buffers.
+
+An array then uses the buffer as its storage instead of a copy, as NumPy does
+when it unpickles an array from a byte string.
+"""
 
 
 class _Global:
@@ -170,8 +194,236 @@ class _RestrictedUnpickler:
             size: File size in bytes.
             encoding: Encoding of Python 2 strings.
         """
+        self._handle = handle
         self._size = size
+        self._pos = 0
+        self._encoding = encoding
+        self._stack: list[object] = []
         self._array_bytes = 0
+
+    def _read(self, count: int) -> bytes:
+        """Read bytes that must be present in the file.
+
+        Args:
+            count: Number of bytes.
+
+        Returns:
+            Bytes read.
+
+        Raises:
+            ValueError: If the file ends first.
+        """
+        if count > self._size - self._pos:
+            raise ValueError("the pickle is truncated")
+        data = self._handle.read(count)
+        if len(data) != count:
+            raise ValueError("the pickle is truncated")
+        self._pos += count
+        return data
+
+    def _read_buffer(self, count: int) -> bytearray:
+        """Read bytes that must be present in the file into a new buffer.
+
+        Args:
+            count: Number of bytes.
+
+        Returns:
+            Buffer read.
+
+        Raises:
+            ValueError: If the file ends first.
+        """
+        if count > self._size - self._pos:
+            raise ValueError("the pickle is truncated")
+        buffer = bytearray(count)
+        if self._handle.readinto(buffer) != count:
+            raise ValueError("the pickle is truncated")
+        self._pos += count
+        return buffer
+
+    def _readline(self, limit: int | None = None) -> bytes:
+        """Read a newline-terminated argument.
+
+        Args:
+            limit: Maximum length including the newline, or `None` for the rest
+                of the file.
+
+        Returns:
+            Line without its newline.
+
+        Raises:
+            ValueError: If the line is unterminated or too long.
+        """
+        remaining = self._size - self._pos
+        line = self._handle.readline(
+            remaining if limit is None else min(limit, remaining)
+        )
+        self._pos += len(line)
+        if not line.endswith(b"\n"):
+            raise ValueError("a text argument is unterminated or too long")
+        return line[:-1]
+
+    def _uint(self, size: int) -> int:
+        """Read a little-endian unsigned integer argument.
+
+        Args:
+            size: Width in bytes.
+
+        Returns:
+            Integer value.
+        """
+        return int.from_bytes(self._read(size), "little")
+
+    def _decode_string(self, data: bytes) -> str:
+        """Decode a Python 2 string.
+
+        Args:
+            data: Encoded string.
+
+        Returns:
+            Decoded string.
+
+        Raises:
+            ValueError: If the string cannot be decoded.
+        """
+        try:
+            return data.decode(self._encoding)
+        except LookupError as exc:
+            raise ValueError(f"cannot decode strings: {exc}") from exc
+
+    @staticmethod
+    def _text_int(text: bytes) -> int:
+        """Parse a text integer argument in the range of the binary opcodes.
+
+        Args:
+            text: Integer digits.
+
+        Returns:
+            Integer value.
+
+        Raises:
+            ValueError: If the text is not an integer, or the integer does not
+                fit in `_MAX_LONG_BYTES` bytes.
+        """
+        value = int(text)
+        if value not in _INT_RANGE:
+            raise ValueError("an integer is too large")
+        return value
+
+    def _load_int(self) -> None:
+        """Push a text integer, which Python 2 also uses for Booleans."""
+        line = self._readline(_MAX_NUMBER_LINE)
+        if line in {b"00", b"01"}:
+            self._stack.append(line == b"01")
+        else:
+            self._stack.append(self._text_int(line))
+
+    def _push_int(self, size: int, *, signed: bool = False) -> None:
+        """Push a little-endian binary integer.
+
+        Args:
+            size: Width in bytes.
+            signed: Whether the integer is signed.
+        """
+        self._stack.append(
+            int.from_bytes(self._read(size), "little", signed=signed)
+        )
+
+    def _load_long(self) -> None:
+        """Push a text long integer."""
+        line = self._readline(_MAX_NUMBER_LINE).rstrip(b"L")
+        self._stack.append(self._text_int(line))
+
+    def _load_long_binary(self, size: int) -> None:
+        """Push a binary long integer.
+
+        Args:
+            size: Width of the length field in bytes.
+
+        Raises:
+            ValueError: If the encoded integer exceeds the supported size.
+        """
+        count = self._uint(size)
+        if count > _MAX_LONG_BYTES:
+            raise ValueError("an integer is too large")
+        self._push_int(count, signed=True)
+
+    def _load_string(self) -> None:
+        """Push a quoted and escaped Python 2 string.
+
+        Raises:
+            ValueError: If the string is unquoted or contains an invalid
+                escape.
+        """
+        line = self._readline()
+        if len(line) < 2 or line[0] != line[-1] or line[:1] not in b"'\"":
+            raise ValueError("a STRING argument is not quoted")
+        # Python 2 never writes the escapes that Python deprecates.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            try:
+                data = _codecs.escape_decode(line[1:-1])[0]
+            except DeprecationWarning as exc:
+                raise ValueError(f"a STRING argument has an {exc}") from exc
+        self._stack.append(self._decode_string(data))
+
+    def _load_binstring(self, size: int) -> None:
+        """Push a length-prefixed Python 2 string.
+
+        Args:
+            size: Width of the length field in bytes.
+
+        Raises:
+            ValueError: If the string length is negative.
+        """
+        count = int.from_bytes(self._read(size), "little", signed=size > 1)
+        if count < 0:
+            raise ValueError("a string has a negative length")
+        self._stack.append(self._decode_string(self._read(count)))
+
+    def _load_unicode(self) -> None:
+        """Push a text Unicode string."""
+        self._stack.append(str(self._readline(), "raw-unicode-escape"))
+
+    def _load_binunicode(self, size: int) -> None:
+        """Push a length-prefixed UTF-8 string.
+
+        Args:
+            size: Width of the length field in bytes.
+        """
+        data = self._read(self._uint(size))
+        self._stack.append(str(data, "utf-8", "surrogatepass"))
+
+    def _load_binbytes(self, size: int) -> None:
+        """Push a length-prefixed byte string.
+
+        Args:
+            size: Width of the length field in bytes.
+        """
+        count = self._uint(size)
+        if count < _BUFFER_BYTES:
+            self._stack.append(self._read(count))
+        else:
+            self._stack.append(self._read_buffer(count))
+
+    def _load_bytearray8(self) -> None:
+        """Push a length-prefixed byte array."""
+        self._stack.append(self._read_buffer(self._uint(8)))
+
+    def _load_short_tuple(self, count: int) -> None:
+        """Push a tuple of the top values.
+
+        Args:
+            count: Number of values.
+
+        Raises:
+            ValueError: If the stack contains too few tuple elements.
+        """
+        if len(self._stack) < count:
+            raise ValueError("an opcode needs a value on an empty stack")
+        items = tuple(self._stack[-count:])
+        del self._stack[-count:]
+        self._stack.append(_Tuple(items))
 
     @staticmethod
     def _key(key: object) -> RadioML2016Key:

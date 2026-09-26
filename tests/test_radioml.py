@@ -121,3 +121,13 @@ def test_numeric_buffer_keeps_byte_order_and_shape() -> None:
     actual = reader._array(radioml2016._Tuple((2, 4)), dtype, False, raw)
     assert actual.dtype == values.dtype
     np.testing.assert_array_equal(actual, values)
+
+
+def test_numeric_fields_advance_the_source_position() -> None:
+    """Decode adjacent little-endian fields without losing their boundaries."""
+    raw = bytes((2, 1, 7, 0))
+    reader = radioml2016._RestrictedUnpickler(
+        io.BytesIO(raw), len(raw), "latin1"
+    )
+    assert reader._uint(2) == 258
+    assert reader._uint(2) == 7
