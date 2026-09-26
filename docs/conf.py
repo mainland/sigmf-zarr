@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from importlib.metadata import version as package_version
+from importlib.util import find_spec
 
 project = "SigMF-Zarr"
 author = "Geoffrey Mainland"
@@ -35,6 +36,10 @@ myst_enable_extensions = [
     "deflist",
 ]
 
+# The tox documentation environment installs no optional extras. Mock only the
+# missing ones.
+autodoc_mock_imports = [name for name in ("torch",) if find_spec(name) is None]
+
 autodoc_member_order = "bysource"
 autodoc_typehints = "description"
 autodoc_typehints_format = "short"
@@ -50,6 +55,7 @@ nitpick_ignore = [
     ("py:class", "numpy.complex64"),
     ("py:class", "numpy.float32"),
     ("py:class", "numpy.int16"),
+    ("py:class", "numpy.int64"),
     # zarr does not document these configuration types and aliases.
     ("py:class", "zarr.core.array.CompressorLike"),
     ("py:class", "zarr.core.array.CompressorsLike"),
@@ -66,6 +72,7 @@ nitpick_ignore = [
     ("py:class", "PathLike"),
     ("py:class", "ShardsLike"),
     ("py:class", "StoreLike"),
+    ("py:class", "Tensor"),
     ("py:class", "np.intp"),
     ("py:class", "npt.DTypeLike"),
     ("py:class", "npt.NDArray"),
@@ -82,6 +89,7 @@ nitpick_ignore = [
 intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "numpy": ("https://numpy.org/doc/stable/", None),
+    "torch": ("https://docs.pytorch.org/docs/stable/", None),
     "zarr": ("https://zarr.readthedocs.io/en/stable/", None),
 }
 
