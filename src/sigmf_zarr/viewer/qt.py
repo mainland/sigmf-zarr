@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from threading import Event
 from typing import cast
@@ -1660,7 +1660,6 @@ class DatasetViewer(QWidget):
         self._updating = True
         length = self._info.shape[self._info.axes.index("time")]
         self.timeline.set_extent(length)
-        self.timeline.set_range(0, min(65536, length))
         self._update_range_text()
         self._updating = False
         self._navigation_visibility()
@@ -1669,6 +1668,84 @@ class DatasetViewer(QWidget):
             self.status.setText("No samples")
             return
         self._request_window()
+
+    def _start_overview(self) -> None:
+        """Start the full timeline scan after the navigation debounce."""
+        if self._overview_loading or self._info is None:
+            return
+        self._overview_loading = True
+        length = self.timeline.extent
+        fft_size, overlap, window_function = (
+            self._spectrogram_panel.analysis_settings()
+            if self._spectrogram_panel is not None
+            else (None, 0.5, "hann")
+        )
+        name = self._info.name
+        item = self._item if self._info.batched else None
+        coordinates = {
+            key: control.value() for key, control in self._coordinates.items()
+        }
+
+        def work(
+            stop: Event, report: Progress
+        ) -> SampleWindow | OverviewWindow:
+            """Build a complete timeline using bounded reads.
+
+            Args:
+                stop: Cancellation flag.
+                report: Examined-sample progress callback.
+
+            Returns:
+                Full raw signal or its reduced representation.
+            """
+            if length <= 65536:
+                return self.source.read_window(
+                    name, item=item, count=length, coordinates=coordinates
+                )
+            return self.source.read_overview(
+                name,
+                item=item,
+                count=length,
+                coordinates=coordinates,
+                fft_size=fft_size or 256,
+                overlap=overlap,
+                window_function=window_function,
+                cancelled=stop.is_set,
+                progress=report,
+            )
+
+        self._tasks.submit("overview", work, self._overview_ready)
+
+    def _overview_ready(self, result: object) -> None:
+        """Install the full-signal timeline without moving its selection.
+
+        Args:
+            result: Complete signal or reduced data from the current worker.
+        """
+        self._overview_loading = False
+        self._install_overview(cast(SampleWindow | OverviewWindow, result))
+        if self.timeline.selection == (0, self.timeline.extent):
+            self._request_window()
+
+    def _install_overview(self, view: SampleWindow | OverviewWindow) -> None:
+        """Cache a full-signal view and update the timeline envelope.
+
+        Args:
+            view: Data spanning the full current signal.
+        """
+        self._full_view = view
+        if isinstance(view, OverviewWindow):
+            peaks = view.signal.peak
+        else:
+            peaks = np.array(
+                [
+                    np.max(np.abs(part))
+                    for part in np.array_split(
+                        view.samples, min(512, len(view.samples))
+                    )
+                ]
+            )
+        self.timeline.set_overview(peaks.tolist())
 
     def step_item(self, step: int) -> None:
         """Step through individual items in the filtered selection.
@@ -1710,9 +1787,23 @@ class DatasetViewer(QWidget):
         count = end - start
         if not count:
             return
-        if count > 65536:
-            self.status.setText("Select at most 65,536 samples")
-            return
+        full = (start, end) == (0, self.timeline.extent)
+        if self._full_view is None and (not full or count > 65536):
+            self._start_overview()
+            if full:
+                # The full-signal worker supplies this same data. Let its
+                # completion reissue the request instead of scanning twice.
+                return
+        cached = (
+            self._full_view
+            if (start, end) == (0, self.timeline.extent)
+            else None
+        )
+        fft_size, overlap, window_function = (
+            self._spectrogram_panel.analysis_settings()
+            if self._spectrogram_panel is not None
+            else (None, 0.5, "hann")
+        )
         # Snapshot widget state on the GUI thread. The worker must not read
         # controls that may change while its backend operation is in flight.
         coordinates = {
@@ -1734,6 +1825,46 @@ class DatasetViewer(QWidget):
             Returns:
                 Selected window and metric results.
             """
+            if count > 65536:
+                size = fft_size or 256
+                hop = max(1, size - int(size * overlap))
+                if isinstance(cached, OverviewWindow) and (
+                    cached.signal.fft_size,
+                    cached.signal.hop,
+                    cached.signal.window_function,
+                ) == (size, hop, window_function):
+                    # Reuse spectra only for matching analysis settings.
+                    # Refresh the small context separately so displayed index
+                    # choices do not force another full sample scan.
+                    context = self.source.read_window(
+                        name,
+                        item=item,
+                        start=start,
+                        count=1,
+                        coordinates=coordinates,
+                        indexes=columns,
+                    )
+                    reduced = OverviewWindow(
+                        replace(context, samples=context.samples[:0]),
+                        cached.signal,
+                    )
+                else:
+                    reduced = self.source.read_overview(
+                        name,
+                        item=item,
+                        start=start,
+                        count=count,
+                        coordinates=coordinates,
+                        indexes=columns,
+                        fft_size=size,
+                        window_function=window_function,
+                        overlap=overlap,
+                        cancelled=stop.is_set,
+                        progress=report,
+                    )
+                return reduced, _metric_values(
+                    reduced, metrics, self._custom_metrics, stop
+                )
             window = self.source.read_window(
                 name,
                 item=item,
@@ -1788,6 +1919,8 @@ class DatasetViewer(QWidget):
         self._axis_availability(loaded.axis_modes)
         self._metadata_visibility()
         self._update_timeline_regions()
+        if self.timeline.selection == (0, self.timeline.extent):
+            self._install_overview(view)
         self.status.setText(
             f"{escape_text(window.recording)} | "
             + (f"Item {window.item} | " if window.item is not None else "")
