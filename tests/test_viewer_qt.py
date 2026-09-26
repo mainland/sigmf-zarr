@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable, Generator
@@ -319,6 +320,127 @@ def test_collection_only_catalog(app: QApplication, tmp_path: Path) -> None:
         )
     finally:
         widget.close()
+        app.processEvents()
+
+
+def test_metadata_scopes_remain_separate(
+    app: QApplication, viewer: DatasetViewer
+) -> None:
+    """Stored scopes must preserve overridden fields and exclude indexes.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    viewer.index_selection.item(0).setSelected(True)
+    assert viewer.tabs.isTabVisible(viewer.tabs.indexOf(viewer.indexes))
+    wait_for(app, lambda: "BPSK" in viewer.indexes.toPlainText())
+    shared = json.loads(viewer.recording_metadata.toPlainText())
+    item = json.loads(viewer.item_metadata.toPlainText())
+    resolved = json.loads(viewer.metadata.toPlainText())
+    indexes = json.loads(viewer.indexes.toPlainText())
+    assert shared["global"]["test:class"] == "shared"
+    assert item == {"global": {"test:class": "item", "test:keep": True}}
+    assert resolved["global"]["test:class"] == "item"
+    assert "indexes" not in resolved
+    assert indexes["class"]["label"] == "BPSK"
+    assert not viewer.tabs.isTabVisible(viewer.tabs.indexOf(viewer.metadata))
+    viewer.show_resolved.setChecked(True)
+    assert viewer.tabs.isTabVisible(viewer.tabs.indexOf(viewer.metadata))
+    assert not viewer.tabs.isTabVisible(
+        viewer.tabs.indexOf(viewer.channel_metadata)
+    )
+    group = tree_item(viewer.tree, 0, 1)
+    viewer.tree.setCurrentItem(group)
+    wait_for(app, lambda: viewer.status.text() == "Collection: Group A")
+    assert viewer.tabs.currentWidget() is viewer.collection_metadata
+    assert viewer.recording_metadata.toPlainText() == ""
+    assert viewer.item_metadata.toPlainText() == ""
+    assert viewer.indexes.toPlainText() == ""
+    viewer.tree.setCurrentItem(tree_item(group, 0))
+    viewer.tabs.setCurrentWidget(viewer.recording_metadata)
+    wait_for(app, lambda: "Item 0 |" in viewer.status.text())
+    assert viewer.tabs.currentWidget() is viewer.recording_metadata
+
+
+def test_channel_metadata_follows_coordinate(
+    app: QApplication, tmp_path: Path
+) -> None:
+    """Channel attributes must follow the selector without entering item JSON.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary directory.
+    """
+    path = tmp_path / "channels.zarr"
+    store = SigMFZarrStore.create(path)
+    rec = store.recordings.create(
+        "rec",
+        batched=False,
+        sample_dtype="complex64",
+        sample_shape=(2, 8),
+        sample_axes=("channel", "time"),
+        channel_metadata=[{"test:receiver": "A"}, {"test:receiver": "B"}],
+    )
+    rec.set_samples(np.ones((2, 8), dtype=np.complex64))
+    viewer = DatasetViewer(DatasetSource(path))
+    try:
+        wait_for(app, lambda: '"A"' in viewer.channel_metadata.toPlainText())
+        assert viewer.tabs.isTabVisible(
+            viewer.tabs.indexOf(viewer.channel_metadata)
+        )
+        assert not viewer.tabs.isTabVisible(
+            viewer.tabs.indexOf(viewer.item_metadata)
+        )
+        assert "test:receiver" not in viewer.recording_metadata.toPlainText()
+        viewer._coordinates["channel"].setValue(1)
+        assert viewer.channel_metadata.toPlainText() == ""
+        wait_for(app, lambda: '"B"' in viewer.channel_metadata.toPlainText())
+    finally:
+        viewer.close()
+        app.processEvents()
+
+
+def test_index_names_keep_exact_identity(
+    app: QApplication, tmp_path: Path
+) -> None:
+    """Names that Qt would display identically must stay distinct.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary directory.
+    """
+    path = tmp_path / "names.zarr"
+    store = SigMFZarrStore.create(path)
+    rec = store.recordings.create(
+        "rec", batched=True, sample_shape=(2, 16), sample_axes=("iq", "time")
+    )
+    rec.append_samples(np.ones((2, 2, 16), dtype=np.float32))
+    rec.add_index("snr", [10, 11], axis="item", field="test:snr")
+    rec.add_index("other", [-99, -98], axis="item", field="test:other")
+    store.close()
+    indexes = path / "recordings" / "rec" / "indexes"
+    try:
+        (indexes / "other").rename(indexes / os.fsdecode(b"snr\xff"))
+    except UnicodeEncodeError:
+        pytest.skip("The file system does not accept undecodable names")
+    viewer = DatasetViewer(DatasetSource(path))
+    viewer.show()
+    try:
+        wait_for(app, lambda: "Samples [0, 16)" in viewer.status.text())
+        selection = viewer.index_selection
+        assert [selection.item(i).text() for i in range(2)] == [
+            "snr",
+            "snr\\udcff",
+        ]
+        selection.item(1).setSelected(True)
+        assert viewer._selected_indexes() == ["snr\udcff"]
+        # The format forbids lone surrogates in names, so the viewer reports
+        # the name instead of reading the index under another name.
+        wait_for(app, lambda: "lone surrogates" in viewer.status.text())
+        assert "snr: 10" not in viewer.index_text.text()
+    finally:
+        viewer.close()
         app.processEvents()
 
 

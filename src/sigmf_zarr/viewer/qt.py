@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from html import escape
 from threading import Event
@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QKeySequence,
     QShortcut,
     QShowEvent,
+    QStandardItemModel,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -65,7 +66,7 @@ from sigmf_zarr.viewer._display import (
     bounded_json,
 )
 from sigmf_zarr.viewer._tasks import Progress, Tasks
-from sigmf_zarr.viewer.captures import capture_segments, sample_rate
+from sigmf_zarr.viewer.captures import AxisMode, capture_segments, sample_rate
 from sigmf_zarr.viewer.data import (
     DatasetCatalog,
     DatasetSource,
@@ -899,17 +900,29 @@ class DatasetViewer(QWidget):
     window_changed: Signal = Signal(object)
     """Emit SampleWindow or None when the displayed selection changes."""
 
+    overview_changed: Signal = Signal(object)
+    """Emit OverviewWindow or None for explicitly reduced selections."""
+
     metadata: MetadataText
     """Optional resolved item JSON view."""
 
     recording_metadata: MetadataText
     """Stored recording attributes without item overrides."""
 
+    item_metadata: MetadataText
+    """Stored metadata for the selected item."""
+
+    channel_metadata: MetadataText
+    """Stored metadata for the selected explicit channel."""
+
     collection_metadata: MetadataText
     """Selected collection metadata and recording references."""
 
     indexes: MetadataText
     """Selected index values, decoded labels, and array attributes."""
+
+    show_resolved: QCheckBox
+    """Whether to expose the derived item metadata view."""
 
     status: QLabel
     """Current operation or error message."""
@@ -929,11 +942,55 @@ class DatasetViewer(QWidget):
     timeline: RangeSelector
     """Reusable range selector spanning the full selected signal."""
 
+    axis_mode: QComboBox
+    """Sample index, elapsed sample time, or capture timestamp selection."""
+
+    show_captures: QCheckBox
+    """Capture overlay visibility."""
+
+    show_annotations: QCheckBox
+    """Annotation overlay visibility."""
+
+    _plot_options: PlotOptions
+    """Shared options for built-in plots."""
+
+    _default_panels: list[MatplotlibPanel]
+    """Built-in panels supporting display-only redraws."""
+
+    _time_panels: list[MatplotlibPanel]
+    """Panels whose horizontal coordinate represents sample position or
+    time.
+    """
+
+    _regions: tuple[Region, ...]
+    """Source regions for the displayed recording or item."""
+
+    _ordered_regions: tuple[Region, ...]
+    """The same regions in order of their first sample."""
+
+    _navigating_panel: MatplotlibPanel | None
+    """Plot whose viewport is retained while a linked sample read completes."""
+
+    _plot_selecting: bool
+    """Whether the current scrubber change originates in plot navigation."""
+
     timeline_controls: QWidget
     """Timeline, interval labels, and selection and overview actions."""
 
     range_text: QLabel
     """Exact selected and visible sample intervals."""
+
+    _full_view: SampleWindow | OverviewWindow | None
+    """Cached full-signal data for the current item and coordinates."""
+
+    _overview_loading: bool
+    """Whether a full-signal overview is being computed."""
+
+    _spectrogram_panel: SpectrogramPanel | None
+    """Default spectrogram analysis settings, if installed."""
+
+    _frequency_panel: MatplotlibPanel | None
+    """Default spectrum panel sharing the selected FFT window."""
 
     _custom_metrics: bool
     """Whether metrics require consumer-defined raw sample analysis."""
@@ -995,6 +1052,18 @@ class DatasetViewer(QWidget):
     controls_scroll: QScrollArea
     """Recording controls, hidden when no recording is selected."""
 
+    _has_waveform: bool
+    """Whether the displayed sample window contains samples."""
+
+    _showing_overview: bool
+    """Whether visible plots use explicit reduced data."""
+
+    _preferred_panel: QWidget | None
+    """Visualization to restore after a pending sample read completes."""
+
+    _changing_tabs: bool
+    """Suppress tab preference changes during automatic visibility updates."""
+
     _coordinates: dict[str, QSpinBox]
     """Explicit selectors for additional sample axes."""
 
@@ -1024,9 +1093,23 @@ class DatasetViewer(QWidget):
         self._info = None
         self._positions = range(0)
         self._panels = []
+        self._has_waveform = False
+        self._showing_overview = False
+        self._preferred_panel = None
+        self._changing_tabs = False
         self._coordinates = {}
         self._updating = False
         self._item = None
+        self._full_view = None
+        self._plot_options = PlotOptions()
+        self._default_panels = []
+        self._time_panels = []
+        self._navigating_panel = None
+        self._plot_selecting = False
+        self._regions = self._ordered_regions = ()
+        self._overview_loading = False
+        self._spectrogram_panel = None
+        self._frequency_panel = None
         self._custom_metrics = metrics is not None
         self._metrics = (
             dict(metrics)
@@ -1043,10 +1126,22 @@ class DatasetViewer(QWidget):
         self._window_timer.setSingleShot(True)
         self._window_timer.setInterval(100)
         self._window_timer.timeout.connect(self._load_window)
-        self.collection_metadata = MetadataText()
-        self.recording_metadata = MetadataText()
-        self.tabs.addTab(self.recording_metadata, "Recording metadata")
-        self.tabs.addTab(self.collection_metadata, "Collection metadata")
+        for attribute, title in (
+            ("recording_metadata", "Recording metadata"),
+            ("item_metadata", "Item metadata"),
+            ("indexes", "Indexes"),
+            ("channel_metadata", "Channel metadata"),
+            ("metadata", "Resolved item metadata"),
+            ("collection_metadata", "Collection metadata"),
+        ):
+            editor = MetadataText()
+            setattr(self, attribute, editor)
+            self.tabs.addTab(editor, title)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.tabs.tabBar().tabBarClicked.connect(self._tab_changed)
+        self.show_resolved.toggled.connect(self._metadata_visibility)
+        self._set_waveform_visible(False)
+        self._metadata_visibility()
         self._tasks.submit(
             "catalog",
             lambda stop, report: source.catalog(),
@@ -1078,6 +1173,8 @@ class DatasetViewer(QWidget):
         )
         self.index_selection.itemSelectionChanged.connect(self._request_window)
         form.addRow("Displayed indexes", self.index_selection)
+        self.show_resolved = QCheckBox("Show resolved item metadata")
+        form.addRow(self.show_resolved)
         self.axis_form = QFormLayout()
         form.addRow(self.axis_form)
         scroll = self.controls_scroll = QScrollArea()
@@ -1107,6 +1204,30 @@ class DatasetViewer(QWidget):
             lambda start, stop: self._update_range_text()
         )
         timeline_layout.addWidget(self.timeline)
+        overlay_row = QHBoxLayout()
+        self.axis_mode = QComboBox()
+        for label, mode in (
+            ("Sample index", "samples"),
+            ("Elapsed sample time", "elapsed"),
+            ("Capture timestamp (UTC)", "timestamp"),
+        ):
+            self.axis_mode.addItem(label, mode)
+        self.show_captures = QCheckBox("Captures")
+        self.show_annotations = QCheckBox("Annotations")
+        self.show_captures.setChecked(True)
+        self.show_annotations.setChecked(True)
+        overlay_row.addWidget(QLabel("Plot axis"))
+        for widget in (
+            self.axis_mode,
+            self.show_captures,
+            self.show_annotations,
+        ):
+            overlay_row.addWidget(widget)
+        overlay_row.addStretch()
+        timeline_layout.addLayout(overlay_row)
+        self.axis_mode.currentIndexChanged.connect(self._presentation_changed)
+        self.show_captures.toggled.connect(self._presentation_changed)
+        self.show_annotations.toggled.connect(self._presentation_changed)
         range_row = QHBoxLayout()
         self.range_text = QLabel()
         self.range_text.setTextFormat(Qt.TextFormat.PlainText)
@@ -1122,6 +1243,7 @@ class DatasetViewer(QWidget):
         range_row.addWidget(zoom)
         timeline_layout.addLayout(range_row)
         body_layout.addWidget(self.timeline_controls)
+        self.timeline_controls.hide()
         splitter.addWidget(body)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([300, 900])
@@ -1187,8 +1309,13 @@ class DatasetViewer(QWidget):
             overview_update: Optional callback for explicitly reduced data.
                 Without it, this panel is hidden for large selections.
         """
-        self.tabs.addTab(widget, title)
+        index = self.tabs.addTab(widget, title)
         self._panels.append((widget, update, overview_update))
+        self.tabs.setTabVisible(
+            index,
+            self._has_waveform
+            and (not self._showing_overview or overview_update is not None),
+        )
 
     def _catalog_ready(self, result: object) -> None:
         """Populate collection membership and the complete recording branch.
@@ -1302,8 +1429,10 @@ class DatasetViewer(QWidget):
 
     def _show_recording(self) -> None:
         """Select the first visualization, keeping the item and filters."""
-        panel = self._panels[0][0] if self._panels else self.recording_metadata
-        self.tabs.setCurrentWidget(panel)
+        self._preferred_panel = self._panels[0][0] if self._panels else None
+        if self._has_waveform and self._preferred_panel is not None:
+            self.tabs.setCurrentWidget(self._preferred_panel)
+        self._navigation_visibility()
 
     def _reset_recording(self) -> None:
         """Cancel old work and clear recording-specific navigation controls."""
@@ -1317,6 +1446,8 @@ class DatasetViewer(QWidget):
         ):
             self._tasks.cancel(key)
         self._info = None
+        self._full_view = None
+        self._preferred_panel = None
         self.recording_metadata.clear()
         self.collection_metadata.clear()
         self.recording_controls.setEnabled(False)
@@ -1337,6 +1468,7 @@ class DatasetViewer(QWidget):
             self.axis_form.removeRow(0)
         self._updating = False
         self._clear_window()
+        self._metadata_visibility()
 
     def _collection_ready(self, name: str, result: object) -> None:
         """Show collection metadata without opening its referenced recordings.
@@ -1346,6 +1478,7 @@ class DatasetViewer(QWidget):
             result: Formatted collection metadata and recording references.
         """
         self.collection_metadata.set_text(cast(str, result))
+        self._metadata_visibility(collection=True)
         self.tabs.setCurrentWidget(self.collection_metadata)
         self.status.setText(f"Collection: {escape_text(name)}")
 
@@ -1359,6 +1492,7 @@ class DatasetViewer(QWidget):
         info, text = cast(tuple[RecordingInfo, str], result)
         self._info = info
         self.recording_metadata.set_text(text)
+        self._metadata_visibility()
         self.recording_controls.setEnabled(True)
         self._updating = True
         self.index_selection.clear()
@@ -1424,6 +1558,7 @@ class DatasetViewer(QWidget):
             return
         position = self.item_slider.value()
         count = len(self._positions)
+        self._navigation_visibility()
         self.previous_item.setEnabled(count > 0 and position > 0)
         self.next_item.setEnabled(
             count > 0 and position < self.item_slider.maximum()
@@ -1432,6 +1567,7 @@ class DatasetViewer(QWidget):
             self._item = None
             self._tasks.cancel("overview")
             self._tasks.cancel("timeline")
+            self._full_view = None
             self.timeline.set_extent(0)
             self.selection_text.setText("0 matching items")
             self.status.setText("No matching items")
@@ -1458,7 +1594,7 @@ class DatasetViewer(QWidget):
             stop: Exclusive source sample position.
         """
         self._update_range_text()
-        self._request_window()
+        self._request_window(clear_display=not self._plot_selecting)
 
     def _update_range_text(self) -> None:
         """Display both source intervals using exclusive stop coordinates."""
@@ -1469,19 +1605,65 @@ class DatasetViewer(QWidget):
             f"Overview [{lo:,}, {hi:,}) | {hi - lo:,} samples"
         )
 
+    def _presentation_changed(self) -> None:
+        """Redraw overlays and coordinate axes without reading samples."""
+        self._plot_options.axis_mode = cast(
+            AxisMode, self.axis_mode.currentData()
+        )
+        self._plot_options.captures = self.show_captures.isChecked()
+        self._plot_options.annotations = self.show_annotations.isChecked()
+        self._update_timeline_regions()
+        # Pinned layouts from the last delivery supply the regions.
+        with shared_layouts():
+            for panel in self._default_panels:
+                panel.redraw()
+
+    def _axis_availability(self, available: tuple[bool, bool, bool]) -> None:
+        """Offer time modes only when the needed metadata is available.
+
+        Args:
+            available: Whether each axis mode, in menu order, applies.
+        """
+        model = cast(QStandardItemModel, self.axis_mode.model())
+        for index, enabled in enumerate(available):
+            model.item(index).setEnabled(enabled)
+        if not available[self.axis_mode.currentIndex()]:
+            self.axis_mode.blockSignals(True)
+            self.axis_mode.setCurrentIndex(0)
+            self.axis_mode.blockSignals(False)
+            self._plot_options.axis_mode = "samples"
+
+    def _update_timeline_regions(self) -> None:
+        """Filter overview bands independently of acquisition processing."""
+        # Ordered regions spare the timeline a sort on the GUI thread.
+        self.timeline.set_regions(
+            tuple(
+                region
+                for region in self._ordered_regions
+                if (
+                    self._plot_options.captures
+                    if region.kind == "capture"
+                    else self._plot_options.annotations
+                )
+            )
+        )
+
     def _reset_timeline(self) -> None:
         """Select the whole signal and build its overview in a worker."""
         if self._updating or self._info is None or self._item is None:
             return
         self._tasks.cancel("overview")
         self._tasks.cancel("timeline")
+        self._overview_loading = False
         self._tasks.cancel("window")
+        self._full_view = None
         self._updating = True
         length = self._info.shape[self._info.axes.index("time")]
         self.timeline.set_extent(length)
         self.timeline.set_range(0, min(65536, length))
         self._update_range_text()
         self._updating = False
+        self._navigation_visibility()
         if not length:
             self._clear_display()
             self.status.setText("No samples")
@@ -1601,6 +1783,11 @@ class DatasetViewer(QWidget):
         view, metrics, count = loaded.view, loaded.metrics, loaded.count
         reduced = isinstance(view, OverviewWindow)
         window = view.context if isinstance(view, OverviewWindow) else view
+        self._regions = loaded.regions
+        self._ordered_regions = loaded.ordered
+        self._axis_availability(loaded.axis_modes)
+        self._metadata_visibility()
+        self._update_timeline_regions()
         self.status.setText(
             f"{escape_text(window.recording)} | "
             + (f"Item {window.item} | " if window.item is not None else "")
@@ -1616,19 +1803,151 @@ class DatasetViewer(QWidget):
                 for key, value in metrics.items()
             )
         )
-        for _, update, _ in self._panels:
+        # Hidden tabs lay out their text when shown.
+        for attribute, text in loaded.texts.items():
+            cast(MetadataText, getattr(self, attribute)).set_text(text)
+        # Use the latest initiating view for both time panels. Each panel keeps
+        # its own vertical limits and Home view while sharing the time range.
+        horizontal = (
+            self._navigating_panel.figure.axes[0].get_xlim()
+            if self._navigating_panel is not None
+            and self._navigating_panel.figure.axes
+            else None
+        )
+        for widget, update, overview_update in self._panels:
             try:
-                update(window)
+                with (
+                    widget.preserve_view(keep_home=True, horizontal=horizontal)
+                    if horizontal is not None and widget in self._time_panels
+                    else nullcontext()
+                ):
+                    if isinstance(view, OverviewWindow):
+                        if overview_update is not None:
+                            overview_update(view)
+                    else:
+                        update(window)
             except Exception as exc:
                 self._error(
                     f"Visualization error: {str(exc) or type(exc).__name__}"
                 )
-        self.window_changed.emit(window)
+        self._navigating_panel = None
+        self._set_waveform_visible(count > 0, overview=reduced)
+        self.window_changed.emit(None if reduced else window)
+        self.overview_changed.emit(view if reduced else None)
+
+    def _metadata_visibility(
+        self, checked: bool = False, *, collection: bool = False
+    ) -> None:
+        """Expose metadata scopes applicable to the selected recording.
+
+        Args:
+            checked: Qt checkbox signal value. The checkbox stores the state.
+            collection: Whether a collection is selected.
+        """
+        info = self._info
+        self._changing_tabs = True
+        self.tabs.setVisible(info is not None or collection)
+        for editor, visible in (
+            (self.recording_metadata, info is not None),
+            (self.item_metadata, info is not None and info.batched),
+            (self.indexes, info is not None and bool(info.indexes)),
+            (
+                self.channel_metadata,
+                info is not None and "channel" in info.axes,
+            ),
+            (
+                self.metadata,
+                info is not None
+                and info.batched
+                and self.show_resolved.isChecked(),
+            ),
+            (self.collection_metadata, collection),
+        ):
+            self.tabs.setTabVisible(self.tabs.indexOf(editor), visible)
+        self._changing_tabs = False
+        self._navigation_visibility()
+
+    def _navigation_visibility(self) -> None:
+        """Show recording controls and item navigation in their own scope."""
+        self.controls_scroll.setVisible(self._info is not None)
+        self.timeline_controls.setVisible(
+            self._info is not None
+            and bool(len(self._positions))
+            and self.timeline.extent > 0
+            and (
+                any(
+                    self.tabs.currentWidget() is panel
+                    for panel, _, _ in self._panels
+                )
+                if self._has_waveform
+                else self._preferred_panel is not None
+            )
+        )
+        self.item_navigation.setVisible(
+            self._info is not None
+            and self._info.batched
+            and bool(len(self._positions))
+        )
+
+    def _tab_changed(self, index: int) -> None:
+        """Remember explicit tab changes while a sample read is pending.
+
+        Args:
+            index: Selected tab index.
+        """
+        if not self._changing_tabs:
+            widget = self.tabs.widget(index)
+            self._preferred_panel = (
+                widget
+                if any(widget is panel for panel, _, _ in self._panels)
+                else None
+            )
+            self._navigation_visibility()
+
+    def _set_waveform_visible(
+        self, visible: bool, *, overview: bool = False
+    ) -> None:
+        """Show visualization tabs only when a waveform is available.
+
+        Args:
+            visible: Whether the current window contains samples.
+            overview: Whether the current selection uses reduced data.
+        """
+        self._has_waveform = visible
+        self._showing_overview = overview
+        self._changing_tabs = True
+        for widget, _, overview_update in self._panels:
+            self.tabs.setTabVisible(
+                self.tabs.indexOf(widget),
+                visible and (not overview or overview_update is not None),
+            )
+        if (
+            visible
+            and self._preferred_panel is not None
+            and self.tabs.isTabVisible(
+                self.tabs.indexOf(self._preferred_panel)
+            )
+        ):
+            self.tabs.setCurrentWidget(self._preferred_panel)
+        self._changing_tabs = False
+        self.metric_text.setVisible(visible)
+        self.index_text.setVisible(visible)
+        self._navigation_visibility()
 
     def _clear_display(self) -> None:
-        """Clear sample-dependent status and custom panels."""
+        """Clear displays so a pending selection never shows another item."""
+        self._set_waveform_visible(False)
+        self._navigating_panel = None
+        self._regions = self._ordered_regions = ()
+        pin_layouts(None)
+        self._metadata_visibility()
+        self.timeline.set_regions(())
         self.metric_text.clear()
         self.index_text.clear()
+        self.metadata.clear()
+        self.item_metadata.clear()
+        self.channel_metadata.clear()
+        self.indexes.clear()
         for _, update, _ in self._panels:
             try:
                 update(None)
@@ -1637,6 +1956,7 @@ class DatasetViewer(QWidget):
                     f"Visualization error: {str(exc) or type(exc).__name__}"
                 )
         self.window_changed.emit(None)
+        self.overview_changed.emit(None)
 
     def _clear_window(self) -> None:
         """Clear the selected item and all dependent displays."""
@@ -1664,6 +1984,7 @@ class DatasetViewer(QWidget):
         Args:
             message: Error description.
         """
+        self._overview_loading = False
         self.status.setText("Error: " + escape_text(message))
 
     def closeEvent(self, event: QCloseEvent) -> None:
