@@ -560,6 +560,16 @@ recording.add_index(
 Index length must match the selected runtime axis. For example, an `item`
 index on a batched recording with `16` items must have length `16`.
 
+String index values are stored as variable-length UTF-8 text. Every value of a
+NumPy object array must be a `str`. `add_index()` raises `ValueError` for other
+objects, including `None`, rather than storing their `str()` text. Encode JSON
+values as strings with `json.dumps()` before storing them.
+
+For consumers that need raw IDs with checked lookup metadata,
+`sigmf_zarr.indexes.validate_categorical_values(values, labels=labels)` validates
+the supplied vector and returns a detached JSON lookup table. It does not read
+storage or impose domain rules such as unique string labels.
+
 ## Resolved signal access
 
 `recording.signal()` resolves an unbatched recording.
