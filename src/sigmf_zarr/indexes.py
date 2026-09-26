@@ -9,8 +9,32 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
+from sigmf_zarr._dtype import is_integer_scalar
 from sigmf_zarr.json import JSONValue, json_value
 from sigmf_zarr.readonly import ReadOnlyArray
+
+_IDENTITY_DTYPE_KINDS = frozenset("iuUOT")
+"""NumPy array kinds that can hold scalar integer or string identities."""
+
+
+def _scalar_identity(value: object, *, label: str) -> int | str:
+    """Normalize one scalar identity without conflating integers and strings.
+
+    Args:
+        value: A value from JSON metadata or a NumPy array.
+        label: Name of the identities for the caller's error message.
+
+    Returns:
+        Python integer or nonempty string.
+
+    Raises:
+        ValueError: If the value is outside the identity domain.
+    """
+    if is_integer_scalar(value):
+        return int(value)
+    if isinstance(value, str) and value:
+        return value
+    raise ValueError(f"{label} must be integers or nonempty strings")
 
 
 def validate_categorical_values(
