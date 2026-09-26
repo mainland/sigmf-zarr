@@ -5,11 +5,15 @@ from __future__ import annotations
 import pickle
 import struct
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 import sigmf_zarr.radioml2016 as radioml2016
+from sigmf_zarr.json import json_object, json_object_list
+from sigmf_zarr.store import SigMFRecording
 
 _SHARED_ARRAY = (
     b"cnumpy.core.multiarray\n_reconstruct\ncnumpy\nndarray\n"
@@ -169,6 +173,92 @@ def test_pickle_loader_rejects_unhashable_encoding(tmp_path: Path) -> None:
     assert len(payload) == 37
     with pytest.raises(ValueError, match=r"_codecs\.encode arguments"):
         _load(tmp_path, payload)
+
+
+def test_import_radioml2016_rejects_boolean_snr(tmp_path: Path) -> None:
+    """A Boolean SNR must not reach the provenance metadata.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    store_path = tmp_path / "store.zarr"
+    with pytest.raises(TypeError, match="snr_db: int"):
+        radioml2016.import_radioml2016_dataset(
+            store_path, {("BPSK", True): _ARRAY}
+        )
+    assert not store_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("dataset", "message"),
+    [
+        ({("A" * 257, 0): _ARRAY}, "at most 256 characters"),
+        (
+            {("BPSK", snr): _ARRAY for snr in range((1 << 12) + 1)},
+            "at most 4096 batches",
+        ),
+    ],
+)
+def test_import_radioml2016_bounds_labels_and_batches(
+    tmp_path: Path,
+    dataset: dict[tuple[str, int], npt.NDArray[Any]],
+    message: str,
+) -> None:
+    """Labels and batches, each copied into provenance, must be bounded.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        dataset: Mapping that exceeds a limit.
+        message: Expected error text.
+    """
+    store_path = tmp_path / "store.zarr"
+    with pytest.raises(ValueError, match=message):
+        radioml2016.import_radioml2016_dataset(store_path, dataset)
+    assert not store_path.exists()
+
+
+def test_import_radioml2016_coalesces_small_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One-item batches must share appends of `batch_size` items.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest patch fixture.
+    """
+    dataset = {
+        ("BPSK", snr): np.full((1, 2, 4), snr, dtype=np.float64)
+        for snr in range(10)
+    }
+    appends: list[int] = []
+    original_append = SigMFRecording.append_samples
+
+    def append(recording: SigMFRecording, samples: npt.ArrayLike) -> None:
+        """Record the item count before performing the real append.
+
+        Args:
+            recording: Destination recording.
+            samples: Items passed by the importer.
+        """
+        appends.append(len(np.asarray(samples)))
+        original_append(recording, samples)
+
+    monkeypatch.setattr(SigMFRecording, "append_samples", append)
+    store = radioml2016.import_radioml2016_dataset(
+        tmp_path / "store.zarr", dataset, batch_size=4
+    )
+    assert appends == [4, 4, 2]
+    recording = store.recordings["radioml2016"]
+    expected, _, snr, _ = radioml2016.flatten_radioml2016_dataset(dataset)
+    np.testing.assert_array_equal(recording.samples[:], expected)
+    np.testing.assert_array_equal(recording.index("snr_db")[:], snr)
+    provenance = json_object(
+        recording.global_metadata["sigmf-zarr-provenance:import"],
+        name="provenance",
+    )
+    sources = json_object_list(provenance["sources"], name="sources")
+    assert [source["target_start"] for source in sources] == list(range(10))
+    assert store.verify_integrity()
 
 
 def test_pickle_loader_bounds_repeated_label_text(tmp_path: Path) -> None:

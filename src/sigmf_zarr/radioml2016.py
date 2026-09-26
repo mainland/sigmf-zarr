@@ -17,6 +17,18 @@ from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
+from zarr.core.array import CompressorLike, ShardsLike
+
+from sigmf_zarr._import_target import (
+    open_import_store,
+    remove_new_store_on_failure,
+)
+from sigmf_zarr.integrity import calculate_array_sha512
+from sigmf_zarr.json import JSONObject
+from sigmf_zarr.provenance import import_metadata
+from sigmf_zarr.sample_storage import _resolve_import_layout
+from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
+from sigmf_zarr.store._transaction import recording_import_transaction
 
 RadioML2016Key = tuple[str, int]
 """RadioML 2016 mapping key of `(modulation_class, snr_db)`."""
@@ -67,6 +79,13 @@ _MEMO_RANGE = range(1 << 32)
 _MAX_ENTRIES = 1 << 16
 """Maximum number of entries in a pickled dictionary."""
 
+_MAX_BATCHES = 1 << 12
+"""Maximum number of batches that an import accepts.
+
+Each batch adds a provenance source of about 400 bytes, and every append
+rereads the recording metadata. The released RadioML 2016 and RML22 files
+have at most 231 batches.
+"""
 
 _MAX_LABEL_LENGTH = 256
 """Maximum length of a modulation label in characters."""
@@ -1188,11 +1207,241 @@ def flatten_radioml2016_dataset(
     )
 
 
+def _radioml2016_layout(
+    dataset: RadioML2016Dict,
+) -> tuple[tuple[int, ...], int, list[str]]:
+    """Validate shapes and labels before creating destination storage.
+
+    Args:
+        dataset: Validated RadioML mapping.
+
+    Returns:
+        Per-item shape, total item count, and sorted modulation names.
+
+    Raises:
+        ValueError: If the mapping has more than 4,096 batches, a batch has no
+            items, or sample shapes or labels cannot be represented.
+    """
+    # Each batch adds a provenance source that copies its modulation label,
+    # and a small file can declare many one-item batches.
+    if len(dataset) > _MAX_BATCHES:
+        raise ValueError(
+            f"RadioML mappings may hold at most {_MAX_BATCHES} batches, "
+            f"got {len(dataset)}"
+        )
+    sample_shape = tuple(next(iter(dataset.values())).shape[1:])
+    if any(size <= 0 for size in sample_shape):
+        raise ValueError("RadioML sample dimensions must be positive")
+    if any(batch.shape[1:] != sample_shape for batch in dataset.values()):
+        raise ValueError("RadioML batches must have the same sample shape")
+    # An empty batch costs no file data but adds a hashed provenance source,
+    # so many empty batches would let a small file expand the import.
+    for key, batch in dataset.items():
+        if not batch.shape[0]:
+            raise ValueError(
+                f"RadioML batch {key!r} must contain at least one item"
+            )
+    item_count = sum(int(batch.shape[0]) for batch in dataset.values())
+    mod_classes = sorted({mod_class for mod_class, _ in dataset})
+    if len(mod_classes) > np.iinfo(np.int16).max + 1:
+        raise ValueError("RadioML modulation IDs must fit in int16")
+    if any(len(label) > _MAX_LABEL_LENGTH for label in mod_classes):
+        raise ValueError(
+            "RadioML modulation labels must have at most "
+            f"{_MAX_LABEL_LENGTH} characters"
+        )
+    for _, snr_value in dataset:
+        if snr_value not in _SNR_RANGE:
+            raise ValueError("RadioML SNR labels must fit in int16")
+    return sample_shape, item_count, mod_classes
+
+
+@remove_new_store_on_failure
+def import_radioml2016_dataset(
+    store_path: str | PathLike[str],
+    dataset: RadioML2016Dict | object,
+    *,
+    source_dataset: str | None = None,
+    dataset_version: str = "2016",
+    recording_name: str = "radioml2016",
+    overwrite_store: bool = False,
+    overwrite_recording: bool = False,
+    batch_size: int = 4096,
+    global_metadata: JSONObject | None = None,
+    iq_chunks: tuple[int, int, int] | None = None,
+    sample_shards: ShardsLike | None = None,
+    sample_compressor: CompressorLike = "auto",
+    zarr_format: ZarrFormat | None = None,
+) -> SigMFZarrStore:
+    """Import a pickle mapping in the RadioML 2016 format.
+
+    This operation raises `TypeError` if the object is not a supported pickle
+    mapping.
+
+    Args:
+        store_path: Target SigMF-Zarr store.
+        dataset: RadioML 2016 mapping or candidate object.
+        source_dataset: Optional source dataset name for metadata.
+        dataset_version: Dataset generation recorded in source metadata.
+            Defaults to "2016".
+        recording_name: Recording name to create.
+        overwrite_store: Whether to replace an existing SigMF-Zarr store at
+            `store_path`. The target must be absent, an empty directory, or a
+            SigMF-Zarr store.
+        overwrite_recording: Whether to replace an existing recording.
+        batch_size: Maximum number of sample items copied per write.
+            Consecutive source batches share a write when they fit.
+        global_metadata: Optional SigMF global metadata to merge.
+        iq_chunks: Optional IQ sample chunks.
+        sample_shards: Optional IQ sample shards.
+        sample_compressor: Optional IQ sample compressor.
+        zarr_format: Optional physical Zarr format requirement. Existing stores
+            are auto-detected when omitted. New stores default to Zarr format
+            3.
+
+    Returns:
+        Updated SigMF-Zarr store.
+
+    Raises:
+        ValueError: If shapes, labels, or the batch size are invalid, or sample
+            sharding is requested for Zarr format 2.
+    """
+    if zarr_format == 2 and sample_shards is not None:
+        raise ValueError(
+            "Sample sharding requires Zarr format 3. Omit sample_shards or "
+            "create a Zarr format 3 store"
+        )
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    dataset = as_radioml2016_dict(dataset)
+    sample_shape, item_count, mod_classes = _radioml2016_layout(dataset)
+    mod_class_to_id = {
+        mod_class: index for index, mod_class in enumerate(mod_classes)
+    }
+    mod_class_id = np.empty(item_count, dtype=np.int16)
+    snr_db = np.empty(item_count, dtype=np.int16)
+    metadata = dict(global_metadata or {})
+    if metadata.get("core:datatype", "cf32_le") != "cf32_le":
+        raise ValueError("RadioML 2016 output requires core:datatype cf32_le")
+    metadata["core:datatype"] = "cf32_le"
+    metadata["radioml:source_dataset"] = source_dataset
+    metadata["radioml:dataset_version"] = dataset_version
+
+    sources: list[JSONObject] = []
+    offset = 0
+    for (modulation, snr), values in sorted(dataset.items()):
+        sources.append(
+            {
+                "kind": "logical-array",
+                "role": "samples-and-labels",
+                "sha512": calculate_array_sha512(values),
+                "modulation": modulation,
+                "snr_db": snr,
+                "items": int(values.shape[0]),
+                "target_start": offset,
+            }
+        )
+        offset += int(values.shape[0])
+    metadata = import_metadata(
+        metadata,
+        sources=sources,
+        operation="import_radioml2016_dataset",
+        source_namespace="radioml",
+        parameters={
+            "order": "sorted-modulation-snr-then-source-row",
+            "modulation_classes": list(mod_classes),
+            "sample_conversion": "float32",
+            "sample_axes": ["iq", "time"],
+        },
+    )
+
+    store, (resolved_chunks, resolved_shards) = open_import_store(
+        store_path,
+        overwrite_store=overwrite_store,
+        zarr_format=zarr_format,
+        sources=(),
+        resolve_storage=lambda fmt: _resolve_import_layout(
+            np.float32,
+            sample_shape,
+            ("iq", "time"),
+            iq_chunks,
+            sample_shards,
+            fmt,
+        ),
+    )
+    if recording_name in store.recordings and not overwrite_recording:
+        raise ValueError(
+            f"Recording {recording_name!r} already exists. Pass "
+            "overwrite_recording=True to replace it"
+        )
+    with recording_import_transaction(
+        store, recording_name, overwrite=overwrite_recording
+    ):
+        recording = store.recordings.create(
+            recording_name,
+            batched=True,
+            sample_dtype=np.float32,
+            sample_shape=sample_shape,
+            sample_axes=("iq", "time"),
+            global_metadata=metadata,
+            sample_chunks=resolved_chunks,
+            sample_shards=resolved_shards,
+            sample_compressor=sample_compressor,
+            overwrite=overwrite_recording,
+        )
+        # Walk the mapping in the same sorted order used to assign class IDs.
+        # offset tracks items across source batches so both indexes stay
+        # aligned without concatenating another full sample tensor. Each append
+        # rewrites recording metadata, so small source batches are coalesced
+        # into appends of batch_size items.
+        offset = 0
+        pending: list[npt.NDArray[np.float32]] = []
+        pending_count = 0
+        for mod_class, snr_value in sorted(dataset):
+            batch = dataset[(mod_class, snr_value)]
+            count = int(batch.shape[0])
+            mod_class_id[offset : offset + count] = mod_class_to_id[mod_class]
+            snr_db[offset : offset + count] = snr_value
+            start = 0
+            while start < count:
+                stop = min(count, start + batch_size - pending_count)
+                pending.append(np.asarray(batch[start:stop], dtype=np.float32))
+                pending_count += stop - start
+                start = stop
+                if pending_count == batch_size:
+                    recording.append_samples(np.concatenate(pending))
+                    pending = []
+                    pending_count = 0
+            offset += count
+        if pending:
+            recording.append_samples(np.concatenate(pending))
+        recording.add_index(
+            "mod_class_id",
+            mod_class_id,
+            axis="item",
+            field="radioml:mod_class",
+            labels=list(mod_classes),
+            overwrite=overwrite_recording,
+        )
+        recording.add_index(
+            "snr_db",
+            snr_db,
+            axis="item",
+            field="radioml:snr",
+            unit="dB",
+            overwrite=overwrite_recording,
+        )
+        recording.update_integrity()
+        store._update_metadata_integrity_when_complete()
+    return store
+
+
 __all__ = [
     "RadioML2016Dict",
     "RadioML2016Key",
     "RadioML2016Value",
     "as_radioml2016_dict",
     "flatten_radioml2016_dataset",
+    "import_radioml2016_dataset",
     "load_radioml2016_pickle",
 ]

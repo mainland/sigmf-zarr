@@ -13,6 +13,8 @@ import numpy.typing as npt
 import pytest
 
 import sigmf_zarr.radioml2016 as radioml2016
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
+from sigmf_zarr.store._common import ZarrFormat
 
 
 def test_flatten_radioml_dataset_returns_aligned_arrays() -> None:
@@ -42,6 +44,136 @@ def test_flatten_radioml_dataset_returns_aligned_arrays() -> None:
         snr_db,
         np.array([10, 10, 0], dtype=np.int16),
     )
+
+
+def test_import_radioml_dataset_writes_store(tmp_path: Path) -> None:
+    """Import should write samples, labels, storage options, and hashes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    dataset = {
+        ("BPSK", 0): np.array(
+            [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]],
+            dtype=np.float32,
+        ),
+    }
+    store = radioml2016.import_radioml2016_dataset(
+        tmp_path / "store.zarr",
+        dataset,
+        source_dataset="RML2016.10a",
+        recording_name="demo",
+        overwrite_store=True,
+        overwrite_recording=True,
+        sample_shards=(32, 2, 3),
+        zarr_format=3,
+    )
+
+    recording = store.recordings["demo"]
+    assert store.zarr_format == 3
+    assert recording.batched is True
+    assert recording.sample_shape == (2, 3)
+    assert recording.sample_axes == ("iq", "time")
+    assert recording.samples.shards == (32, 2, 3)
+    np.testing.assert_array_equal(recording.samples[:], dataset[("BPSK", 0)])
+    np.testing.assert_array_equal(recording.index("mod_class_id")[:], [0])
+    assert recording.index("mod_class_id").attrs["labels"] == ["BPSK"]
+    np.testing.assert_array_equal(recording.index("snr_db")[:], [0])
+    assert store.verify_integrity()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_radioml2016_streams_sorted_bounded_batches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zarr_format: ZarrFormat,
+) -> None:
+    """Keep conversion writes bounded while preserving sample-label order.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest patch fixture.
+        zarr_format: Physical Zarr format to exercise.
+    """
+    dataset = {
+        ("QPSK", -2): np.arange(20, dtype=np.float64).reshape(5, 2, 2),
+        ("BPSK", 10): np.arange(12, dtype=np.float64).reshape(3, 2, 2),
+    }
+    batches: list[int] = []
+    original_append = SigMFRecording.append_samples
+
+    def append(recording: SigMFRecording, samples: npt.ArrayLike) -> None:
+        """Record the batch size before performing the real append.
+
+        Args:
+            recording: Destination recording.
+            samples: Batch passed by the importer.
+        """
+        batches.append(len(np.asarray(samples)))
+        original_append(recording, samples)
+
+    monkeypatch.setattr(SigMFRecording, "append_samples", append)
+    store = radioml2016.import_radioml2016_dataset(
+        tmp_path / "store.zarr",
+        dataset,
+        batch_size=2,
+        zarr_format=zarr_format,
+    )
+    recording = store.recordings["radioml2016"]
+    # The 3-item BPSK batch and the 5-item QPSK batch share an append.
+    assert batches == [2, 2, 2, 2]
+    expected, labels, snr, classes = radioml2016.flatten_radioml2016_dataset(
+        dataset
+    )
+    np.testing.assert_array_equal(recording.samples[:], expected)
+    np.testing.assert_array_equal(recording.index("mod_class_id")[:], labels)
+    np.testing.assert_array_equal(recording.index("snr_db")[:], snr)
+    assert recording.index("mod_class_id").attrs["labels"] == classes
+    assert store.verify_integrity()
+
+
+def test_radioml2016_failed_overwrite_restores_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restore the original recording when a replacement import fails.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    values = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+    store = radioml2016.import_radioml2016_dataset(
+        store_path, {("BPSK", 0): values}
+    )
+    original_hash = store.metadata_sha512
+
+    def fail_index(*args: Any, **kwargs: Any) -> None:
+        """Fail after the replacement samples have been written.
+
+        Args:
+            *args: Index arguments.
+            **kwargs: Index options.
+
+        Raises:
+            OSError: Always.
+        """
+        raise OSError("injected index failure")
+
+    monkeypatch.setattr(SigMFRecording, "add_index", fail_index)
+    with pytest.raises(OSError, match="injected index failure"):
+        radioml2016.import_radioml2016_dataset(
+            store_path,
+            {("BPSK", 0): np.zeros((3, 2, 2), dtype=np.float32)},
+            overwrite_recording=True,
+        )
+    monkeypatch.undo()
+    reopened = SigMFZarrStore.open(store_path)
+    np.testing.assert_array_equal(
+        reopened.recordings["radioml2016"].samples[:], values
+    )
+    assert reopened.metadata_sha512 == original_hash
+    assert reopened.verify_integrity()
 
 
 def test_pickle_loader_accepts_legacy_numpy_module_names(
@@ -446,3 +578,21 @@ def test_radioml2016_mapping_rejects_hidden_object_dtypes(
         radioml2016.as_radioml2016_dict({("BPSK", 0): values})
     values.crafted = SimpleNamespace(**plain)
     assert radioml2016.as_radioml2016_dict({("BPSK", 0): values})
+
+
+def test_import_radioml2016_rejects_empty_batches_before_writing(
+    tmp_path: Path,
+) -> None:
+    """An empty batch must fail before the destination is created.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    dataset = {
+        ("BPSK", 0): np.ones((1, 2, 4), dtype=np.float32),
+        ("BPSK", 2): np.ones((0, 2, 4), dtype=np.float32),
+    }
+    with pytest.raises(ValueError, match=r"\('BPSK', 2\).*one item"):
+        radioml2016.import_radioml2016_dataset(store_path, dataset)
+    assert not store_path.exists()
