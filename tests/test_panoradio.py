@@ -10,6 +10,9 @@ import pytest
 
 import sigmf_zarr._import_limits as import_limits
 from sigmf_zarr import import_panoradio_dataset
+from sigmf_zarr.cli import ImportCommand
+from sigmf_zarr.cli.import_panoradio import ImportPanoradioCommand
+from sigmf_zarr.cli.sigmf import SigMFCommand
 from sigmf_zarr.json import JSONObject, json_object, json_object_list
 from sigmf_zarr.panoradio import _load_panoradio_samples
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
@@ -611,3 +614,99 @@ def test_panoradio_rejects_nonpositive_batch_size(
         )
 
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_panoradio_cli_imports_dataset(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+) -> None:
+    """Import samples through the nested command and shared options.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        zarr_format: Physical Zarr format to exercise.
+    """
+    source, tags, samples = _write_source(tmp_path)
+    destination = tmp_path / "dataset.zarr"
+
+    assert (
+        SigMFCommand().run(
+            [
+                "import",
+                "panoradio",
+                str(source),
+                str(destination),
+                "--tags-file",
+                str(tags),
+                "--zarr-format",
+                str(zarr_format),
+                "--recording-name",
+                "custom",
+                "--source-dataset",
+                "cli-release",
+                "--batch-size",
+                "2",
+                "--sample-compression",
+                "none",
+                "--no-sample-sharding",
+            ]
+        )
+        == 0
+    )
+
+    store = SigMFZarrStore.open(destination)
+    assert store.zarr_format == zarr_format
+    recording = store.recordings["custom"]
+    _assert_recording(recording, samples)
+    assert recording.samples.shards is None
+    assert recording.global_metadata["panoradio:source_dataset"] == (
+        "cli-release"
+    )
+    assert store.verify_integrity()
+
+
+def test_panoradio_cli_requires_tags_and_exposes_shared_options() -> None:
+    """Require a tags file and expose the shared sample storage controls."""
+    command = ImportPanoradioCommand()
+    assert isinstance(command, ImportCommand)
+    parser = SigMFCommand().build_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["import", "panoradio", "source.npy", "store.zarr"])
+    assert exc_info.value.code == 2
+
+    arguments = [
+        "import",
+        "panoradio",
+        "source.npy",
+        "store.zarr",
+        "--tags-file",
+        "tags.csv",
+    ]
+    defaults = parser.parse_args(arguments)
+    assert isinstance(defaults.command, ImportPanoradioCommand)
+    assert defaults.handler == defaults.command.handle
+    assert defaults.recording_name == "panoradio"
+    assert defaults.tags_file == Path("tags.csv")
+    assert defaults.batch_size == 4096
+    assert defaults.zarr_format is None
+    assert defaults.source_dataset is None
+
+    options = parser.parse_args(
+        [
+            *arguments,
+            "--overwrite-store",
+            "--overwrite-recording",
+            "--sample-shard-batch",
+            "32",
+            "--sample-compression",
+            "lz4",
+            "--sample-compression-level",
+            "4",
+        ]
+    )
+    assert options.overwrite_store
+    assert options.overwrite_recording
+    assert options.sample_shard_batch == 32
+    assert options.sample_compression == "lz4"
+    assert options.sample_compression_level == 4

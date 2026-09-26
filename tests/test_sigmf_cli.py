@@ -590,6 +590,7 @@ def test_blosc_compression_level_defaults_to_three() -> None:
                 ("radioml2018", "in.hdf5"),
                 ("cspb", "batch.zip"),
                 ("rml22", "in.pkl"),
+                ("panoradio", "in.npy"),
             )
             for compression in ("auto", "none")
         ),
