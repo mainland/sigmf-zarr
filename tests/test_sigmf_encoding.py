@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from sigmf_zarr.export_plan import plan_sigmf_export
 from sigmf_zarr.sigmf import export_sigmf
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 
@@ -128,6 +129,9 @@ def test_integer_iq_export_checks_original_components(
         for component in (0, 1):
             pair[0, component] += 1
             recording.set_samples(values)
+            plan = plan_sigmf_export(store, "rec")
+            assert plan.rejected
+            assert not plan.samples_verified
             with pytest.raises(ValueError, match="losslessly"):
                 recording.calculate_sha512()
             with pytest.raises(ValueError, match="losslessly"):
@@ -170,6 +174,9 @@ def test_boolean_samples_export_as_integer_components(
             global_metadata={"core:datatype": datatype},
         )
         recording.set_samples(values)
+        plan = plan_sigmf_export(store, "rec")
+        assert not plan.rejected
+        assert plan.samples_verified
         assert (
             recording.calculate_sha512()
             == hashlib.sha512(expected).hexdigest()

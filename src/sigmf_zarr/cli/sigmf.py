@@ -312,10 +312,6 @@ class ExportCommand(Command):
 
         Returns:
             Process exit status.
-
-        Raises:
-            SystemExit: If a single-recording export omits `--recording-name`,
-                or options do not apply to the selected export kind.
         """
         store = SigMFZarrStore.open(args.store)
 
@@ -324,8 +320,6 @@ class ExportCommand(Command):
                 require_recording(store, name)
             if args.collection_name is not None:
                 require_collection(store, args.collection_name)
-            if args.item_index is not None:
-                raise SystemExit("--item-index cannot be used with --archive")
             archive_path = export_archive(
                 store,
                 args,
