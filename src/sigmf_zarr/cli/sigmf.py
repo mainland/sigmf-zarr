@@ -10,6 +10,7 @@ from sigmf_zarr import SigMFZarrStore
 from sigmf_zarr._text import escape_text
 from sigmf_zarr.cli import Command, CommandGroup, ImportCommand, StoreContext
 from sigmf_zarr.cli.import_radioml2016 import ImportRadioML2016Command
+from sigmf_zarr.cli.import_radioml2018 import ImportRadioML2018Command
 from sigmf_zarr.cli.store import (
     StoreCommand,
 )
@@ -349,6 +350,7 @@ class ImportGroup(CommandGroup):
             (
                 ImportSigMFCommand(),
                 ImportRadioML2016Command(),
+                ImportRadioML2018Command(),
             ),
             destination="import_name",
         )

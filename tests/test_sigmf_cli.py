@@ -11,12 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
 
+import h5py
 import numpy as np
 import numpy.typing as npt
 import pytest
 from zarr.codecs import BloscCodec
 
 import sigmf_zarr.cli.import_radioml2016 as radioml2016_cli
+import sigmf_zarr.cli.import_radioml2018 as radioml2018_cli
 import sigmf_zarr.cli.sigmf as sigmf_cli
 import sigmf_zarr.cli.store as store_cli
 from sigmf_zarr.cli import Command, ImportCommand, positive_int
@@ -301,6 +303,29 @@ def test_http_client_errors_exit_with_status_two(
     assert "payload is not completed" in capsys.readouterr().err
 
 
+def test_help_text_has_no_markdown() -> None:
+    """Help strings and descriptions do not contain Markdown backticks."""
+    texts: list[str] = []
+
+    def collect(parser: argparse.ArgumentParser) -> None:
+        """Collect help text from a parser and its subcommands.
+
+        Args:
+            parser: Parser to inspect.
+        """
+        texts.append(parser.description or "")
+        for action in parser._actions:
+            texts.append(action.help or "")
+            if isinstance(action, argparse._SubParsersAction):
+                texts.extend(a.help or "" for a in action._choices_actions)
+                for child in action.choices.values():
+                    collect(child)
+
+    collect(sigmf_cli.SigMFCommand().build_parser())
+    assert len(texts) > 50
+    assert not [text for text in texts if "`" in text]
+
+
 def test_command_line_program_name_is_sigmf_zarr(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -366,9 +391,43 @@ def test_sigmf_command_registers_subcommand_classes() -> None:
     assert isinstance(store_args.command, store_cli.StoreInfoCommand)
 
 
+def test_radioml_importers_have_nested_parsers() -> None:
+    """Dispatch RadioML import subcommands with dataset-specific defaults."""
+    parser = sigmf_cli.SigMFCommand().build_parser()
+    radioml2016_args = parser.parse_args(
+        ["import", "radioml2016", "input.pkl", "store.zarr"]
+    )
+    radioml2018_args = parser.parse_args(
+        ["import", "radioml2018", "input.hdf5", "store.zarr"]
+    )
+
+    assert isinstance(
+        radioml2016_args.command, radioml2016_cli.ImportRadioML2016Command
+    )
+    assert radioml2016_args.handler == radioml2016_args.command.handle
+    assert radioml2016_args.source == Path("input.pkl")
+    assert radioml2016_args.recording_name == "radioml2016"
+    assert radioml2016_args.zarr_format is None
+    assert isinstance(
+        radioml2018_args.command, radioml2018_cli.ImportRadioML2018Command
+    )
+    assert radioml2018_args.handler == radioml2018_args.command.handle
+    assert radioml2018_args.source == Path("input.hdf5")
+    assert radioml2018_args.recording_name == "radioml2018"
+    assert radioml2018_args.zarr_format is None
+
+
 def test_import_commands_share_import_base() -> None:
     """All concrete importers should inherit shared import behavior."""
     assert issubclass(sigmf_cli.ImportSigMFCommand, ImportCommand)
+    assert issubclass(
+        radioml2016_cli.ImportRadioML2016Command,
+        ImportCommand,
+    )
+    assert issubclass(
+        radioml2018_cli.ImportRadioML2018Command,
+        ImportCommand,
+    )
 
 
 def test_import_parsers_accept_zarr_format_2() -> None:
@@ -378,7 +437,19 @@ def test_import_parsers_accept_zarr_format_2() -> None:
         .build_parser()
         .parse_args(["input.sigmf-meta", "store.zarr", "--zarr-format", "2"])
     )
+    radioml2016_args = (
+        radioml2016_cli.ImportRadioML2016Command()
+        .build_parser()
+        .parse_args(["input.pkl", "store.zarr", "--zarr-format", "2"])
+    )
+    radioml2018_args = (
+        radioml2018_cli.ImportRadioML2018Command()
+        .build_parser()
+        .parse_args(["input.hdf5", "store.zarr", "--zarr-format", "2"])
+    )
     assert sigmf_args.zarr_format == 2
+    assert radioml2016_args.zarr_format == 2
+    assert radioml2018_args.zarr_format == 2
 
 
 def test_radioml2016_command_auto_detects_existing_zarr_format_2(
@@ -406,6 +477,46 @@ def test_radioml2016_command_auto_detects_existing_zarr_format_2(
     assert status == 0
     assert store.zarr_format == 2
     assert store.recordings["radioml2016"].samples.shape == (2, 2, 4)
+
+
+def test_radioml2018_command_auto_detects_existing_zarr_format_2(
+    tmp_path: Path,
+) -> None:
+    """The 2018 command should not force v3 onto an existing v2 store.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    source_path = tmp_path / "RML2018.hdf5"
+    store_path = tmp_path / "store-v2.zarr"
+    samples = np.arange(16, dtype=np.float32).reshape(2, 4, 2)
+    labels = np.zeros(
+        (2, len(radioml2018_cli.RADIOML2018_MODULATION_CLASSES)),
+        dtype=np.float32,
+    )
+    labels[0, 0] = 1.0
+    labels[1, 1] = 1.0
+    with h5py.File(source_path, "w") as source:
+        source.create_dataset("X", data=samples)
+        source.create_dataset("Y", data=labels)
+        source.create_dataset("Z", data=np.array([[0], [2]], dtype=np.int16))
+    SigMFZarrStore.create(store_path, zarr_format=2)
+
+    status = sigmf_cli.SigMFCommand().run(
+        [
+            "import",
+            "radioml2018",
+            str(source_path),
+            str(store_path),
+            "--batch-size",
+            "1",
+        ]
+    )
+
+    store = SigMFZarrStore.open(store_path)
+    assert status == 0
+    assert store.zarr_format == 2
+    assert store.recordings["radioml2018"].samples.shape == (2, 2, 4)
 
 
 def test_import_command_format_choices_match_literal() -> None:
@@ -439,7 +550,7 @@ def test_detect_import_format_from_suffixes() -> None:
     )
     with pytest.raises(ValueError, match="sigmf-zarr import --help"):
         sigmf_cli.detect_import_format(
-            Path("dataset.pkl"),
+            Path("RML2016.10a.pkl"),
             "auto",
             archive=False,
         )
@@ -796,3 +907,91 @@ def test_resolve_sample_shards_validates_batch_size() -> None:
     """Shard sizing should require a positive sample batch count."""
     with pytest.raises(argparse.ArgumentTypeError, match="must be positive"):
         positive_int("0")
+
+
+def test_load_modulation_classes_supports_json(tmp_path: Path) -> None:
+    """The 2018 converter should accept an explicit class-order file.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    classes_path = tmp_path / "classes-fixed.json"
+    classes_path.write_text('["BPSK", "QPSK"]', encoding="utf-8")
+
+    assert radioml2018_cli.load_modulation_classes(classes_path) == (
+        "BPSK",
+        "QPSK",
+    )
+
+
+def test_load_modulation_classes_detects_json_by_content(
+    tmp_path: Path,
+) -> None:
+    """A JSON array without a `.json` suffix must not load as lines.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    classes_path = tmp_path / "classes.txt"
+    classes_path.write_text('[\n"OOK",\n"4ASK"\n]\n', encoding="utf-8")
+
+    assert radioml2018_cli.load_modulation_classes(classes_path) == (
+        "OOK",
+        "4ASK",
+    )
+
+    classes_path.write_text('["OOK",\n"4ASK",\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid JSON RadioML class file"):
+        radioml2018_cli.load_modulation_classes(classes_path)
+
+
+def test_radioml2018_default_uses_corrected_class_order() -> None:
+    """The default should match the corrected classes-fixed.json mapping."""
+    assert radioml2018_cli.RADIOML2018_MODULATION_CLASSES == (
+        "OOK",
+        "4ASK",
+        "8ASK",
+        "BPSK",
+        "QPSK",
+        "8PSK",
+        "16PSK",
+        "32PSK",
+        "16APSK",
+        "32APSK",
+        "64APSK",
+        "128APSK",
+        "16QAM",
+        "32QAM",
+        "64QAM",
+        "128QAM",
+        "256QAM",
+        "AM-SSB-WC",
+        "AM-SSB-SC",
+        "AM-DSB-WC",
+        "AM-DSB-SC",
+        "FM",
+        "GMSK",
+        "OQPSK",
+    )
+
+
+def test_load_classes_supports_standard_assignment(
+    tmp_path: Path,
+) -> None:
+    """The 2018 importer should parse the distributed classes file safely.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    classes_path = tmp_path / "classes.txt"
+    classes_path.write_text(
+        "classes = ['32PSK',\n '16APSK',\n '32QAM',\n 'FM']\n",
+        encoding="utf-8",
+    )
+
+    assert radioml2018_cli.load_modulation_classes(classes_path) == (
+        "32PSK",
+        "16APSK",
+        "32QAM",
+        "FM",
+    )
