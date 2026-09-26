@@ -96,11 +96,11 @@
    :members:
    :undoc-members:
 
-.. automodule:: sigmf_zarr.cli.store
+.. automodule:: sigmf_zarr.cli.sigmf
    :members:
    :undoc-members:
 
-.. automodule:: sigmf_zarr.cli.sigmf
+.. automodule:: sigmf_zarr.cli.store
    :members:
    :undoc-members:
 

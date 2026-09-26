@@ -101,6 +101,12 @@ Export one unbatched recording back to standard SigMF:
 sigmf-zarr export store.zarr output.sigmf-meta --recording-name myrec
 ```
 
+The equivalent resource-oriented form is:
+
+```bash
+sigmf-zarr store store.zarr recording myrec export output.sigmf-meta
+```
+
 Export a standard SigMF archive:
 
 ```bash
@@ -143,8 +149,10 @@ With `--format json`, each `store` command prints one JSON object:
   `indexes`. `sample_count` is the length of the `time` axis, which is the
   item length in a batched recording. `item_count` is the number of batch
   items, or `1` for an unbatched recording.
+- `store STORE recording NAME export` prints `recording` and `output`.
 - `store STORE collection NAME info` prints `name`, `recording_ids`,
   `metadata_sha512`, and `metadata_keys`.
+- `store STORE collection NAME export` prints `collection` and `output`.
 
 ### Exit status
 
