@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
-from sigmf_zarr.panoradio import _load_panoradio_samples
+from sigmf_zarr.panoradio import _load_panoradio_samples, _load_panoradio_tags
 
 
 def _write_source(
@@ -56,3 +56,16 @@ def test_panoradio_memory_maps_samples_read_only(tmp_path: Path) -> None:
     assert isinstance(samples, np.memmap)
     assert not samples.flags.writeable
     np.testing.assert_array_equal(samples, expected)
+
+
+def test_tag_rows_follow_original_positions(tmp_path: Path) -> None:
+    """Use each source index when aligning labels and SNR.
+
+    Args:
+        tmp_path: Temporary directory for the CSV input.
+    """
+    path = tmp_path / "tags.csv"
+    path.write_text("idx,mode,snr\n1,BPSK,4\n0,QPSK,-2\n")
+    labels, modes, snr = _load_panoradio_tags(path, 2)
+    assert [labels[value] for value in modes] == ["QPSK", "BPSK"]
+    assert snr.tolist() == [-2, 4]
