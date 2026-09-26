@@ -951,7 +951,8 @@ nonzero byte. The specified hash uses byte 1 for every true value. A sample or
 index digest calculated by an earlier build can therefore fail verification,
 along with recording or store hashes that depend on it. Compare the data
 against a trusted copy or independent evidence before recomputing native
-hashes with `store.update_integrity()`.
+hashes with `store.update_integrity()`. Check any saved experiment or split
+input bindings against that evidence before replacing their expected hashes.
 
 ## Import and export SigMF
 
