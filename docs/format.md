@@ -437,6 +437,23 @@ Writers may disable sample checksums explicitly, in which case
 `sigmf-zarr:checksum` is `null`. Readers must verify that this metadata field
 agrees with the sample array codec pipeline.
 
+An unbatched recording may also carry standard SigMF `core:sha512`. The digest
+covers the exact byte stream produced for its `.sigmf-data` file, after applying
+the layout and byte order declared by `core:datatype`. It does not cover Zarr
+metadata, compressed chunk bytes, or a `.sigmf` archive container. This makes
+the digest independent of whether the physical store uses Zarr format 2 or
+Zarr format 3.
+
+`core:sha512` is optional because it is an O(N) recording-level check and cannot
+be updated incrementally after arbitrary writes. Managed sample replacement and
+append operations must remove it before changing samples. A writer may then
+recalculate it after the mutation is complete. Public sample and index handles
+are read-only. Writable access is available only through mutation contexts,
+which invalidate affected digests before returning the backing array. Chunk
+CRC32C remains the automatic, local integrity mechanism for normal Zarr reads.
+SHA-512 provides portable identity for the reconstructed standard SigMF
+dataset.
+
 SigMF-Zarr also defines optional native logical SHA-512 hashes. These hashes
 cover the data model rather than serialized Zarr metadata or encoded chunk
 bytes, so they have the same values for equivalent Zarr format 2 and Zarr
