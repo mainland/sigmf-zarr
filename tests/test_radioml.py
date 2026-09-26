@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from types import SimpleNamespace
 from typing import Any
 
@@ -106,3 +107,17 @@ def test_radioml2016_mapping_rejects_hidden_object_dtypes(
         radioml2016.as_radioml2016_dict({("BPSK", 0): values})
     values.crafted = SimpleNamespace(**plain)
     assert radioml2016.as_radioml2016_dict({("BPSK", 0): values})
+
+
+def test_numeric_buffer_keeps_byte_order_and_shape() -> None:
+    """Restore numeric values from the declared byte order and dimensions."""
+    values = np.arange(8, dtype=">i2").reshape(2, 4)
+    raw = values.tobytes()
+    reader = radioml2016._RestrictedUnpickler(
+        io.BytesIO(raw), len(raw), "latin1"
+    )
+    dtype = radioml2016._DTypeSpec("i2")
+    dtype.byteorder = ">"
+    actual = reader._array(radioml2016._Tuple((2, 4)), dtype, False, raw)
+    assert actual.dtype == values.dtype
+    np.testing.assert_array_equal(actual, values)
