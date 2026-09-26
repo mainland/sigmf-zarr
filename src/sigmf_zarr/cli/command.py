@@ -227,7 +227,89 @@ class Command(ABC):
         logging.getLogger().addHandler(handler)
 
 
+class ImportCommand(Command):
+    """Base class for commands that import into a SigMF-Zarr store."""
+
+    source_help: str
+    """Help text for the positional source argument."""
+
+    default_recording_name: str | None
+    """Default target recording name, or ``None`` for source-derived names."""
+
+    def __init__(
+        self,
+        description: str,
+        *,
+        source_help: str,
+        default_recording_name: str | None = None,
+    ) -> None:
+        """Initialize a shared import command.
+
+        Args:
+            description: Command-line description.
+            source_help: Help text for the positional source argument.
+            default_recording_name: Optional default recording name.
+        """
+        super().__init__(description)
+        self.source_help = source_help
+        self.default_recording_name = default_recording_name
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        """Add arguments common to every importer.
+
+        Args:
+            parser: Argument parser to extend.
+        """
+        parser.add_argument("source", type=Path, help=self.source_help)
+        parser.add_argument(
+            "store",
+            help="Target SigMF-Zarr store path or URL.",
+        )
+        parser.add_argument(
+            "--zarr-format",
+            type=int,
+            choices=(2, 3),
+            default=None,
+            help=(
+                "Physical format for a new target store. Existing stores "
+                "are auto-detected. New stores default to Zarr format 3."
+            ),
+        )
+        parser.add_argument(
+            "--recording-name",
+            default=self.default_recording_name,
+            help="Target recording name.",
+        )
+        parser.add_argument(
+            "--overwrite-store",
+            action="store_true",
+            help=(
+                "Replace an existing SigMF-Zarr store at the target. The "
+                "target must be absent, an empty directory, or a "
+                "SigMF-Zarr store, and must not contain an input file."
+            ),
+        )
+        parser.add_argument(
+            "--overwrite-recording",
+            action="store_true",
+            help="Replace an existing recording with the same name.",
+        )
+        self.add_import_arguments(parser)
+
+    def add_import_arguments(
+        self,
+        parser: argparse.ArgumentParser,
+    ) -> None:
+        """Add importer-specific arguments.
+
+        Args:
+            parser: Argument parser to extend.
+        """
+        return None
+
+
 __all__ = [
     "Command",
+    "ImportCommand",
     "package_version",
 ]

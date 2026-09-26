@@ -11,7 +11,7 @@ import pytest
 
 import sigmf_zarr.cli.sigmf as sigmf_cli
 from sigmf_zarr import SigMFZarrStore
-from sigmf_zarr.cli import Command, StoreContext
+from sigmf_zarr.cli import Command, ImportCommand, StoreContext
 
 
 def test_command_base_class_is_abstract() -> None:
@@ -148,6 +148,22 @@ def test_store_context_reuses_one_store(tmp_path: Path) -> None:
     store = context.open(path)
     assert context.open(path) is store
     store.close()
+
+
+def test_import_commands_share_import_base() -> None:
+    """All concrete importers should inherit shared import behavior."""
+    assert issubclass(sigmf_cli.ImportSigMFCommand, ImportCommand)
+
+
+def test_import_command_format_choices_match_literal() -> None:
+    """The --format parser choices should derive from ImportFormat."""
+    parser = sigmf_cli.ImportSigMFCommand().build_parser()
+    format_action = next(
+        action for action in parser._actions if action.dest == "format"
+    )
+
+    assert format_action.choices is not None
+    assert tuple(format_action.choices) == sigmf_cli.IMPORT_FORMAT_CHOICES
 
 
 def test_detect_import_format_from_suffixes() -> None:
