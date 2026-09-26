@@ -11,7 +11,10 @@ import pytest
 
 import sigmf_zarr._hdf5 as hdf5
 from sigmf_zarr._import_limits import IMPORT_BATCH_BYTES, batch_items
-from sigmf_zarr.radioml2018 import load_modulation_classes
+from sigmf_zarr.radioml2018 import (
+    import_radioml2018_dataset,
+    load_modulation_classes,
+)
 
 
 @pytest.mark.parametrize("size", [1, 2, 359, 360, 361, 721, 3_000_001])
@@ -55,8 +58,29 @@ def test_modulation_class_order(tmp_path: Path) -> None:
     assert list(load_modulation_classes(names)) == ["QPSK", "BPSK"]
 
 
+def test_radioml2018_rejects_fractional_label_near_one(tmp_path: Path) -> None:
+    """Reject a fractional label before opening the destination store.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    source_path = tmp_path / "input.h5"
+    with h5py.File(source_path, "w") as source:
+        source["X"] = np.ones((1, 4, 2), dtype=np.float32)
+        source["Y"] = np.array([[0.999999, 0.0]], dtype=np.float32)
+        source["Z"] = np.zeros(1, dtype=np.int16)
+    store_path = tmp_path / "store.zarr"
+
+    with pytest.raises(ValueError, match="one-hot encoded"):
+        import_radioml2018_dataset(
+            store_path, source_path, modulation_classes=("A", "B")
+        )
+
+    assert not store_path.exists()
+
+
 def test_radioml2018_rejects_empty_class_names(tmp_path: Path) -> None:
-    """Reject empty class names in a class file.
+    """Apply the same class name rule to class files and explicit names.
 
     Args:
         tmp_path: Pytest temporary path fixture.
@@ -67,6 +91,12 @@ def test_radioml2018_rejects_empty_class_names(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="non-empty names"):
         load_modulation_classes(classes_path)
+    with pytest.raises(ValueError, match="non-empty names"):
+        import_radioml2018_dataset(
+            tmp_path / "store.zarr",
+            tmp_path / "input.h5",
+            modulation_classes=classes,
+        )
 
     classes = [f"C{index}" for index in range(32769)]
     classes_path = tmp_path / "classes.json"

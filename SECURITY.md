@@ -12,10 +12,28 @@ version, input format, impact, and a minimal reproducer when possible.
 
 ## Untrusted inputs
 
-SigMF archives, JSON metadata, and Zarr stores should be treated as untrusted
-data. Run imports with operating system permissions appropriate for the output
-location and apply external resource limits when processing unknown or
-unusually large datasets.
+SigMF archives, HDF5 files, JSON metadata, and Zarr stores should be treated
+as untrusted data. Run imports with operating system permissions appropriate
+for the output location and apply external resource limits when processing
+unknown or unusually large datasets.
+
+The RadioML 2018 importer reads only the named HDF5 file and rejects external
+raw storage, virtual datasets, and external links. The RadioML 2018 importer
+rejects an item larger than 64 MiB before reading it and reads batches of at
+most 64 MiB of samples.
+
+RadioML 2018 HDF5 inputs may use only the gzip, shuffle, and fletcher32
+filters. The importer rejects any other filter before reading data, and
+empties the HDF5 plugin search path during the import. HDF5 filter plugins
+registered before import remain usable. Run imports of untrusted HDF5 files
+in a fresh process without preloaded filter plugins. HDF5's own gzip filter
+inflates a chunk until its compressed stream ends, so the importer reads each
+gzip chunk raw, inflates it at most one byte past the chunk's declared size,
+and rejects a chunk that is larger, truncated, or fails its Fletcher-32
+checksum. Label and SNR elements must be scalar numbers. The declared item
+count can still exceed the file size when datasets hold only fill values. The
+label arrays then use 4 bytes per declared item, and the import reads every
+declared item.
 
 With `overwrite_store`, an importer replaces only an absent target, an empty
 directory, or a SigMF-Zarr store, and refuses a local target that equals or

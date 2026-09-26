@@ -168,7 +168,14 @@ complete.
 
 ### Dataset importers
 
-- Import RadioML 2016 datasets in bounded batches.
+- Import RadioML 2016 and RadioML 2018 datasets in bounded batches.
+- Limit each RadioML 2018 batch to about 64 MiB of samples as well as
+  `batch_size` items. Reject an item, or a RadioML 2018 HDF5 chunk, larger than
+  64 MiB before reading it.
+- Read RadioML 2018 data only from the named HDF5 file. Reject datasets with
+  external raw storage, virtual datasets, and paths that use external links.
+- Record `radioml:source_dataset` from `import_radioml2018_dataset()` only when
+  `source_dataset` is given, as the other RadioML importers do.
 - Load RadioML pickles with a restricted opcode interpreter that never calls a
   function named by the file, accepts only plain integer and floating-point
   arrays, checks declared array sizes against the file size before
@@ -185,6 +192,10 @@ complete.
   of the binary pickle opcodes and dictionaries to 65,536 entries.
 - Combine RadioML 2016 buckets into writes of up to `batch_size` items, and
   reject mappings with more than 4,096 buckets.
+- Allow only the gzip, shuffle, and fletcher32 HDF5 filters in RadioML 2018
+  files, inflate gzip chunks with a bound, verify Fletcher-32 checksums, and
+  disable HDF5 plugin loading during import. Require scalar numeric label
+  and SNR elements, and at most 32,768 classes.
 
 ### Command line
 
