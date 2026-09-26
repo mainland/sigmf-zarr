@@ -132,4 +132,25 @@ Some imports hold or extract a whole input before writing it:
   equal the size that its `.tim` header declares, and inflates a member at most
   one byte past that size.
 - SigMF archive import extracts the complete archive into the system temporary
-  directory, which must have space for the extracted files.
+  directory, which must have space for the extracted files. Import accepts
+  only an uncompressed tar file and rejects sparse members, so the extracted
+  file data is no larger than the archive. It also rejects an archive whose
+  regular files declare more bytes than the archive holds, and an archive
+  that would create more files and directories, including implied parent
+  directories, than it has 512-byte blocks. Each directory can still occupy
+  one file-system block and one inode, so directories need up to about eight
+  times their header size on a file system with 4 KiB blocks.
+
+Before extracting a SigMF archive, import rejects every member other than a
+regular file or directory, including symbolic links, hard links, and device
+files, and every member with an absolute name or a `..` component. Extraction
+also applies the `tarfile` `data` filter. The member checks do not depend on
+the filter, which has known bypasses in CPython releases before
+3.12.11 and 3.13.4 (CVE-2024-12718, CVE-2025-4138, CVE-2025-4330, and
+CVE-2025-4517).
+
+Import reads archive member headers itself. It requires each header to start
+after the previous one and caps the member count at one per 512-byte block. A
+header with a negative size therefore cannot make parsing loop, independently
+of the interpreter. CPython fixed this `tarfile` loop in 3.12.12 and 3.13.6
+(CVE-2025-8194).

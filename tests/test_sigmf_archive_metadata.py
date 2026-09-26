@@ -1,16 +1,22 @@
 """Archive conversion preserves metadata and rejects omitted members."""
 
 import hashlib
+import io
 import json
 import os
 import tarfile
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
 
-from sigmf_zarr.sigmf import export_sigmf_archive, import_sigmf_archive
+from sigmf_zarr.sigmf import (
+    _check_archive_members,
+    export_sigmf_archive,
+    import_sigmf_archive,
+)
 
 
 def _archive(tmp_path: Path, *, extra: str | None = None) -> Path:
@@ -119,6 +125,112 @@ def test_archive_rejects_unrepresented_content(
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("mode", ["w:gz", "w:bz2", "w:xz"])
+def test_archive_import_rejects_compressed_archives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["w:gz", "w:bz2", "w:xz"],
+) -> None:
+    """A `.sigmf` archive must not expand through decompression.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        mode: Compressed tarfile write mode.
+    """
+    plain = _archive(tmp_path)
+    archive = tmp_path / "compressed.sigmf"
+    with (
+        tarfile.open(plain) as source,
+        tarfile.open(archive, mode) as output,
+    ):
+        for member in source.getmembers():
+            output.addfile(member, source.extractfile(member))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    destination = tmp_path / "store.zarr"
+    with pytest.raises(ValueError, match=r"compressed\. A \.sigmf archive"):
+        import_sigmf_archive(destination, archive)
+    assert not destination.exists()
+    assert list(scratch.iterdir()) == []
+
+
+def _write_member_archive(path: Path, kind: str) -> None:
+    """Write an archive whose member must be rejected before extraction.
+
+    Args:
+        path: Archive path.
+        kind: Kind of rejected member.
+    """
+    with tarfile.open(path, "w", format=tarfile.PAX_FORMAT) as output:
+        if kind == "sparse":
+            # A PAX 1.0 sparse file with one 4-byte region and a declared size
+            # of 1 GiB.
+            data = b"1\n0\n4\n".ljust(512, b"\0") + b"abcd"
+            member = tarfile.TarInfo("source/GNUSparseFile.0/rec.sigmf-data")
+            member.size = len(data)
+            member.pax_headers = {
+                "GNU.sparse.major": "1",
+                "GNU.sparse.minor": "0",
+                "GNU.sparse.name": "source/rec.sigmf-data",
+                "GNU.sparse.realsize": str(1 << 30),
+            }
+            output.addfile(member, io.BytesIO(data))
+            return
+        member = tarfile.TarInfo("source/rec.sigmf-data")
+        if kind == "absolute":
+            member.name = "/source/rec.sigmf-data"
+        elif kind == "hard-link":
+            member.type = tarfile.LNKTYPE
+            member.linkname = "source/other"
+        elif kind == "fifo":
+            member.type = tarfile.FIFOTYPE
+        elif kind == "truncated":
+            member.size = 1 << 20
+        if member.size:
+            # tarfile requires the declared bytes, so remove them afterward.
+            output.addfile(member, io.BytesIO(bytes(member.size)))
+        else:
+            output.addfile(member)
+    if kind == "truncated":
+        with path.open("r+b") as handle:
+            handle.truncate(4096)
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("sparse", "is a sparse file"),
+        ("absolute", "outside the archive root"),
+        ("hard-link", "not a regular file or directory"),
+        ("fifo", "not a regular file or directory"),
+        ("truncated", "unexpected end of data"),
+    ],
+)
+def test_archive_import_checks_members_before_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, message: str
+) -> None:
+    """Reject unsafe members without relying on the tarfile data filter.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        kind: Kind of rejected member.
+        message: Expected error text.
+    """
+    archive = tmp_path / "source.sigmf"
+    _write_member_archive(archive, kind)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    destination = tmp_path / "store.zarr"
+    with pytest.raises(ValueError, match=message):
+        import_sigmf_archive(destination, archive)
+    assert not destination.exists()
+    assert list(scratch.iterdir()) == []
+
+
 def test_archive_export_is_reproducible(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -176,3 +288,13 @@ def test_archive_export_is_reproducible(
     for member in members:
         assert (member.uid, member.gid, member.mtime) == (0, 0, 0)
         assert (member.uname, member.gname) == ("", "")
+
+
+def test_archive_member_sizes_must_fit_in_the_archive() -> None:
+    """Declared member sizes bound extraction by the archive size."""
+    members = [tarfile.TarInfo("source"), tarfile.TarInfo("source/a")]
+    members[0].type = tarfile.DIRTYPE
+    members[1].size = 4096
+    _check_archive_members(members, 4096)
+    with pytest.raises(ValueError, match="more than the 4095-byte archive"):
+        _check_archive_members(members, 4095)

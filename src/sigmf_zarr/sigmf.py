@@ -15,8 +15,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
 from os import PathLike
-from pathlib import Path
-from typing import Any, cast
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO, cast
 
 import jsonschema
 import numpy as np
@@ -1767,6 +1767,241 @@ def _archive_collection_recording_ids(
     return tuple(recording_ids)
 
 
+# Leading bytes of compressed streams that tarfile would otherwise expand.
+_COMPRESSION_SIGNATURES = (
+    ("gzip", b"\x1f\x8b"),
+    ("bzip2", b"BZh"),
+    ("xz", b"\xfd7zXZ\x00"),
+    ("Zstandard", b"\x28\xb5\x2f\xfd"),
+)
+
+
+# File suffixes that name SigMF files, which a directory must not use.
+_SIGMF_FILE_SUFFIXES = (".sigmf-meta", ".sigmf-data", ".sigmf-collection")
+
+
+# Errors that a malformed header, member name, or member layout causes,
+# rather than the file system that holds or receives the files.
+_ARCHIVE_LAYOUT_ERRNOS = frozenset(
+    {
+        errno.EEXIST,
+        errno.EILSEQ,
+        errno.EINVAL,
+        errno.EISDIR,
+        errno.ENAMETOOLONG,
+        errno.ENOTDIR,
+    }
+)
+
+
+def _archive_compression(handle: BinaryIO) -> str | None:
+    """Name the compression format of a stream that is not a tar file.
+
+    Args:
+        handle: Seekable binary archive stream.
+
+    Returns:
+        Compression format name, or None when no known signature matches.
+    """
+    handle.seek(0)
+    header = handle.read(6)
+    for name, signature in _COMPRESSION_SIGNATURES:
+        if header.startswith(signature):
+            return name
+    return None
+
+
+def _read_archive_members(
+    archive: tarfile.TarFile, archive_size: int
+) -> list[tarfile.TarInfo]:
+    """Read every member header with a bound that does not trust `tarfile`.
+
+    Some CPython releases loop without bound on a header whose negative size
+    points back at itself (CVE-2025-8194). Each header occupies at least one
+    512-byte block of the archive, so header offsets must increase and the
+    archive holds at most `archive_size // 512` members.
+
+    Args:
+        archive: Archive opened for reading.
+        archive_size: Size of the archive file in bytes.
+
+    Returns:
+        Every member in archive order.
+
+    Raises:
+        ValueError: If a header offset does not increase or the archive
+            declares more members than its size allows.
+    """
+    limit = archive_size // tarfile.BLOCKSIZE
+    members: list[tarfile.TarInfo] = []
+    previous_offset = -1
+    while (member := archive.next()) is not None:
+        if member.offset <= previous_offset:
+            raise ValueError(
+                f"SigMF archive member {member.name!r} does not follow the "
+                "previous member"
+            )
+        previous_offset = member.offset
+        members.append(member)
+        if len(members) > limit:
+            raise ValueError(
+                f"SigMF archive declares more members than its {archive_size} "
+                "bytes can hold"
+            )
+    return members
+
+
+def _archive_member_path(member: tarfile.TarInfo) -> PurePosixPath:
+    """Check the type, size, and name of one archive member.
+
+    Args:
+        member: Member header.
+
+    Returns:
+        Member name as a path without `.` components.
+
+    Raises:
+        ValueError: If the member is sparse, is neither a regular file nor a
+            directory, has a negative size, has an absolute name, a `..`
+            component, or a NUL character, or names the archive root as a
+            regular file.
+    """
+    name = member.name
+    if member.issparse():
+        raise ValueError(f"SigMF archive member {name!r} is a sparse file")
+    if not (member.isreg() or member.isdir()):
+        raise ValueError(
+            f"SigMF archive member {name!r} is not a regular file or directory"
+        )
+    if member.size < 0:
+        raise ValueError(f"SigMF archive member {name!r} has a negative size")
+    if "\x00" in name:
+        raise ValueError(f"SigMF archive member {name!r} has a NUL character")
+    # PurePosixPath drops "." components, so "./a" and "a" name one entry.
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(
+            f"SigMF archive member {name!r} is outside the archive root"
+        )
+    if member.isreg() and not path.parts:
+        raise ValueError(
+            f"SigMF archive member {name!r} names the archive root as a file"
+        )
+    return path
+
+
+def _check_archive_members(
+    members: Sequence[tarfile.TarInfo], archive_size: int
+) -> None:
+    """Require archive members that extract within bounds and the root.
+
+    These checks do not depend on the `tarfile` data filter, which has known
+    bypasses in CPython releases before 3.12.11 and 3.13.4.
+
+    Args:
+        members: Every member of an uncompressed tar archive.
+        archive_size: Size of the archive file in bytes.
+
+    Raises:
+        ValueError: If `_archive_member_path` rejects a member, two regular
+            files have the same name, a name is both a regular file and a
+            directory, a directory has a SigMF file suffix, the regular files
+            declare more bytes than the archive holds, or extraction would
+            create more files and directories than the archive has 512-byte
+            blocks.
+    """
+    total = 0
+    files: set[PurePosixPath] = set()
+    directories: set[PurePosixPath] = set()
+    for member in members:
+        path = _archive_member_path(member)
+        # Extraction creates the parents of every member as directories.
+        directories.update(path.parents)
+        if member.isdir():
+            directories.add(path)
+        elif path in files:
+            raise ValueError(
+                f"SigMF archive has more than one member {member.name!r}"
+            )
+        else:
+            files.add(path)
+            total += member.size
+    directories.discard(PurePosixPath("."))
+    conflicts = sorted(str(path) for path in files & directories)
+    if conflicts:
+        raise ValueError(
+            "SigMF archive members are both files and directories: "
+            f"{conflicts}"
+        )
+    misnamed = sorted(
+        str(path)
+        for path in directories
+        if path.name.endswith(_SIGMF_FILE_SUFFIXES)
+    )
+    if misnamed:
+        raise ValueError(
+            f"SigMF archive directories have SigMF file suffixes: {misnamed}"
+        )
+    # Without compression or sparse members, the data of each regular file
+    # occupies the archive itself.
+    if total > archive_size:
+        raise ValueError(
+            f"SigMF archive members declare {total} bytes, more than the "
+            f"{archive_size}-byte archive holds"
+        )
+    # Each explicit member has its own header block. Implied parent directories
+    # have none, so count them against the same bound.
+    if len(files) + len(directories) > archive_size // tarfile.BLOCKSIZE:
+        raise ValueError(
+            "SigMF archive would extract more files and directories than "
+            f"its {archive_size} bytes hold headers for"
+        )
+
+
+def _extract_sigmf_archive(
+    archive_source: str | PathLike[str], destination: Path
+) -> None:
+    """Extract an uncompressed SigMF archive after checking every member.
+
+    Args:
+        archive_source: Source `.sigmf` archive path.
+        destination: Empty extraction directory.
+
+    Raises:
+        ValueError: If the archive is compressed, is not a readable tar file,
+            has a member that `_check_archive_members` or the `tarfile` data
+            filter rejects, or has member names that the file system cannot
+            hold.
+        OSError: If a file system error interrupts extraction.
+    """
+    with Path(archive_source).open("rb") as handle:
+        archive_size = os.fstat(handle.fileno()).st_size
+        try:
+            with tarfile.open(fileobj=handle, mode="r:") as archive:
+                members = _read_archive_members(archive, archive_size)
+                _check_archive_members(members, archive_size)
+                # The data filter is a second check on member names, types,
+                # and permissions.
+                archive.extractall(destination, members, filter="data")
+        except tarfile.TarError as exc:
+            compression = _archive_compression(handle)
+            if compression is not None:
+                raise ValueError(
+                    f"SigMF archive is {compression}-compressed. A .sigmf "
+                    "archive must be an uncompressed tar file"
+                ) from exc
+            # Some tarfile messages span lines. Keep the error on one line.
+            detail = " ".join(str(exc).split())
+            raise ValueError(f"Invalid SigMF archive: {detail}") from exc
+        except OSError as exc:
+            if exc.errno not in _ARCHIVE_LAYOUT_ERRNOS:
+                raise
+            detail = os.strerror(exc.errno)
+            if exc.filename is not None:
+                detail += f": {exc.filename!r}"
+            raise ValueError(f"Invalid SigMF archive: {detail}") from exc
+
+
 def _validate_archive_contents(
     root: Path, meta_files: list[Path], collection_files: list[Path]
 ) -> None:
@@ -1829,13 +2064,18 @@ def import_sigmf_archive(
 
     Returns:
         Updated SigMF-Zarr store.
-    """
+
+    Raises:
+        ValueError: If the archive is compressed or is not a readable tar file,
+            has a sparse member, a member other than a regular file or
+            directory, a member outside the archive root, conflicting or
+            duplicate member names, or members that declare more bytes or
+            entries than the archive holds, or has invalid, unsupported, or
+            inconsistent SigMF content.
+    """  # pydoclint noqa: DOC502
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
-        with tarfile.open(archive_source, mode="r") as archive:
-            # The data filter rejects archive members that could escape the
-            # temporary extraction directory.
-            archive.extractall(tmp_path, filter="data")
+        _extract_sigmf_archive(archive_source, tmp_path)
 
         meta_files = sorted(tmp_path.rglob("*.sigmf-meta"))
         target_names = tuple(
@@ -2008,10 +2248,6 @@ def _reproducible_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
     member.mode = 0o755 if member.isdir() else 0o644
     member.mtime = 0
     return member
-
-
-# File suffixes that name SigMF files, which a directory must not use.
-_SIGMF_FILE_SUFFIXES = (".sigmf-meta", ".sigmf-data", ".sigmf-collection")
 
 
 def export_sigmf_archive(

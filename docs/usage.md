@@ -863,8 +863,27 @@ through 1004, with an exclusive end for nonempty spans.
 Import verifies that the reconstructed standard dataset bytes match the source
 `core:sha512` and stores that digest. If the declared digest is stale or
 conversion cannot preserve the source bytes exactly, import raises `ValueError`
-instead of retaining a misleading digest. Export adds `core:sha512` when it is
-absent and rejects a stored digest that does not match the bytes being written.
+instead of retaining a misleading digest. Import also raises `ValueError` for
+an unreadable archive and an archive member that the `tarfile` `data` extraction
+filter rejects. Export adds `core:sha512` when it is absent and rejects a stored
+digest that does not match the bytes being written.
+
+A `.sigmf` archive must be an uncompressed tar file. Archive import raises
+`ValueError` for a gzip, bzip2, xz, or Zstandard stream, and checks every member
+before it extracts any. It reads member headers itself and requires each header
+to follow the previous one, so a malformed header cannot make parsing loop. It
+rejects sparse files, members other than regular files and directories, such as
+symbolic links, hard links, and device files, members with an absolute name, a
+`..` component, or a NUL character, two regular files with the same name, a
+name that is both a regular file and a directory, and a directory with a SigMF
+file suffix. A member name that the file system cannot hold, such as one that
+is too long, is also a `ValueError`. Archive import also rejects an archive
+whose regular files declare more bytes than the archive holds, and an archive
+that would create more files and directories, including implied parent
+directories, than it has 512-byte blocks. The extracted file data is therefore
+no larger than the archive. Each directory can still occupy a file-system block
+and an inode, so a directory needs up to about eight times its 512-byte header
+on a file system with 4 KiB blocks.
 
 Archive import also verifies `.sigmf-collection` stream hashes against the
 referenced metadata files. A standalone `.sigmf-meta` file has no standard

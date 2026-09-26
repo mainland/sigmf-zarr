@@ -176,6 +176,10 @@ complete.
   independent timestamps, and per-item dataset hashes.
 - Reject unsupported input metadata before destination creation. Reject sample
   axes that standard SigMF cannot represent.
+- Accept only uncompressed tar files as `.sigmf` archives. Before extraction,
+  reject sparse members, members other than regular files and directories,
+  members outside the archive root, and members that declare more bytes than
+  the archive holds.
 - Require explicit permission, and warn, before omitting native indexes,
   extension arrays, or channel metadata during standard export.
 - Check exported metadata against the SigMF schema before writing output.
@@ -183,6 +187,10 @@ complete.
   instead of copying them.
 - Rename the public Python API parameter `archive_target` of
   `export_sigmf_archive()` to `output_path`. The old name is not accepted.
+- Read archive member headers with an offset and count bound, so a crafted
+  archive cannot make `tarfile` loop (CVE-2025-8194). Count implied parent
+  directories against the archive size. Report invalid member names and
+  layouts as `ValueError`.
 - Reject export targets that are empty or end in `.` or `..`.
 - Reject a complex dtype on an `iq` axis in export and export plans.
 - Reject export targets that end in `/` or `/.`. Roll back export
