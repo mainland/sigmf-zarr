@@ -11,7 +11,7 @@ import stat
 import tarfile
 import tempfile
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from os import PathLike
 from pathlib import Path
@@ -508,11 +508,14 @@ def _sigmf_num_channels(global_metadata: JSONObject) -> int:
     return num_channels
 
 
-def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
+def _prepare_export_global_metadata(
+    recording: SigMFRecording, *, metadata: JSONObject | None = None
+) -> JSONObject:
     """Return SigMF global metadata prepared for standard export.
 
     Args:
         recording: Recording being exported.
+        metadata: Optional resolved global metadata for a selected item.
 
     Returns:
         Stripped global metadata with `core:num_channels` validated against the
@@ -522,7 +525,9 @@ def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
         ValueError: If `core:num_channels` is not a positive integer or does
             not match the derived channel count.
     """
-    metadata = strip_zarr_metadata(recording.global_metadata)
+    metadata = strip_zarr_metadata(
+        recording.global_metadata if metadata is None else metadata
+    )
     # Every export writes a conforming pair with matching filename stems.
     metadata.pop("core:dataset", None)
     channel_count = recording.num_channels
@@ -606,26 +611,72 @@ def _validate_sample_span(
     return end
 
 
-def _validate_export_metadata(recording: SigMFRecording) -> None:
+def _validate_export_metadata(
+    recording: SigMFRecording, *, metadata: JSONObject | None = None
+) -> None:
     """Validate sample-indexed metadata before standard SigMF export.
+
+    This operation raises `ValueError` if captures or annotations are
+    inconsistent with the exported sample count.
 
     Args:
         recording: Recording to validate.
+        metadata: Optional projected metadata for a selected item.
+    """
+    _validate_sample_metadata(
+        (
+            recording.global_metadata
+            if metadata is None
+            else json_object(metadata["global"], name="global")
+        ),
+        (
+            recording.captures
+            if metadata is None
+            else json_object_list(metadata["captures"], name="captures")
+        ),
+        (
+            recording.annotations
+            if metadata is None
+            else json_object_list(metadata["annotations"], name="annotations")
+        ),
+        sample_count=recording.sample_count,
+        remedy=(
+            " Update captures before export or pass force=True to export "
+            "anyway."
+        ),
+    )
+
+
+def _validate_sample_metadata(
+    global_info: JSONObject,
+    captures: Sequence[JSONObject],
+    annotations: Sequence[JSONObject],
+    *,
+    sample_count: int,
+    remedy: str = "",
+) -> None:
+    """Validate sample-indexed metadata against a sample count.
+
+    Args:
+        global_info: Global metadata with an optional `core:offset`.
+        captures: Capture entries.
+        annotations: Annotation entries.
+        sample_count: Number of samples that the metadata describes.
+        remedy: Text appended to the message for a stale capture count.
 
     Raises:
-        ValueError: If captures or annotations are inconsistent with the
-            exported sample count.
+        ValueError: If a sample index or count is not an integer, a span lies
+            outside the samples, or the last capture's `core:sample_count` does
+            not end at the last sample.
     """
-    sample_count = recording.sample_count
     sample_offset = _metadata_integer(
-        recording.global_metadata.get("core:offset", 0),
+        global_info.get("core:offset", 0),
         field="core:offset",
         label="global metadata",
     )
     if sample_offset < 0:
         raise ValueError("core:offset must be nonnegative")
     sample_end = sample_offset + sample_count
-    captures = recording.captures
     last_capture_end: int | None = None
 
     for index, capture in enumerate(captures):
@@ -638,7 +689,7 @@ def _validate_export_metadata(recording: SigMFRecording) -> None:
         if index == len(captures) - 1:
             last_capture_end = end
 
-    for index, annotation in enumerate(recording.annotations):
+    for index, annotation in enumerate(annotations):
         _validate_sample_span(
             annotation,
             sample_count=sample_count,
@@ -650,9 +701,7 @@ def _validate_export_metadata(recording: SigMFRecording) -> None:
         raise ValueError(
             "Capture metadata describes "
             f"{last_capture_end - sample_offset} samples, "
-            "but the recording contains "
-            f"{sample_count} samples. Update captures before export or pass "
-            "force=True to export anyway."
+            f"but the recording contains {sample_count} samples.{remedy}"
         )
 
 
@@ -682,19 +731,24 @@ def _sample_chunk_size(
 
 def _iter_sigmf_data_chunks(
     recording: SigMFRecording,
+    *,
+    item_index: int | None = None,
+    global_metadata: JSONObject | None = None,
 ) -> Iterator[npt.NDArray[Any]]:
     """Yield contiguous chunks in standard SigMF dataset byte order.
 
     Args:
         recording: Recording whose samples should be encoded.
+        item_index: Optional selected batch item.
+        global_metadata: Optional resolved sample encoding metadata.
 
     Yields:
         Contiguous arrays ready to be written to a ``.sigmf-data`` file.
 
     Raises:
-        ValueError: If the recording is batched or has no sample axis.
+        ValueError: If a batch has no selected item or has no sample axis.
     """
-    if recording.batched:
+    if recording.batched and item_index is None:
         raise ValueError(
             "Standard SigMF data encoding only supports unbatched recordings"
         )
@@ -710,13 +764,20 @@ def _iter_sigmf_data_chunks(
 
     for start in range(0, sample_count, chunk_size):
         stop = min(start + chunk_size, sample_count)
-        key: list[slice] = [slice(None)] * len(samples.shape)
+        key: list[slice | int] = [slice(None)] * len(samples.shape)
         key[time_axis] = slice(start, stop)
-        yield _encode_sigmf_samples(
+        if item_index is not None:
+            key[0] = item_index
+        chunk = _encode_sigmf_samples(
             samples[tuple(key)],
             sample_axes=sample_axes,
-            global_metadata=recording.global_metadata,
+            global_metadata=(
+                recording.global_metadata
+                if global_metadata is None
+                else global_metadata
+            ),
         )
+        yield chunk
 
 
 def calculate_sha512(recording: SigMFRecording) -> str:
@@ -767,6 +828,9 @@ def verify_sha512(recording: SigMFRecording) -> bool:
 def _write_sigmf_data_file(
     recording: SigMFRecording,
     data_path: Path,
+    *,
+    item_index: int | None = None,
+    global_metadata: JSONObject | None = None,
 ) -> str:
     """Write recording samples and calculate their SHA-512 by chunk.
 
@@ -776,13 +840,17 @@ def _write_sigmf_data_file(
     Args:
         recording: Recording whose samples should be exported.
         data_path: Target ``.sigmf-data`` path.
+        item_index: Optional selected batch item.
+        global_metadata: Optional resolved sample encoding metadata.
 
     Returns:
         Lowercase SHA-512 hexadecimal digest of the written file.
     """
     digest = hashlib.sha512()
     with data_path.open("wb") as handle:
-        for chunk in _iter_sigmf_data_chunks(recording):
+        for chunk in _iter_sigmf_data_chunks(
+            recording, item_index=item_index, global_metadata=global_metadata
+        ):
             encoded = chunk.tobytes()
             handle.write(encoded)
             digest.update(encoded)
@@ -1265,6 +1333,26 @@ def import_sigmf(
     return recording
 
 
+def _project_item_metadata(
+    recording: SigMFRecording, item_index: int
+) -> JSONObject:
+    """Resolve one independent item's captures into absolute sample indices.
+
+    This operation raises `ValueError` if capture or annotation coordinates are
+    malformed.
+
+    Args:
+        recording: Batched source recording.
+        item_index: Nonnegative item position.
+
+    Returns:
+        Detached metadata with sorted captures and annotations. Local captures
+        win at duplicate starts. Shared acquisition fields supply defaults, but
+        timestamps never carry into local captures or subsequent items.
+    """
+    return recording.signal(item_index).metadata
+
+
 def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
     """Check exported metadata against the SigMF schema before writing data.
 
@@ -1293,6 +1381,7 @@ def export_sigmf(  # noqa: C901
     pretty: bool = True,
     force: bool = False,
     allow_lossy: bool = False,
+    item_index: int | None = None,
 ) -> Path:
     """Export one recording from a SigMF-Zarr store to standard SigMF files.
 
@@ -1307,21 +1396,29 @@ def export_sigmf(  # noqa: C901
             stale. This does not permit metadata loss.
         allow_lossy: Whether to warn and omit native indexes, extension arrays,
             and per-channel metadata. Defaults to rejection.
+        item_index: Nonnegative item position to export from a batch. Each
+            selected item becomes a separate standard SigMF recording.
 
     Returns:
         Written `.sigmf-meta` path.
 
     Raises:
-        ValueError: If the recording is batched, target files already exist,
-            metadata cannot be preserved without `allow_lossy`, metadata is
-            inconsistent with the exported sample count, or metadata violates
-            the SigMF schema.
+        ValueError: If a batch has no valid selected item, target files exist,
+            metadata cannot be preserved or violates the SigMF schema, or
+            sample coordinates are invalid.
     """
     recording = store.recordings.open(recording_name)
-    if recording.batched:
+    if recording.batched and item_index is None:
         raise ValueError(
-            "Standard SigMF export only supports unbatched recordings"
+            "Standard SigMF export only supports unbatched recordings "
+            "unless item_index is selected"
         )
+    if item_index is not None and (
+        not recording.batched
+        or type(item_index) is not int
+        or not 0 <= item_index < len(recording)
+    ):
+        raise ValueError("item_index must select an existing batch item")
     _check_export_loss(recording, allow_lossy=allow_lossy)
     if recording.integrity and not integrity_is_supported(recording.integrity):
         raise ValueError(
@@ -1343,13 +1440,29 @@ def export_sigmf(  # noqa: C901
             "Recording internal metadata SHA-512 does not match current "
             "metadata"
         )
+    projected = (
+        None
+        if item_index is None
+        else _project_item_metadata(recording, item_index)
+    )
     if not force:
-        _validate_export_metadata(recording)
-    global_metadata = _prepare_export_global_metadata(recording)
+        _validate_export_metadata(recording, metadata=projected)
+    global_metadata = _prepare_export_global_metadata(
+        recording,
+        metadata=(
+            None
+            if projected is None
+            else json_object(projected["global"], name="global")
+        ),
+    )
     metadata: dict[str, object] = {
-        SigMFFile.GLOBAL_KEY: global_metadata,
-        SigMFFile.CAPTURE_KEY: list(recording.captures),
-        SigMFFile.ANNOTATION_KEY: list(recording.annotations),
+        "global": global_metadata,
+        "captures": recording.captures
+        if projected is None
+        else projected["captures"],
+        "annotations": recording.annotations
+        if projected is None
+        else projected["annotations"],
     }
 
     _validate_import_metadata(json_object(metadata, name="export metadata"))
@@ -1381,7 +1494,16 @@ def export_sigmf(  # noqa: C901
         tmp_path = Path(tmpdir)
         tmp_meta = tmp_path / meta_path.name
         tmp_data = tmp_path / data_path.name
-        exported_sha512 = _write_sigmf_data_file(recording, tmp_data)
+        exported_sha512 = (
+            _write_sigmf_data_file(recording, tmp_data)
+            if item_index is None
+            else _write_sigmf_data_file(
+                recording,
+                tmp_data,
+                item_index=item_index,
+                global_metadata=global_metadata,
+            )
+        )
         declared_sha512 = global_metadata.get(SHA512_KEY)
         if isinstance(declared_sha512, str) and not hmac.compare_digest(
             declared_sha512.lower(), exported_sha512

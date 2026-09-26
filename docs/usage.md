@@ -773,9 +773,22 @@ export_sigmf(
 )
 ```
 
-Standard SigMF export supports only unbatched recordings. Batched recordings
-represent multiple independent items, so exporting them to standard SigMF
-requires an explicit split strategy that the implementation does not provide.
+Standard SigMF export accepts an unbatched recording or one explicitly selected
+batch item. Pass `item_index=0` to `export_sigmf` to select the first item. The
+index must be a nonnegative integer within the batch. Archive export does not
+accept an item selection.
+
+Item export resolves the item's global overrides and combines shared and local
+annotations. It translates the applicable shared capture from item coordinates
+to the item's `core:offset`, then merges local captures in sample coordinates.
+Local captures win at duplicate starts. Shared acquisition fields supply
+explicit defaults for each local capture, except for `core:datetime`,
+`core:global_index`, and `core:sample_start`. Shared source anchors apply only
+to the item at their declared item offset. Export never infers anchors for later
+items or local captures.
+Captures and annotations are sorted by sample start. Export calculates a new
+item hash and checks any hash explicitly supplied in the item's global metadata.
+The source batch remains unchanged.
 
 Export checks the prepared metadata against the SigMF schema before writing any
 output and raises `ValueError` if it does not conform. For example, captures

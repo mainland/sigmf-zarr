@@ -222,9 +222,10 @@ A recording is treated as batched when
 then named `item`.
 
 SigMF-Zarr extension fields are stripped when exporting a recording back to
-standard SigMF metadata. Other extension declarations and non-`sigmf-zarr:*`
-fields are preserved. Export rejects unsupported native metadata unless the
-caller explicitly permits its omission with a warning.
+standard SigMF metadata. Other extension declarations and supported metadata
+values are retained, subject to the file-reference and hash adjustments in the
+[interchange contract](usage.md). Export rejects unsupported native metadata
+unless the caller explicitly permits its omission with a warning.
 
 ## Complex sample representation
 
