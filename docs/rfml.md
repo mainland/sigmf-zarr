@@ -14,7 +14,11 @@ operation certifies source correctness.
 
 ## Validate profile metadata
 
-Call `sigmf_zarr.validate_rfml(recording)`.
+Call `sigmf_zarr.validate_rfml(recording)` or run:
+
+```bash
+sigmf-zarr store store.zarr recording rec validate-rfml --format json
+```
 
 The validator checks the profile declaration, item alignment, category lookups,
 units, measurement descriptors, finite numerical values, and field ranges. It

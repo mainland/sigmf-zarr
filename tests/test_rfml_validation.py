@@ -120,3 +120,45 @@ def test_profile_conformance_does_not_certify_truth(tmp_path: Path) -> None:
         assert report.indexes_checked == 2
         assert report.unvalidated_fields == ("native:snr",)
         assert report.as_dict()["source_truth_verified"] is False
+
+
+def test_rfml_cli_reports_missing_declaration(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The CLI exposes profile failures separately from store conformance.
+
+    Args:
+        tmp_path: Temporary directory.
+        capsys: Captured command output.
+    """
+    import json
+
+    from sigmf_zarr.cli.sigmf import SigMFCommand
+
+    path = tmp_path / "store.zarr"
+    with SigMFZarrStore.create(path) as store:
+        store.recordings.create(
+            "rec", batched=True, sample_shape=(2,), sample_axes=("time",)
+        )
+    status = SigMFCommand().run(
+        [
+            "store",
+            str(path),
+            "recording",
+            "rec",
+            "validate-rfml",
+            "--format",
+            "json",
+        ]
+    )
+    assert status == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["issues"][0]["path"] == "global/core:extensions"
+    assert report["source_truth_verified"] is False
+
+    arguments = ["store", str(path), "recording", "rec", "validate-rfml"]
+    assert SigMFCommand().run(arguments) == 1
+    text = capsys.readouterr().out.splitlines()
+    assert text[0].startswith("valid=False, indexes=")
+    assert text[1].startswith("global/core:extensions: ")

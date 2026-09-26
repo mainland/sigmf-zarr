@@ -325,7 +325,8 @@ complete.
   undecodable file names, in text output, error messages (including a failed
   `--log` path), warnings, and log records.
 - Report the `time` axis length as `sample_count` and the number of items as
-  `item_count` in `store STORE recording NAME info --format json`.
+  `item_count` in `store STORE recording NAME info --format json`. Print
+  `validate-rfml` results as text unless `--format json` is given.
 - Escape each untrusted field before joining output lines, including
   `--debug` tracebacks, so names with line feeds cannot forge output lines.
 - Exit with status 2 for backend client, overflow, and memory errors.
