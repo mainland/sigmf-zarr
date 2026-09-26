@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from collections import Counter
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -13,13 +14,16 @@ from collections.abc import (
 )
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import cache
 from os import PathLike
 from pathlib import Path
 from typing import Any, cast
 
 import jsonschema
 import numpy as np
+import sigmf
 from jsonschema import ValidationError
+from sigmf.schema import SCHEMA_COLLECTION, get_schema
 from sigmf.sigmffile import SigMFFile
 from zarr.core.array import Array
 from zarr.core.buffer import default_buffer_prototype
@@ -842,6 +846,119 @@ def _recording_issues(
     return issues, indexes_checked
 
 
+@cache
+def _collection_schema() -> dict[str, Any]:
+    """Return the SigMF collection schema of the installed sigmf package.
+
+    Returns:
+        Parsed JSON schema for `.sigmf-collection` documents.
+    """
+    schema: dict[str, Any] = get_schema(schema_file=SCHEMA_COLLECTION)
+    return schema
+
+
+def _collection_schema_issue(
+    path: str, metadata: JSONObject
+) -> ValidationIssue | None:
+    """Check collection metadata against the SigMF collection schema.
+
+    Args:
+        path: Logical collection path.
+        metadata: Collection `metadata` attribute.
+
+    Returns:
+        Issue for the first schema violation, or None.
+    """
+    # This applies the rule of the export check. Export derives `core:streams`
+    # from `recording_ids`, and the schema that sigmf-python bundles describes
+    # each stream as an array, contrary to the SigMF specification, so
+    # `core:streams` is not checked. Export writes the sigmf-python
+    # specification version when `core:version` is absent.
+    collection = {
+        key: value for key, value in metadata.items() if key != "core:streams"
+    }
+    collection.setdefault("core:version", sigmf.__specification__)
+    try:
+        jsonschema.validate({"collection": collection}, _collection_schema())
+    except jsonschema.ValidationError as exc:
+        location = _json_path(exc.absolute_path)
+        return ValidationIssue(
+            path,
+            "metadata does not satisfy the SigMF collection schema: "
+            f"{location}: {exc.message}",
+        )
+    return None
+
+
+def _duplicate_recording_id_issue(
+    path: str, recording_ids: Iterable[str]
+) -> ValidationIssue | None:
+    """Report recording identifiers that a collection lists more than once.
+
+    Args:
+        path: Logical collection path.
+        recording_ids: Collection `recording_ids` attribute.
+
+    Returns:
+        Issue naming each repeated identifier, or None.
+    """
+    duplicates = sorted(
+        name for name, count in Counter(recording_ids).items() if count > 1
+    )
+    if not duplicates:
+        return None
+    return ValidationIssue(
+        path,
+        f"recording_ids must be unique, got {duplicates!r} more than once",
+    )
+
+
+def _collection_issues(
+    store: SigMFZarrStore,
+    collection_name: str,
+    *,
+    recording_names: set[str],
+) -> list[ValidationIssue]:
+    """Validate one collection and its recording references.
+
+    Args:
+        store: Store containing the collection.
+        collection_name: Collection name to validate.
+        recording_names: Recording names available in the store.
+
+
+    Returns:
+        Validation issues for the collection.
+    """
+    path = f"collections/{collection_name}"
+    issues: list[ValidationIssue] = []
+    try:
+        collection = store.collections.open(collection_name)
+        issues.extend(_attribute_issues(path, collection.group))
+        integrity_issue = _integrity_type_issue(path, collection.group.attrs)
+        if integrity_issue is not None:
+            issues.append(integrity_issue)
+        schema_issue = _collection_schema_issue(path, collection.metadata)
+        if schema_issue is not None:
+            issues.append(schema_issue)
+        duplicate_issue = _duplicate_recording_id_issue(
+            path, collection.recording_ids
+        )
+        if duplicate_issue is not None:
+            issues.append(duplicate_issue)
+        missing = sorted(set(collection.recording_ids) - recording_names)
+        if missing:
+            issues.append(
+                ValidationIssue(
+                    path,
+                    f"references missing recordings: {missing!r}",
+                )
+            )
+    except _READ_ERRORS as exc:
+        issues.append(ValidationIssue(path, _issue_message(exc)))
+    return issues
+
+
 def _store_index_issues(
     store: SigMFZarrStore,
 ) -> tuple[list[ValidationIssue], int]:
@@ -1017,6 +1134,16 @@ def validate_store(
         )
         issues.extend(recording_issues)
         indexes_checked += recording_indexes
+
+    available_recordings = set(recording_names)
+    for collection_name in collection_names:
+        issues.extend(
+            _collection_issues(
+                store,
+                collection_name,
+                recording_names=available_recordings,
+            )
+        )
 
     try:
         json_value(store.metadata(), name="attributes")

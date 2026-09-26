@@ -379,3 +379,30 @@ def test_validation_reports_arrays_among_resources(
     assert [(issue.path, issue.message) for issue in report.issues] == [
         (f"{kind}/junk", f"{kind} must contain only groups")
     ]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_reports_non_object_store_integrity(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Root and collection `integrity` attributes must be objects.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    store.collections.create("col", recording_ids=["rec"])
+    zarr.open_group(store_path, mode="r+").attrs[INTEGRITY_ATTR] = "sha512"
+    zarr.open_group(store_path, path="collections/col", mode="r+").attrs[
+        INTEGRITY_ATTR
+    ] = 1
+
+    report = validate_store(store_path)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        ("/", "'integrity' attribute must be a JSON object"),
+        ("collections/col", "'integrity' attribute must be a JSON object"),
+    ]
