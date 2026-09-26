@@ -3,20 +3,32 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 
 from sigmf_zarr._dtype import is_integer_scalar
 from sigmf_zarr.indexes import (
+    _IDENTITY_DTYPE_KINDS,
     _check_category_bounds,
+    _scalar_identity,
     validate_categorical_values,
 )
+from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.provenance import _validate_binding
+from sigmf_zarr.readonly import ReadOnlyArray
 
 if TYPE_CHECKING:
-    pass
+    from sigmf_zarr.store import SigMFRecording
+
+type SplitType = Literal["holdout", "kfold", "custom"]
+"""Interpretation of a named partition assignment."""
+
+type SplitMethod = Literal[
+    "published", "random", "group_random", "chronological", "custom"
+]
+"""Provenance of assignments supplied by the caller."""
 
 
 def _split_labels(attributes: Mapping[str, Any]) -> tuple[str, ...]:
@@ -136,4 +148,192 @@ def _encode_assignments(
     raise ValueError("Split assignments must be integer IDs or label strings")
 
 
-__all__ = []
+def _validate_assignments(
+    recording: SigMFRecording,
+    assignments: ReadOnlyArray | npt.NDArray[Any],
+    attributes: Mapping[str, Any],
+) -> None:
+    """Check assignments and declared group isolation in bounded batches.
+
+    This operation raises `KeyError` if the declared grouping index does not
+    exist.
+
+    Args:
+        recording: Recording whose item identities define the split.
+        assignments: Stored or proposed one-dimensional assignment array.
+        attributes: Stored or proposed split descriptors.
+
+    Raises:
+        ValueError: If assignments or group isolation are invalid, or the
+            grouping index is not a dense item index.
+    """
+    labels = _split_labels(attributes)
+    if not recording.batched or assignments.shape != (len(recording),):
+        raise ValueError(
+            "Split assignments must match the recording item axis"
+        )
+    group_name = attributes.get("group_index")
+    groups = None if group_name is None else recording.index(group_name)
+    if groups is not None:
+        if groups.attrs.get("axis") != "item":
+            raise ValueError("Split group_index must be item-aligned")
+        if "validity" in groups.attrs:
+            raise ValueError("Split group_index must not have a validity mask")
+        if groups.dtype.kind not in _IDENTITY_DTYPE_KINDS:
+            raise ValueError(
+                "Split group identities must be integers or strings"
+            )
+    seen: set[int] = set()
+    # Keep this map across batches to detect leakage between distant items.
+    # Array reads are bounded, but retained state grows with distinct groups.
+    group_partitions: dict[int | str, int] = {}
+    for start in range(0, len(recording), 65536):
+        stop = min(start + 65536, len(recording))
+        values = np.asarray(assignments[start:stop])
+        validate_categorical_values(values, labels=list(labels))
+        seen.update(int(value) for value in np.unique(values))
+        if groups is not None:
+            identities = np.asarray(groups[start:stop])
+            _check_groups(identities, values, group_partitions)
+    missing = [label for i, label in enumerate(labels) if i not in seen]
+    if missing:
+        raise ValueError(f"Split has empty partitions: {missing}")
+
+
+def _check_partition(
+    identity: int | str,
+    partition: int,
+    seen: dict[int | str, int],
+    *,
+    kind: str,
+) -> None:
+    """Require every occurrence of an identity to use its first partition.
+
+    Args:
+        identity: Validated group or source identity.
+        partition: Partition of this occurrence.
+        seen: First partition observed for each identity.
+        kind: Identity role for error messages.
+
+    Raises:
+        ValueError: If the identity occurs in different partitions.
+    """
+    previous = seen.setdefault(identity, int(partition))
+    if previous != partition:
+        raise ValueError(f"{kind} {identity!r} occurs in multiple partitions")
+
+
+def _check_groups(
+    identities: npt.NDArray[Any],
+    values: npt.NDArray[Any],
+    seen: dict[int | str, int],
+) -> None:
+    """Check one batch against partitions seen for earlier identity batches.
+
+    This operation raises `ValueError` if an identity is not an integer or
+    nonempty string, or occurs in several partitions.
+
+    Args:
+        identities: Selected scalar group identities.
+        values: Selected partition IDs.
+        seen: Previous partitions by identity, updated in place.
+    """
+    for identity, partition in zip(identities, values, strict=True):
+        key = _scalar_identity(identity, label="Split group identities")
+        _check_partition(key, partition, seen, kind="Group")
+
+
+class SplitIndex:
+    """Read-only named split view with no cached group-isolation guarantee.
+
+    Descriptors are read on access. Keep the recording unchanged while
+    consuming a view. Call `validate()` to check assignments against declared
+    groups again.
+    """
+
+    _recording: SigMFRecording
+    """Recording containing the split."""
+
+    _name: str
+    """Index name relative to the recording's indexes group."""
+
+    def __init__(self, recording: SigMFRecording, name: str) -> None:
+        """Open a split view after checking its descriptors.
+
+        This operation raises `KeyError` if the index is absent.
+
+        This operation raises `ValueError` if the index structure or
+        descriptors are invalid.
+
+        Args:
+            recording: Recording containing the split.
+            name: Explicit index name.
+        """
+        self._recording = recording
+        self._name = name
+        self._index()
+
+    def _index(self) -> ReadOnlyArray:
+        """Read the index and validate its split descriptors.
+
+        This operation raises `KeyError` if the index is absent.
+
+        Returns:
+            Read-only assignment array.
+
+        Raises:
+            ValueError: If its descriptors or dtype are invalid.
+        """
+        array = self._recording.index(self._name)
+        _split_labels(array.attrs)
+        if array.dtype.kind not in {"i", "u"}:
+            raise ValueError("Split assignments must have integer dtype")
+        return array
+
+    @property
+    def assignments(self) -> ReadOnlyArray:
+        """Read stored partition IDs without checking group isolation.
+
+        Returns:
+            Read-only assignment array.
+        """
+        return self._index()
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        """Read the ordered partition labels.
+
+        Returns:
+            Unique partition names in ID order.
+        """
+        return _split_labels(self._index().attrs)
+
+    @property
+    def provenance(self) -> JSONObject:
+        """Read descriptive split attributes.
+
+        Returns:
+            JSON attributes detached from storage.
+        """
+        attributes = dict(self._index().attrs)
+        for key in ("axis", "field", "kind", "labels"):
+            attributes.pop(key, None)
+        return json_object(attributes, name="split provenance")
+
+    def validate(self) -> None:
+        """Validate stored assignments and declared group isolation.
+
+        Reads bounded batches and retains one partition per distinct group in
+        memory. It leaves the store unchanged.
+
+        This operation raises `KeyError` if the split or grouping index is
+        absent.
+
+        This operation raises `ValueError` if assignments, descriptors, or
+        group isolation fail.
+        """
+        array = self._index()
+        _validate_assignments(self._recording, array, array.attrs)
+
+
+__all__ = ["SplitIndex", "SplitMethod", "SplitType"]
