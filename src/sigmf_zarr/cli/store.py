@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from sigmf_zarr._text import escape_text
-from sigmf_zarr.cli.command import NotFoundError
+from sigmf_zarr.cli.command import NotFoundError, positive_int
 from sigmf_zarr.cli.context import StoreContext
 from sigmf_zarr.cli.group import CommandGroup
 from sigmf_zarr.cli.output import OutputCommand
@@ -187,6 +188,10 @@ class StoreValidateCommand(StoreOutputCommand):
     """Subcommand name used by the argument parser."""
     help = "Validate structure, metadata, indexes, and integrity"
     """Short description shown in the subcommand listing."""
+    parameter_options = MappingProxyType(
+        {"max_array_bytes": "--max-array-bytes"}
+    )
+    """Library parameter names mapped to command-line options."""
 
     def __init__(self, context: StoreContext) -> None:
         """Initialize the validation command.
@@ -213,6 +218,14 @@ class StoreValidateCommand(StoreOutputCommand):
             action="store_true",
             help="Require hashes for the store and every resource.",
         )
+        parser.add_argument(
+            "--max-array-bytes",
+            type=positive_int,
+            help=(
+                "Skip and report checks that would read more than this many "
+                "bytes of one array, chunk, or item metadata entry."
+            ),
+        )
 
     def handle(self, args: argparse.Namespace) -> int:
         """Validate the selected store.
@@ -227,6 +240,7 @@ class StoreValidateCommand(StoreOutputCommand):
             self.context.open(args.store),
             verify_integrity=not args.skip_integrity,
             require_integrity=args.require_integrity,
+            max_array_bytes=args.max_array_bytes,
         )
         self.write_output(args, text=report.format(), value=report.as_dict())
         return 0 if report.valid else 1

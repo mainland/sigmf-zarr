@@ -48,7 +48,15 @@ names a local directory, including one whose name contains `#` or `?`.
 `validate` checks store structure and verifies every declared hash, including
 `core:sha512`. It reads each sample array once for each declared sample hash.
 Pass `--skip-integrity` to check structure only, or `--require-integrity` to
-also require hashes for the store and every recording and collection.
+also require hashes for the store and every recording and collection. For an
+untrusted store, pass `--max-array-bytes` to bound the data that validation
+decodes. Validation does not verify a hash that covers an array whose declared
+logical size, or whose decoded chunk or shard size, exceeds the limit.
+Validation reports each skipped array as an issue. Variable-length strings
+count 16 bytes per element. The limit therefore bounds the number of strings in
+one decoded chunk, but not their length, so a small compressed chunk of long
+strings can still decode to more than the limit. The limit also applies with
+`--skip-integrity`.
 
 Before it reads a local store, `validate` lists the directory tree without
 following links. If it finds a symbolic link, an entry that is neither a
