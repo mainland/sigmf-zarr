@@ -31,9 +31,9 @@ uv sync
 
 `uv sync` creates `.venv` from `uv.lock` and installs the package in editable
 mode with the `dev` dependency group. That group includes the `test` and `docs`
-groups and the checkers at the versions that the lock pins. Run tools from the
-environment as `.venv/bin/python -m <tool>`, which works however the
-environment was built.
+groups, every optional extra, and the checkers at the versions that the lock
+pins. Run tools from the environment as `.venv/bin/python -m <tool>`, which
+works however the environment was built.
 
 Where uv is unavailable, pip 25.1 or later can build an equivalent environment.
 This path ignores `uv.lock`:
@@ -43,6 +43,12 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -U pip
 .venv/bin/python -m pip install -e . --group dev
 ```
+
+The locked environment installs CPU PyTorch from the PyTorch CPU index, which
+`[tool.uv.sources]` in `pyproject.toml` selects. The setting affects only uv's
+development environment. Package installations and the pip path resolve `torch`
+from PyPI, whose Linux wheels include CUDA support. The tox environments set
+`UV_TORCH_BACKEND=cpu`, so they also install CPU PyTorch.
 
 Editable installs load source changes directly, but their installed version
 metadata is captured when the package is built. After changing commits or
@@ -89,13 +95,15 @@ Run the test suite with branch coverage:
 ```
 
 The test suite treats every warning as an error. A coverage run fails below 80
-percent.
+percent. Environments without the optional integrations skip the PyTorch tests,
+so measure coverage only with every extra installed.
 
 Tox runs the tests without the lock, so a runtime dependency missing from
 `pyproject.toml` fails. Its environments are:
 
-- `3.12`, `3.13`, and `3.14`: The tests and coverage on each supported Python
-  version.
+- `3.12`, `3.13`, and `3.14`: The core tests on each supported Python version.
+- `full`: The tests with every optional integration and coverage, on the
+  Python version that runs tox.
 - `min`: The tests with the lowest supported direct dependency versions, on
   Python 3.12.
 - `lint`: Every pre-commit hook. It requires `.venv`.
@@ -105,7 +113,8 @@ Tox runs the tests without the lock, so a runtime dependency missing from
 
 Run one environment with `.venv/bin/tox -e <name>`.
 
-CI runs every tox environment except `linkcheck`. CI also checks that
+CI runs every tox environment except `linkcheck`. It runs `full` on Python
+3.12, 3.13, and 3.14 by starting tox under each version. CI also checks that
 `uv.lock` matches `pyproject.toml`, builds the wheel and source distribution,
 and installs the wheel into a clean environment. The smoke test in that
 environment runs `--help` for every importer, creates a store, and runs
@@ -113,7 +122,10 @@ environment runs `--help` for every importer, creates a store, and runs
 of the exported recording, and integrity verification.
 
 A separate audit workflow checks the locked dependencies with pip-audit on
-every push and pull request and once a week.
+every push and pull request and once a week. The lock pins CPU PyTorch with a
+local version label, such as `2.15.0+cpu`, which is not on PyPI. The workflow
+removes the label so that pip-audit checks the matching PyPI release instead of
+skipping it.
 
 Performance-sensitive tests assert deterministic I/O complexity instead of
 wall-clock limits, which vary across CI hosts. In particular, item-metadata
