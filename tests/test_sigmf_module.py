@@ -27,6 +27,7 @@ from sigmf_zarr.json import (
     json_object_list,
     json_value,
 )
+from sigmf_zarr.sigmf import coerce_samples_for_sigmf
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 from tests.testdata import (
     TEST_FLOAT32_DATA,
@@ -2282,3 +2283,11 @@ def test_export_retains_backup_when_rollback_fails(
     assert (
         backups[0] / ".previous.sigmf-data"
     ).read_bytes() == b"original data"
+
+
+def test_sigmf_axes_cannot_name_an_unrepresented_dimension() -> None:
+    """Reject a feature dimension that standard SigMF cannot encode."""
+    with pytest.raises(ValueError, match="cannot represent sample axes"):
+        coerce_samples_for_sigmf(
+            np.ones((2, 8)), sample_axes=("feature", "time")
+        )
