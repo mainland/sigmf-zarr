@@ -1,6 +1,8 @@
 # Usage
 
-Use SigMF-Zarr as a Python API for building Zarr-backed signal stores.
+Use SigMF-Zarr as a Python API for building Zarr-backed signal stores or from
+the command line to import and export standard SigMF files and supported
+datasets.
 
 ## Installation
 
@@ -20,7 +22,151 @@ Run commands from the repository environment:
 
 ```bash
 .venv/bin/python -m pytest
+.venv/bin/sigmf-zarr --help
 ```
+
+## Command line
+
+The package installs the `sigmf-zarr` command. Its resource-oriented commands
+inspect a store and its recordings and collections:
+
+```bash
+sigmf-zarr store store.zarr info
+sigmf-zarr store store.zarr recordings
+sigmf-zarr store store.zarr recording myrec info --format json
+sigmf-zarr store store.zarr collections
+sigmf-zarr store store.zarr collection paired info
+sigmf-zarr store store.zarr validate
+sigmf-zarr store store.zarr integrity verify
+```
+
+Inspection commands produce human-readable text by default and accept
+`--format json` for scripts. A store argument is a Zarr URL only when it starts
+with an explicit scheme, such as `s3://` or `file://`. Any other store argument
+names a local directory, including one whose name contains `#` or `?`.
+
+`validate` checks store structure and verifies every declared hash, including
+`core:sha512`. It reads each sample array once for each declared sample hash.
+Pass `--skip-integrity` to check structure only, or `--require-integrity` to
+also require hashes for the store and every recording and collection.
+
+Before it reads a local store, `validate` lists the directory tree without
+following links. If it finds a symbolic link, an entry that is neither a
+regular file nor a directory, such as a FIFO or device, or a directory that it
+cannot list, it reports each one and reads no store content. A store opened
+through an fsspec local file system, as in `local:///data/store.zarr` or
+`simplecache::file:///data/store.zarr`, is a local store. A failed read,
+including a failed remote read, is reported as an issue.
+
+`integrity update` recalculates every hash, then checks structure and hash
+presence without reading the samples again.
+
+All importers are subcommands of `sigmf-zarr import`. List the supported
+formats with:
+
+```bash
+sigmf-zarr import --help
+```
+
+Import a single standard SigMF recording:
+
+```bash
+sigmf-zarr import sigmf input.sigmf-meta store.zarr
+```
+
+Import a standard SigMF archive:
+
+```bash
+sigmf-zarr import sigmf input.sigmf store.zarr
+```
+
+All import commands share `SOURCE`, `STORE`, `--recording-name`,
+`--overwrite-store`, `--overwrite-recording`, and `--zarr-format`. Archive
+import rejects `--recording-name` because each recording keeps its archive
+name. When the target store already exists, its Zarr format is detected
+automatically. New stores use Zarr format 3 by default. Pass `--zarr-format 2`
+when creating a new store for a downstream tool that requires the Zarr format 2
+layout:
+
+```bash
+sigmf-zarr import sigmf input.sigmf-meta store.zarr --zarr-format 2
+```
+
+Supplying `--zarr-format` for an existing store verifies that the store has the
+requested format.
+
+Export one unbatched recording back to standard SigMF:
+
+```bash
+sigmf-zarr export store.zarr output.sigmf-meta --recording-name myrec
+```
+
+The equivalent resource-oriented form is:
+
+```bash
+sigmf-zarr store store.zarr recording myrec export output.sigmf-meta
+```
+
+Export a standard SigMF archive:
+
+```bash
+sigmf-zarr export store.zarr output.sigmf --archive --recording rec1
+```
+
+Export targets without a `.sigmf-meta` or `.sigmf` suffix receive one, and dots
+in the target stem are retained. An empty target, a target that ends with a
+path separator, and a target whose final component is `.` or `..` are errors.
+
+The import command can infer standard SigMF input from the file suffix. Use
+`--format` when the suffix is ambiguous.
+
+### Text and JSON output
+
+Text output escapes every nonprintable character in store names, metadata, and
+validation messages. Control characters, such as the escape character and
+carriage return, appear as Python-style backslash escapes, for example `\x1b`
+and `\r`. A line feed in a name or message appears as `\n`, so each name,
+issue, and message occupies one output line. A file name that is not valid
+UTF-8 appears with escapes such as `\udcff`. Backslashes in names are not
+escaped, so text output is for display only. JSON output escapes every
+non-ASCII character, and its strings decode to the stored names.
+
+With `--format json`, each `store` command prints one JSON object:
+
+- `store STORE info` prints `schema_name`, `schema_version`, `zarr_format`,
+  `metadata_sha512`, and the `recordings`, `collections`, and `indexes` name
+  lists.
+- `store STORE validate` and both `integrity` commands print `valid`,
+  `recordings_checked`, `collections_checked`, `indexes_checked`, and
+  `issues`. Each issue has a `path` and a `message`.
+- `store STORE recordings` prints `{"recordings": [...]}`, and
+  `store STORE collections` prints `{"collections": [...]}`.
+- `store STORE recording NAME info` prints `name`, `zarr_format`,
+  `sample_count`, `item_count`, `batched`, `samples_shape`, `samples_chunks`,
+  `sample_axes`, `sample_dtype`, `sample_checksum`, `sha512`,
+  `sample_sha512`, `metadata_sha512`, `num_channels`, `has_item_metadata`,
+  `global_keys`, `num_captures`, `num_annotations`, `extensions`, and
+  `indexes`. `sample_count` is the length of the `time` axis, which is the
+  item length in a batched recording. `item_count` is the number of batch
+  items, or `1` for an unbatched recording.
+- `store STORE recording NAME export` prints `recording` and `output`.
+- `store STORE collection NAME info` prints `name`, `recording_ids`,
+  `metadata_sha512`, and `metadata_keys`.
+- `store STORE collection NAME export` prints `collection` and `output`.
+
+### Exit status
+
+Every command exits with one of these statuses:
+
+- `0`: The command succeeded.
+- `1`: A check failed. Validation or integrity verification found issues.
+- `2`: A usage or input error occurred. Examples are an invalid option, a
+  missing or unreadable store, a missing recording, a failed remote read, and
+  an invalid import source. The command prints a message that starts with
+  `sigmf-zarr: error:` to standard error.
+
+With `--debug`, an input error prints its Python traceback to standard error
+instead, and the command exits with status 1.
 
 ## Create a recording
 
@@ -29,7 +175,8 @@ followed by `://`, such as `s3://`, `http://`, `file://`, or `memory://`, or a
 chained scheme followed by `::`, such as `simplecache::s3://bucket/store.zarr`.
 Any other string, and every `pathlib.Path` or other path-like object, names a
 local directory. SigMF-Zarr does not parse a local path as a URL, so characters
-such as `#` and `?` are part of the directory name.
+such as `#` and `?` are part of the directory name. The command line applies
+the same rule to store arguments.
 
 Create a store with one unbatched real-valued recording:
 

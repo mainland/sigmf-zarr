@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import zarr
 
+from sigmf_zarr.cli.sigmf import SigMFCommand
 from sigmf_zarr.integrity import INTEGRITY_ATTR
 from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
@@ -160,6 +161,43 @@ def test_validation_rejects_big_endian_sample_dtype(
 
     assert [issue.path for issue in report.issues] == ["recordings/rec"]
     assert "little-endian" in report.issues[0].message
+
+
+def test_validation_and_integrity_commands_support_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI commands should validate and refresh hashes for scripts.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        capsys: Pytest output capture fixture.
+    """
+    store_path, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    recording.set_global_field("core:description", "changed")
+
+    status = SigMFCommand().run(
+        [
+            "store",
+            str(store_path),
+            "integrity",
+            "update",
+            "--format",
+            "json",
+        ]
+    )
+    update_result = json.loads(capsys.readouterr().out)
+
+    assert status == 0
+    assert update_result["valid"] is True
+
+    status = SigMFCommand().run(
+        ["store", str(store_path), "validate", "--format", "json"]
+    )
+    validate_result = json.loads(capsys.readouterr().out)
+
+    assert status == 0
+    assert validate_result["valid"] is True
 
 
 def test_validation_reports_missing_stale_and_unsupported_integrity(

@@ -51,4 +51,16 @@ def escape_text(text: str) -> str:
     )
 
 
-__all__ = ["escape_text"]
+def escape_lines(text: str) -> str:
+    """Escape each line of multiline text and keep the line feeds.
+
+    Args:
+        text: Untrusted multiline text.
+
+    Returns:
+        Text whose lines contain only printable characters.
+    """
+    return "\n".join(escape_text(line) for line in text.split("\n"))
+
+
+__all__ = ["escape_lines", "escape_text"]
