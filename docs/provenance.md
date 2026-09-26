@@ -34,6 +34,10 @@ not resolve symbolic links.
 Reconstruct the manifest from the source tree to verify it. Hashing ZIP
 containers identifies the downloaded bytes, including archive packaging.
 
+Standard SigMF import retains the source metadata. It does not insert a new
+import record into that metadata. Existing provenance JSON survives interchange
+under the same preservation rules as other extension fields.
+
 ## Bind derived metadata to its inputs
 
 `capture_inputs(recording, indexes=[...])` returns a version-1 object containing

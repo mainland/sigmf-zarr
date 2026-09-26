@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pytest
-from sigmf import SHA512_KEY
+from sigmf import DATATYPE_KEY, SHA512_KEY
 from sigmf.sigmffile import SigMFFile
 
 import sigmf_zarr.sigmf as sigmf_module
 from sigmf_zarr.json import (
     JSONObject,
     json_object,
+    json_object_list,
     json_value,
 )
-from sigmf_zarr.store import SigMFRecording
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from tests.testdata import (
     TEST_FLOAT32_DATA,
     TEST_METADATA,
@@ -79,6 +82,59 @@ def metadata_without_hash() -> JSONObject:
     }
 
 
+def multichannel_metadata(
+    *,
+    datatype: str,
+    num_channels: int,
+    sample_count: int,
+) -> dict[str, object]:
+    """Return SigMF metadata for a multi-channel test recording.
+
+    Args:
+        datatype: SigMF datatype string.
+        num_channels: Number of interleaved standard SigMF channels.
+        sample_count: Number of time samples per channel.
+
+    Returns:
+        Standard SigMF metadata object.
+    """
+    return {
+        SigMFFile.GLOBAL_KEY: {
+            "core:datatype": datatype,
+            "core:num_channels": num_channels,
+            "core:version": "1.2.0",
+        },
+        SigMFFile.CAPTURE_KEY: [{"core:sample_start": 0}],
+        SigMFFile.ANNOTATION_KEY: [
+            {
+                "core:sample_start": 0,
+                "core:sample_count": sample_count,
+            }
+        ],
+    }
+
+
+def write_standard_sigmf(
+    meta_path: str | Path,
+    samples: np.ndarray,
+    metadata: Mapping[str, object],
+) -> None:
+    """Create one small standard SigMF recording on disk.
+
+    Args:
+        meta_path: Target metadata path.
+        samples: Sample array to write.
+        metadata: SigMF metadata object.
+    """
+    meta_file = Path(meta_path)
+    data_file = meta_file.with_suffix(".sigmf-data")
+    data_file.write_bytes(np.ascontiguousarray(samples).tobytes())
+
+    sigmf_file = SigMFFile(metadata=metadata)
+    sigmf_file.set_data_file(data_file=data_file)
+    sigmf_file.tofile(str(meta_file), overwrite=True)
+
+
 @dataclass
 class FakeRecording:
     """Simple fake recording used by the module tests."""
@@ -100,6 +156,31 @@ class FakeRecording:
     sample_axes: tuple[str, ...] = ("time",)
     """Axis names in storage order."""
 
+    def set_samples(self, samples: np.ndarray) -> None:
+        """Set fake recording samples.
+
+        Args:
+            samples: Sample array to store.
+        """
+        self.samples = np.asarray(samples)
+
+    def set_global_field(self, key: str, value: object) -> None:
+        """Set one fake global metadata field.
+
+        Args:
+            key: Metadata key to set.
+            value: Metadata value to store.
+        """
+        self.global_metadata[key] = json_value(value, name=key)
+
+    def update_integrity(self) -> dict[str, object]:
+        """Pretend to update internal integrity metadata.
+
+        Returns:
+            Empty fake integrity object.
+        """
+        return {}
+
     def axis_index(self, axis_name: str) -> int:
         """Return the fake runtime axis index.
 
@@ -119,6 +200,92 @@ class FakeRecording:
             Number of samples along the fake time axis.
         """
         return int(self.samples.shape[self.axis_index("time")])
+
+
+class FakeRecordings:
+    """Simple recordings view with create/open behavior."""
+
+    def __init__(
+        self, recordings: dict[str, FakeRecording] | None = None
+    ) -> None:
+        """Initialize a fake recordings view.
+
+        Args:
+            recordings: Optional initial recordings.
+        """
+        self._recordings = {} if recordings is None else recordings
+
+    def __getitem__(self, recording_name: str) -> FakeRecording:
+        """Open an existing fake recording.
+
+        Args:
+            recording_name: Recording name.
+
+        Returns:
+            Fake recording.
+        """
+        return self.open(recording_name)
+
+    def open(self, recording_name: str, **kwargs: object) -> FakeRecording:
+        """Open an existing fake recording.
+
+        Args:
+            recording_name: Recording name.
+            **kwargs: Ignored open options.
+
+        Returns:
+            Fake recording.
+        """
+        del kwargs
+        return self._recordings[recording_name]
+
+    def create(self, recording_name: str, **kwargs: object) -> FakeRecording:
+        """Create a fake recording.
+
+        Args:
+            recording_name: Recording name.
+            **kwargs: Creation options.
+
+        Returns:
+            Fake recording.
+        """
+        sample_axes = kwargs.get("sample_axes", ("time",))
+        assert isinstance(sample_axes, tuple)
+        recording = FakeRecording(
+            name=recording_name,
+            batched=bool(kwargs.get("batched", False)),
+            global_metadata=json_object(
+                kwargs.get("global_metadata", {}), name="global_metadata"
+            ),
+            captures=json_object_list(
+                kwargs.get("captures", []), name="captures"
+            ),
+            annotations=json_object_list(
+                kwargs.get("annotations", []), name="annotations"
+            ),
+            sample_axes=sample_axes,
+        )
+        self._recordings[recording_name] = recording
+        return recording
+
+
+@dataclass
+class FakeStore:
+    """Simple fake store exposing the subset used by the module."""
+
+    recordings: FakeRecordings = field(default_factory=FakeRecordings)
+    """Recording registry exposed by the store."""
+
+    def _update_metadata_integrity_when_complete(self) -> None:
+        """Pretend to update store metadata integrity."""
+
+    def list_recordings(self) -> tuple[str, ...]:
+        """Return fake recording names.
+
+        Returns:
+            Sorted fake recording names.
+        """
+        return tuple(sorted(self.recordings._recordings))
 
 
 class ChunkTrackingSamples:
@@ -176,6 +343,162 @@ class ChunkTrackingSamples:
             Sample array dtype.
         """
         return self._samples.dtype
+
+
+def test_import_sigmf_reads_standard_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Import one standard SigMF recording into a testable store API.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    samples = TEST_FLOAT32_DATA.copy()
+    meta_path = tmp_path / "source.sigmf-meta"
+    store = FakeStore()
+    write_standard_sigmf(meta_path, samples, TEST_METADATA)
+
+    monkeypatch.setattr(
+        sigmf_module,
+        "SigMFZarrStore",
+        lambda *args, **kwargs: store,
+    )
+
+    recording = sigmf_module.import_sigmf(
+        tmp_path / "store.zarr",
+        meta_path,
+        recording_name="rec",
+    )
+
+    assert recording.name == "rec"
+    np.testing.assert_allclose(
+        recording.samples,
+        TEST_FLOAT32_DATA,
+    )
+    assert recording.sample_axes == ("time",)
+    assert recording.global_metadata == TEST_METADATA[SigMFFile.GLOBAL_KEY]
+    assert recording.captures == TEST_METADATA[SigMFFile.CAPTURE_KEY]
+    assert recording.annotations == TEST_METADATA[SigMFFile.ANNOTATION_KEY]
+
+
+def test_import_sigmf_can_create_zarr_format_2(tmp_path: Path) -> None:
+    """Standard SigMF import should support a format-2 target store.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    meta_path = tmp_path / "source.sigmf-meta"
+    store_path = tmp_path / "store.zarr"
+    write_standard_sigmf(meta_path, TEST_FLOAT32_DATA, TEST_METADATA)
+
+    recording = sigmf_module.import_sigmf(
+        store_path,
+        meta_path,
+        zarr_format=2,
+    )
+
+    assert SigMFZarrStore.open(store_path).zarr_format == 2
+    np.testing.assert_allclose(recording.samples[:], TEST_FLOAT32_DATA)
+
+
+def test_import_sigmf_auto_detects_existing_zarr_format_2(
+    tmp_path: Path,
+) -> None:
+    """Standard SigMF import should preserve an existing format-2 store.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    meta_path = tmp_path / "source.sigmf-meta"
+    store_path = tmp_path / "store.zarr"
+    write_standard_sigmf(meta_path, TEST_FLOAT32_DATA, TEST_METADATA)
+    SigMFZarrStore.create(store_path, zarr_format=2)
+
+    recording = sigmf_module.import_sigmf(store_path, meta_path)
+
+    assert SigMFZarrStore.open(store_path).zarr_format == 2
+    np.testing.assert_allclose(recording.samples[:], TEST_FLOAT32_DATA)
+
+
+def test_import_sigmf_stores_complex_samples_with_iq_axis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Import should store complex SigMF data as leading I/Q samples.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    samples = TEST_FLOAT32_DATA.astype(np.complex64) * (1 + 2j)
+    metadata = metadata_without_hash()
+    global_metadata_of(metadata)[DATATYPE_KEY] = "cf32_le"
+    meta_path = tmp_path / "source.sigmf-meta"
+    store = FakeStore()
+    write_standard_sigmf(meta_path, samples, metadata)
+
+    monkeypatch.setattr(
+        sigmf_module,
+        "SigMFZarrStore",
+        lambda *args, **kwargs: store,
+    )
+
+    recording = sigmf_module.import_sigmf(
+        tmp_path / "store.zarr",
+        meta_path,
+        recording_name="rec",
+    )
+
+    assert recording.sample_axes == ("iq", "time")
+    assert recording.samples.shape == (2, 16)
+    np.testing.assert_allclose(recording.samples[0], samples.real)
+    np.testing.assert_allclose(recording.samples[1], samples.imag)
+
+
+def test_import_sigmf_stores_real_multichannel_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Import should store interleaved real channels as a channel axis.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    samples = np.arange(16, dtype=np.float32).reshape(8, 2)
+    metadata = multichannel_metadata(
+        datatype="rf32_le",
+        num_channels=2,
+        sample_count=8,
+    )
+    meta_path = tmp_path / "source.sigmf-meta"
+    store = FakeStore()
+    write_standard_sigmf(meta_path, samples, metadata)
+
+    monkeypatch.setattr(
+        sigmf_module,
+        "SigMFZarrStore",
+        lambda *args, **kwargs: store,
+    )
+
+    recording = sigmf_module.import_sigmf(
+        tmp_path / "store.zarr",
+        meta_path,
+        recording_name="rec",
+    )
+
+    assert recording.sample_axes == ("channel", "time")
+    assert recording.samples.shape == (2, 8)
+    np.testing.assert_allclose(recording.samples[0], samples[:, 0])
+    np.testing.assert_allclose(recording.samples[1], samples[:, 1])
+
+
+def test_sigmf_num_channels_rejects_invalid_metadata() -> None:
+    """Import metadata parsing should reject invalid num_channels."""
+    with pytest.raises(ValueError, match="core:num_channels") as excinfo:
+        sigmf_module._sigmf_num_channels({"core:num_channels": True})
+    assert "must be an integer" in str(excinfo.value)
 
 
 def test_coerce_sigmf_samples_rejects_channel_remainder() -> None:

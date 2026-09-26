@@ -590,10 +590,12 @@ Managed API mutations and writable mutation contexts remove every affected
 native hash before writing. A failed index mutation leaves the index explicitly
 invalid. A full `store.update_integrity()` pass recalculates recording,
 collection, and root hashes, while `store.verify_integrity()` requires all of
-those hashes to be present and current. These whole-content hashes complement
-chunk CRC32C. They do not authenticate a store against an attacker who can
-alter both content and stored hashes or bypass the API to modify the backing
-Zarr store directly.
+those hashes to be present and current. Importers hash the resource they write.
+They also update the store-wide hash when every other recording and collection
+has current hashes, and otherwise leave it absent. These whole-content hashes
+complement chunk CRC32C. They do not authenticate a store against an attacker
+who can alter both content and stored hashes or bypass the API to modify the
+backing Zarr store directly.
 
 ### Canonical JSON encoding
 
