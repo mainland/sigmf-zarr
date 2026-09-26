@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -171,6 +172,81 @@ def test_reserved_per_item_signal_fields_rejected(
     value: JSONObject = {"core:sample_start": 0, "sigmf-zarr:unknown": "bad"}
     with pytest.raises(ValueError, match="reserved"):
         recording.set_item_metadata_entry(0, {section: [value]})
+
+
+@pytest.mark.parametrize("field", ["metadata", "recording_ids"])
+def test_collection_requires_declared_attributes(
+    tmp_path: Path, field: str
+) -> None:
+    """Report absent collection fields instead of substituting defaults.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        field: Required collection attribute to remove.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    collection = store.collections.create("all")
+    # A failed managed mutation restores the field, so remove it the way an
+    # external writer would.
+    del collection._raw_group.attrs[field]
+    report = validate_store(store)
+    assert not report.valid
+    assert report.collections_checked == 1
+    assert report.issues[0].path == "collections/all"
+    assert field in report.issues[0].message
+
+
+def _damage_metadata_document(group_path: Path, damage: str) -> None:
+    """Make one group's attribute document unreadable.
+
+    Args:
+        group_path: Local Zarr group directory.
+        damage: Kind of damage to apply.
+    """
+    v3_document = group_path / "zarr.json"
+    document = v3_document if v3_document.exists() else group_path / ".zattrs"
+    text = document.read_text()
+    if damage == "truncated":
+        document.write_text(text[: len(text) // 2])
+        return
+    value = "9" * 5000 if damage == "long-integer" else "[" * 100_000
+    if damage == "deep":
+        value += "]" * 100_000
+    decoded = json.loads(text)
+    decoded.pop("attributes" if document is v3_document else "x:bad", None)
+    encoded = json.dumps(decoded)
+    document.write_text(encoded[:-1] + f', "x:bad": {value}}}')
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("damage", ["truncated", "long-integer", "deep"])
+@pytest.mark.parametrize("kind", ["recordings", "collections"])
+def test_validation_reports_unreadable_child_documents(
+    tmp_path: Path, zarr_format: int, damage: str, kind: str
+) -> None:
+    """One unreadable child document must not hide the other resources.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        damage: Kind of damage to apply.
+        kind: Resource container holding the damaged child.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        store_path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    for name in ("bad", "good"):
+        store.recordings.create(name, sample_shape=(4,))
+    for name in ("bad", "good"):
+        store.collections.create(name, recording_ids=["good"])
+    _damage_metadata_document(store_path / kind / "bad", damage)
+
+    report = validate_store(store_path)
+
+    assert [issue.path for issue in report.issues] == [f"{kind}/bad"]
+    assert report.recordings_checked == 2
+    assert report.collections_checked == 2
 
 
 @pytest.mark.parametrize(
@@ -457,4 +533,31 @@ def test_validation_reports_arrays_among_resources(
 
     assert [(issue.path, issue.message) for issue in report.issues] == [
         (f"{kind}/junk", f"{kind} must contain only groups")
+    ]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_reports_non_object_store_integrity(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Root and collection `integrity` attributes must be objects.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    store.collections.create("col", recording_ids=["rec"])
+    zarr.open_group(store_path, mode="r+").attrs[INTEGRITY_ATTR] = "sha512"
+    zarr.open_group(store_path, path="collections/col", mode="r+").attrs[
+        INTEGRITY_ATTR
+    ] = 1
+
+    report = validate_store(store_path)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        ("/", "'integrity' attribute must be a JSON object"),
+        ("collections/col", "'integrity' attribute must be a JSON object"),
     ]

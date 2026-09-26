@@ -200,3 +200,92 @@ def test_validation_reports_orphan_prefixes(
             "keys exist under this name, but it has no Zarr node metadata",
         ),
     ]
+
+
+@FORMATS
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        (
+            {"core:version": 7},
+            "$.collection['core:version']: 7 is not of type 'string'",
+        ),
+        (
+            {"core:description": ["a"]},
+            "$.collection['core:description']: ['a'] is not of type 'string'",
+        ),
+    ],
+)
+def test_validation_applies_sigmf_collection_schema(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    metadata: dict[str, Any],
+    message: str,
+) -> None:
+    """Collection metadata that export would reject is reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        metadata: Collection metadata.
+        message: Expected issue detail.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    store.collections.create("col", recording_ids=["rec"], metadata=metadata)
+
+    prefix = "metadata does not satisfy the SigMF collection schema: "
+    assert _issues(validate_store(store_path)) == [
+        ("collections/col", prefix + message)
+    ]
+
+
+def test_collection_schema_permits_absent_version(tmp_path: Path) -> None:
+    """Export supplies `core:version`, so a collection may omit it.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path)
+    store.recordings.create("rec", sample_shape=(4,))
+    store.collections.create(
+        "col",
+        recording_ids=["rec"],
+        metadata={"core:description": "pair", "x:field": [1, 2]},
+    )
+
+    assert validate_store(store_path).issues == ()
+
+
+@FORMATS
+def test_collection_recording_ids_must_be_unique(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Writers reject, and validation reports, repeated recording IDs.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    collection = store.collections.create("col", recording_ids=["rec"])
+    message = "recording IDs must be unique"
+    with pytest.raises(ValueError, match=message):
+        store.collections.create("dup", recording_ids=["rec", "rec"])
+    with pytest.raises(ValueError, match=message):
+        collection.set_recording_ids(["rec", "rec"])
+    _raw_group(store_path, "collections/col").attrs["recording_ids"] = [
+        "rec",
+        "rec",
+    ]
+
+    assert _issues(validate_store(store_path)) == [
+        (
+            "collections/col",
+            "recording_ids must be unique, got ['rec'] more than once",
+        )
+    ]
