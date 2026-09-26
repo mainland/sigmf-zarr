@@ -9,6 +9,7 @@ from typing import NoReturn
 
 import pytest
 
+import sigmf_zarr.cli.sigmf as sigmf_cli
 from sigmf_zarr import SigMFZarrStore
 from sigmf_zarr.cli import Command, StoreContext
 
@@ -147,3 +148,41 @@ def test_store_context_reuses_one_store(tmp_path: Path) -> None:
     store = context.open(path)
     assert context.open(path) is store
     store.close()
+
+
+def test_detect_import_format_from_suffixes() -> None:
+    """Import format should auto-detect from common path suffixes."""
+    assert (
+        sigmf_cli.detect_import_format(
+            Path("input.sigmf-meta"),
+            "auto",
+            archive=False,
+        )
+        == "sigmf"
+    )
+    assert (
+        sigmf_cli.detect_import_format(
+            Path("input.sigmf"),
+            "auto",
+            archive=False,
+        )
+        == "sigmf-archive"
+    )
+    with pytest.raises(ValueError, match="sigmf-zarr import --help"):
+        sigmf_cli.detect_import_format(
+            Path("dataset.pkl"),
+            "auto",
+            archive=False,
+        )
+
+
+def test_detect_import_format_prefers_explicit_archive_flag() -> None:
+    """Archive flag should force SigMF archive handling."""
+    assert (
+        sigmf_cli.detect_import_format(
+            Path("input.anything"),
+            "auto",
+            archive=True,
+        )
+        == "sigmf-archive"
+    )
