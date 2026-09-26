@@ -9,8 +9,9 @@ import numpy as np
 import pytest
 from zarr.core.array import Array
 
-from sigmf_zarr import SigMFRecording, SigMFZarrStore
+from sigmf_zarr import SigMFRecording, SigMFZarrStore, validate_store
 from sigmf_zarr.indexes import validate_categorical_values
+from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.store import ZarrFormat
 
 
@@ -205,3 +206,322 @@ def test_categorical_validation(values: Any, labels: object) -> None:
     """
     with pytest.raises(ValueError, match=r"Categorical|finite"):
         validate_categorical_values(values, labels=labels)
+
+
+def test_json_lookup_values_are_independent(recording: SigMFRecording) -> None:
+    """Nested JSON labels retain a one-dimensional result with detached copies.
+
+    Args:
+        recording: Example recording.
+    """
+    with recording.mutate_index("class_id") as index:
+        index.attrs["labels"] = [[1, 2], {"mode": "QPSK"}]
+    result = recording.decode_index("class_id", selection=[0, 0, 1])
+    assert result.shape == (3,)
+    result[0].append(3)
+    result[2]["mode"] = "changed"
+    assert result[1] == [1, 2]
+    assert recording.index("class_id").attrs["labels"] == [
+        [1, 2],
+        {"mode": "QPSK"},
+    ]
+
+
+def test_metadata_and_indexes_remain_independent(
+    recording: SigMFRecording,
+) -> None:
+    """JSON and sample edits neither synchronize nor invalidate category IDs.
+
+    Args:
+        recording: Example recording.
+    """
+    recording.set_item_metadata(
+        [{"global": {"example:class": "new"}}, {}, {}], overwrite=True
+    )
+    with recording.mutate_samples() as samples:
+        samples[:] = 1
+    first = recording.resolved_item_metadata(0)["global"]
+    second = recording.resolved_item_metadata(1)["global"]
+    assert json_object(first, name="global")["example:class"] == "new"
+    assert json_object(second, name="global")["example:class"] == "shared"
+    assert recording.decode_index("class_id", selection=0).tolist() == ["BPSK"]
+    assert validate_store(recording._store, verify_integrity=False).valid
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "axis",
+        "field",
+        "labels",
+        "unit",
+        "kind",
+        "sigmf-zarr:valid",
+        "sigmf-zarr:invalid-reason",
+    ],
+)
+def test_attributes_cannot_override_index_contract(
+    recording: SigMFRecording, key: str
+) -> None:
+    """Invalid replacement attributes fail before touching the existing index.
+
+    Args:
+        recording: Example recording.
+        key: Attribute owned by the index model.
+    """
+    recording.update_integrity()
+    before = recording.integrity
+    with pytest.raises(ValueError, match="override"):
+        recording.add_index(
+            "class_id",
+            [1, 1, 1],
+            axis="item",
+            field="example:class",
+            overwrite=True,
+            attributes={key: "override"},
+        )
+    assert recording.index("class_id")[:].tolist() == [0, 1, 0]
+    assert recording.integrity == before
+
+
+def test_descriptive_attributes(recording: SigMFRecording) -> None:
+    """Persist detached provenance without introducing a binding.
+
+    Args:
+        recording: Example recording.
+    """
+    attributes: dict[str, JSONObject] = {
+        "measurement": {"definition": "source"}
+    }
+    index = recording.add_index(
+        "snr",
+        [1, 2, 3],
+        axis="item",
+        field="example:snr",
+        attributes=attributes,
+    )
+    attributes["measurement"]["definition"] = "changed"
+    assert index.attrs["measurement"] == {"definition": "source"}
+
+
+def test_structural_open_defers_only_entry_validation(
+    recording: SigMFRecording, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open without JSON reads, then reject corrupt selected entries and scans.
+
+    Args:
+        recording: Example recording.
+        monkeypatch: Patch fixture.
+    """
+    recording._item_metadata_array[1] = "not JSON"
+    original = Array.__getitem__
+
+    def guarded_read(self: Array[Any], selection: Any) -> Any:
+        """Detect a metadata payload read during structural opening.
+
+        Args:
+            self: Zarr array being read.
+            selection: Slice or index requested from the array.
+
+        Returns:
+            Result of the original array read.
+        """
+        assert not self.path.endswith("item_metadata")
+        return original(self, selection)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Array, "__getitem__", guarded_read)
+        opened = recording._store.recordings.open(
+            "rec",
+            validation="structural",
+        )
+        assert opened.decode_index("class_id", selection=0).tolist() == [
+            "BPSK"
+        ]
+    assert opened.get_item_metadata(0)["global"] == {"example:class": "JSON"}
+    with pytest.raises(ValueError, match="not valid JSON"):
+        opened.get_item_metadata(1)
+    with pytest.raises(ValueError, match="not valid JSON"):
+        recording._store.recordings.open("rec", validation="full")
+    assert not validate_store(recording._store, verify_integrity=False).valid
+
+
+def test_structural_open_rejects_misaligned_metadata(
+    recording: SigMFRecording,
+) -> None:
+    """Skipping entry scans must retain structural checks.
+
+    Args:
+        recording: Example recording.
+    """
+    recording._item_metadata_array.resize((2,))
+    with pytest.raises(ValueError, match="item axis shape"):
+        recording._store.recordings.open("rec", validation="structural")
+
+
+@pytest.mark.parametrize("defect", ["dtype", "checksum"])
+def test_structural_open_validates_storage_descriptors(
+    recording: SigMFRecording, defect: str
+) -> None:
+    """Reject wrong string storage and missing checksums without a JSON scan.
+
+    Args:
+        recording: Example recording.
+        defect: Invalid metadata storage descriptor.
+    """
+    from zarr.core.dtype import VariableLengthUTF8, ZDTypeLike
+
+    group = recording._raw_group
+    del group["item_metadata"]
+    # zarr annotates create_array with invariant ZDType parameters that reject
+    # its own VariableLengthUTF8, so restate the accepted type.
+    dtype = (
+        "int32"
+        if defect == "dtype"
+        else cast(ZDTypeLike, VariableLengthUTF8())
+    )
+    group.create_array("item_metadata", shape=(3,), dtype=dtype)
+    message = "variable-length UTF-8" if defect == "dtype" else "CRC32C"
+    with pytest.raises(ValueError, match=message):
+        recording._store.recordings.open("rec", validation="structural")
+
+
+def test_invalid_mode_fails_before_creation(recording: SigMFRecording) -> None:
+    """Reject an unknown validation mode before any store mutation.
+
+    Args:
+        recording: Example recording.
+    """
+    with pytest.raises(ValueError, match="validation"):
+        recording._store.recordings.open("new", validation=cast(Any, "none"))
+    assert "new" not in recording._store.recordings
+
+
+def test_invalid_attributes_fail_before_replacement(
+    recording: SigMFRecording,
+) -> None:
+    """Reject non-JSON provenance before deleting an existing array.
+
+    Args:
+        recording: Example recording.
+    """
+    with pytest.raises(ValueError, match="finite"):
+        recording.add_index(
+            "class_id",
+            [1, 1, 1],
+            axis="item",
+            field="example:class",
+            overwrite=True,
+            attributes={"measurement": float("nan")},
+        )
+    assert recording.index("class_id")[:].tolist() == [0, 1, 0]
+
+
+@pytest.mark.parametrize("key", ["field", "kind"])
+def test_required_descriptors_are_checked_on_read_and_mutation(
+    recording: SigMFRecording, key: str
+) -> None:
+    """Missing descriptors must prevent reads, validation, and certification.
+
+    Args:
+        recording: Example recording in either physical format.
+        key: Required descriptor to remove.
+    """
+    original = recording.index("class_id").attrs[key]
+    with (
+        pytest.raises(ValueError, match=key),
+        recording.mutate_index("class_id") as index,
+    ):
+        del index.attrs[key]
+    with pytest.raises(ValueError, match="invalid"):
+        recording.index("class_id")
+
+    # A separately produced store may omit descriptors without an invalid
+    # marker. Its reader must apply the same structural contract.
+    array = recording._indexes_group["class_id"]
+    del array.attrs["sigmf-zarr:valid"]
+    with pytest.raises(ValueError, match=key):
+        recording.index("class_id")
+    report = validate_store(recording._store, require_integrity=True)
+    assert not report.valid
+    assert any(key in issue.message for issue in report.issues)
+    with pytest.raises(ValueError, match=key):
+        recording._store.update_integrity()
+
+    with recording.mutate_index("class_id") as index:
+        index.attrs[key] = original
+    recording._store.update_integrity()
+    assert validate_store(recording._store, require_integrity=True).valid
+
+
+@pytest.mark.parametrize("key", ["field", "kind"])
+@pytest.mark.parametrize("value", ["", None, 12])
+def test_invalid_descriptors_do_not_replace_an_index(
+    recording: SigMFRecording, key: str, value: Any
+) -> None:
+    """Reject malformed descriptors before changing an existing index.
+
+    Args:
+        recording: Example recording in either physical format.
+        key: Required descriptor to replace.
+        value: Invalid descriptor value.
+    """
+    recording._store.update_integrity()
+    attributes = dict(recording.index("class_id").attrs)
+    descriptors = {"field": "example:class", "kind": "metadata", key: value}
+    with pytest.raises(ValueError, match=key):
+        recording.add_index(
+            "class_id", [1, 1, 1], axis="item", overwrite=True, **descriptors
+        )
+    np.testing.assert_array_equal(recording.index("class_id")[:], [0, 1, 0])
+    assert dict(recording.index("class_id").attrs) == attributes
+    assert recording._store.verify_integrity()
+
+
+def test_validation_reports_non_group_containers(
+    recording: SigMFRecording,
+) -> None:
+    """A recording `indexes` array is an issue rather than an exception.
+
+    Args:
+        recording: Example recording in either physical format.
+    """
+    group = recording._raw_group
+    del group["indexes"]
+    group.create_array("indexes", shape=(1,), dtype="int8")
+    report = validate_store(recording._store)
+    assert not report.valid
+    assert [issue.path for issue in report.issues] == ["recordings/rec"]
+    assert "'indexes' must be a group" in report.issues[0].message
+
+
+def test_add_index_rejects_non_string_unit(recording: SigMFRecording) -> None:
+    """The optional unit descriptor must be a string.
+
+    Args:
+        recording: Example recording.
+    """
+    with pytest.raises(ValueError, match="unit must be a string"):
+        recording.add_index(
+            "snr_db",
+            np.zeros(3),
+            axis="item",
+            field="radioml:snr",
+            unit=cast(Any, 5),
+        )
+    assert "snr_db" not in recording.indexes
+
+
+def test_decode_index_rejects_deep_labels(recording: SigMFRecording) -> None:
+    """Labels too deep to detach raise `ValueError`.
+
+    Args:
+        recording: Example recording.
+    """
+    deep: Any = "BPSK"
+    for _ in range(900):
+        deep = [deep]
+    recording._indexes_group["class_id"].attrs["labels"] = [deep, "QPSK"]
+
+    with pytest.raises(ValueError, match="nested too deeply"):
+        recording.decode_index("class_id", selection=0)

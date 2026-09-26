@@ -307,6 +307,7 @@ class SigMFRecording:
         store: SigMFZarrStore,
         recording_name: str,
         *,
+        validation: Literal["full", "structural"] = "structural",
         create: bool = False,
         overwrite: bool = False,
         batched: bool = False,
@@ -334,6 +335,11 @@ class SigMFRecording:
         Args:
             store: Parent SigMF-Zarr store containing the recording.
             recording_name: Recording identifier under `recordings/`.
+            validation: Whether to validate only the storage descriptors of
+                per-item metadata (`structural`, the default) or every stored
+                JSON entry as well (`full`). Structural opening reads no array
+                chunks, so its cost does not depend on the number of items.
+                Accessors validate the entries they read.
             create: Whether to create the recording instead of opening it.
             overwrite: Whether creation may replace an existing recording.
             batched: Whether the `samples` array includes a leading batch axis
@@ -367,9 +373,12 @@ class SigMFRecording:
 
         Raises:
             ValueError: If `overwrite` is requested without `create`, the
-                recording exists and `overwrite` is false, or creation lacks a
-                valid `sample_shape`.
+                recording exists and `overwrite` is false, creation lacks a
+                valid `sample_shape`, the validation mode is unsupported, or
+                stored metadata is malformed.
         """
+        if validation not in {"full", "structural"}:
+            raise ValueError("validation must be full or structural")
         if overwrite and not create:
             raise ValueError("overwrite requires create=True")
         _validate_resource_name(recording_name, kind="Recording")
@@ -409,7 +418,7 @@ class SigMFRecording:
             )
             self._validate_metadata_attrs()
             self._validate_sample_array_shape()
-            self._validate_item_metadata_array()
+            self._validate_item_metadata_array(entries=validation == "full")
             self._validate_channel_metadata_groups()
             self._validate_sample_checksum()
 
@@ -1295,12 +1304,37 @@ class SigMFRecording:
                 f"{sample_shape!r}"
             )
 
-    def _validate_item_metadata_array(self) -> None:
-        """Validate optional per-item metadata storage.
+    def _validate_item_metadata_fill_value(
+        self, item_metadata: Array[Any]
+    ) -> None:
+        """Require the empty string as the per-item metadata fill value.
+
+        Missing chunks read as the fill value. The empty string is not a JSON
+        object, so entry validation stops at the first missing chunk instead of
+        iterating over every chunk that the declared shape implies.
+
+        Args:
+            item_metadata: Backing per-item metadata array.
 
         Raises:
-            ValueError: If the recording layout, array shape, checksum, or an
-                encoded metadata entry is invalid.
+            ValueError: If the fill value is not the empty string.
+        """
+        fill_value = item_metadata.fill_value
+        if not isinstance(fill_value, str) or fill_value:
+            raise ValueError(
+                f"Recording {self.name!r} item_metadata fill value must be "
+                f"the empty string, got {fill_value!r}"
+            )
+
+    def _validate_item_metadata_array(self, *, entries: bool = True) -> None:
+        """Validate optional per-item metadata storage.
+
+        Args:
+            entries: Whether to validate every stored JSON entry as well.
+
+        Raises:
+            ValueError: If the recording layout, array shape, checksum, fill
+                value, or an encoded metadata entry is invalid.
         """
         present = "item_metadata" in self._raw_group.array_keys()
         if not present:
@@ -1319,6 +1353,13 @@ class SigMFRecording:
                 f"{expected_shape!r}"
             )
         array_metadata = cast(Any, item_metadata.metadata)
+        stored_dtype = (
+            array_metadata.dtype
+            if self._store.zarr_format == 2
+            else array_metadata.data_type
+        )
+        if not isinstance(stored_dtype, VariableLengthUTF8):
+            raise ValueError("item_metadata must use variable-length UTF-8")
         if self._store.zarr_format == 2:
             filters = array_metadata.filters or ()
             has_crc32c = any(
@@ -1330,21 +1371,57 @@ class SigMFRecording:
             raise ValueError(
                 f"Recording {self.name!r} item_metadata chunks must use CRC32C"
             )
+        self._validate_item_metadata_fill_value(item_metadata)
 
-        # Validate by physical chunk to bound memory and avoid one read per
-        # item on remote stores.
+        if entries:
+            self._validate_item_metadata_entries()
+
+    def _validate_item_metadata_entries(
+        self, *, max_text_bytes: int | None = None
+    ) -> bool:
+        """Validate stored per-item JSON entries in item order.
+
+        Entries are read one physical chunk at a time, which bounds memory by
+        one decoded chunk and avoids one read per item on remote stores. Call
+        this only after the storage descriptors have been validated.
+
+        This operation raises `ValueError` if an entry that was checked is not
+        a valid metadata bundle.
+
+        Args:
+            max_text_bytes: Greatest total UTF-8 size of the entries to decode,
+                or ``None`` for no limit.
+
+        Returns:
+            True if every entry was validated, or False if the entries hold
+            more than `max_text_bytes` bytes of text. In that case the entries
+            after the limit are not checked.
+        """
+        if not self.has_item_metadata:
+            return True
+        item_metadata = self._item_metadata_array
         chunk_length = max(int(item_metadata.chunks[0]), 1)
+        text_bytes = 0
         for start in range(0, len(self), chunk_length):
             stop = min(start + chunk_length, len(self))
             encoded_entries = np.asarray(
                 item_metadata[start:stop], dtype=object
             )
             for offset, raw in enumerate(encoded_entries):
-                item_index = start + offset
+                if max_text_bytes is not None:
+                    text = str(raw)
+                    text_bytes += (
+                        len(text)
+                        if text.isascii()
+                        else len(text.encode("utf-8", "surrogatepass"))
+                    )
+                    if text_bytes > max_text_bytes:
+                        return False
                 type(self)._decode_item_metadata_entry(
                     raw,
-                    item_index=item_index,
+                    item_index=start + offset,
                 )
+        return True
 
     def _validate_channel_metadata_groups(self) -> None:
         """Validate channel count metadata and channel subgroups.
@@ -1935,7 +2012,8 @@ class SigMFRecording:
 
         Raises:
             ValueError: If the array is not one-dimensional, its axis is
-                invalid, or its length does not match the indexed axis.
+                invalid, its length does not match the indexed axis, or a
+                required descriptor is missing or malformed.
         """
         error = self._index_structure_error(index_name, index)
         if error is not None:
