@@ -802,6 +802,12 @@ restores the declared byte order for floating-point samples.
 Standard SigMF import reads sample data in bounded blocks. Sample conversion
 does not require materializing the complete dataset.
 
+Import retains the source `core:version`, capture timestamps, annotations, and
+namespaced fields within the three standard metadata sections. Conversion does
+not preserve JSON formatting, archive layout, or metadata-file bytes. Export
+may insert default `core:num_channels` and `core:offset` values and regenerates
+dataset and collection stream hashes.
+
 Import rejects metadata-only inputs, datasets with nonzero `core:header_bytes`
 or `core:trailing_bytes`, and extension-defined top-level objects. Import also
 rejects `sigmf-zarr:*` fields in global metadata and a `sigmf-zarr` extension

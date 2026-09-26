@@ -167,6 +167,7 @@ complete.
 
 - Import and export standard SigMF recordings, archives, and collections.
   Preserve and verify standard SigMF dataset hashes.
+- Preserve source recording versions.
 - Reject unsupported input metadata before destination creation.
 - Require explicit permission, and warn, before omitting native indexes,
   extension arrays, or channel metadata during standard export.

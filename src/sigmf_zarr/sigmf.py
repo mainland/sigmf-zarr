@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import warnings
 from collections.abc import Iterator
+from copy import deepcopy
 from os import PathLike
 from pathlib import Path
 from typing import Any, cast
@@ -1281,7 +1282,7 @@ def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
         ) from exc
 
 
-def export_sigmf(
+def export_sigmf(  # noqa: C901
     store: SigMFZarrStore,
     recording_name: str,
     output_path: str | PathLike[str],
@@ -1350,7 +1351,11 @@ def export_sigmf(
     }
 
     _validate_import_metadata(json_object(metadata, name="export metadata"))
-    sigmf_file = SigMFFile(metadata=metadata)
+    sigmf_file = SigMFFile(metadata=deepcopy(metadata))
+    if "core:version" in global_metadata:
+        sigmf_file.set_global_field(
+            "core:version", global_metadata["core:version"]
+        )
     _validate_sigmf_schema(sigmf_file)
     meta_path = _metadata_path(output_path)
     data_path = meta_path.with_suffix(".sigmf-data")
