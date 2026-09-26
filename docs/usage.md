@@ -48,7 +48,15 @@ names a local directory, including one whose name contains `#` or `?`.
 `validate` checks store structure and verifies every declared hash, including
 `core:sha512`. It reads each sample array once for each declared sample hash.
 Pass `--skip-integrity` to check structure only, or `--require-integrity` to
-also require hashes for the store and every recording and collection.
+also require hashes for the store and every recording and collection. For an
+untrusted store, pass `--max-array-bytes` to bound the data that validation
+decodes. Validation does not verify a hash that covers an array whose declared
+logical size, or whose decoded chunk or shard size, exceeds the limit.
+Validation reports each skipped array as an issue. Variable-length strings
+count 16 bytes per element. The limit therefore bounds the number of strings in
+one decoded chunk, but not their length, so a small compressed chunk of long
+strings can still decode to more than the limit. The limit also applies with
+`--skip-integrity`.
 
 Before it reads a local store, `validate` lists the directory tree without
 following links. If it finds a symbolic link, an entry that is neither a
@@ -122,14 +130,15 @@ The import command can infer standard SigMF input from the file suffix. Use
 
 ### Text and JSON output
 
-Text output escapes every nonprintable character in store names, metadata, and
-validation messages. Control characters, such as the escape character and
-carriage return, appear as Python-style backslash escapes, for example `\x1b`
-and `\r`. A line feed in a name or message appears as `\n`, so each name,
-issue, and message occupies one output line. A file name that is not valid
-UTF-8 appears with escapes such as `\udcff`. Backslashes in names are not
-escaped, so text output is for display only. JSON output escapes every
-non-ASCII character, and its strings decode to the stored names.
+Text output escapes every nonprintable character in store names, metadata,
+validation messages, warnings, log messages, error messages, and `--debug`
+tracebacks. Control characters, such as the escape character and carriage
+return, appear as Python-style backslash escapes, for example `\x1b` and `\r`.
+A line feed in a name or message appears as `\n`, so each name, issue, and
+message occupies one output line. A file name that is not valid UTF-8
+appears with escapes such as `\udcff`. Backslashes in names are not escaped,
+so text output is for display only. JSON output escapes every non-ASCII
+character, and its strings decode to the stored names.
 
 With `--format json`, each `store` command prints one JSON object:
 
@@ -162,8 +171,12 @@ Every command exits with one of these statuses:
 - `1`: A check failed. Validation or integrity verification found issues.
 - `2`: A usage or input error occurred. Examples are an invalid option, a
   missing or unreadable store, a missing recording, a failed remote read, and
-  an invalid import source. The command prints a message that starts with
-  `sigmf-zarr: error:` to standard error.
+  an invalid import source. The command prints the usage line of the selected
+  subcommand and a message that starts with `sigmf-zarr: error:` to standard
+  error. Where a library message names a Python parameter that has a
+  command-line option, such as `overwrite=True`, the message names the
+  option, such as `--overwrite`. A missing recording or collection is named
+  with its kind, as in `recording not found: 'name'`.
 
 With `--debug`, an input error prints its Python traceback to standard error
 instead, and the command exits with status 1.

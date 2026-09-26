@@ -121,9 +121,10 @@ complete.
   `collections/`, a non-object `integrity` attribute, a non-string index
   `unit`, and symbolic links below the root of a local store.
 - Report `MemoryError` during validation as an issue. The optional
-  `max_array_bytes` argument of `validate_store()` skips hash verification for
-  arrays whose declared logical size exceeds the limit and reports each such
-  array.
+  `max_array_bytes` argument of `validate_store()` and the
+  `--max-array-bytes` option of `sigmf-zarr store validate` skip hash
+  verification for arrays whose declared logical size exceeds the limit and
+  report each such array.
 - Record file and importer provenance, and bind derived outputs to logical
   samples, source metadata, and explicitly selected indexes.
 - Exclude the global `core:sha512` field from the version-1 input-binding
@@ -201,5 +202,14 @@ complete.
 
 - Provide the `sigmf-zarr` command for store inspection, validation,
   integrity updates, and SigMF interchange.
+- Escape nonprintable characters, such as terminal control sequences and
+  undecodable file names, in text output, error messages (including a failed
+  `--log` path), warnings, and log records.
 - Report the `time` axis length as `sample_count` and the number of items as
   `item_count` in `store STORE recording NAME info --format json`.
+- Escape each untrusted field before joining output lines, including
+  `--debug` tracebacks, so names with line feeds cannot forge output lines.
+- Exit with status 2 for backend client, overflow, and memory errors.
+- Name command-line options rather than Python parameters in errors, name
+  the kind of a missing resource, and print the selected subcommand's usage
+  line. Allow `--max-array-bytes` with `--skip-integrity`.

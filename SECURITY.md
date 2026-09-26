@@ -60,11 +60,11 @@ one can show them content that the integrity hashes do not cover.
 Reading any part of a chunk or shard fetches and decodes all of it. A small
 store can declare large or highly compressible chunks, so the memory and time
 of a read are bounded by the chunk size, not by the requested selection. For an
-untrusted store, pass `max_array_bytes` to validation. Validation then reads no
-array, chunk, or shard whose nominal decoded size exceeds the limit.
-Variable-length strings count 16 bytes per element, so one small compressed
-chunk of long strings can still decode to more than the limit. A large
-`item_metadata` entry can require much more memory during Zarr's string
+untrusted store, pass `max_array_bytes` (`--max-array-bytes`) to validation.
+Validation then reads no array, chunk, or shard whose nominal decoded size
+exceeds the limit. Variable-length strings count 16 bytes per element, so one
+small compressed chunk of long strings can still decode to more than the limit.
+A large `item_metadata` entry can require much more memory during Zarr's string
 decoding than its encoded size. `max_array_bytes` does not bound that
 intermediate allocation. Apply an external memory limit during full validation
 or item-metadata reads of untrusted stores.
