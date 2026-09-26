@@ -178,11 +178,12 @@ class ImportSigMFCommand(ImportCommand):
                 args.store,
                 args.source,
                 overwrite_store=args.overwrite_store,
-                overwrite_recordings=args.overwrite_recording,
+                overwrite_recording=args.overwrite_recording,
+                overwrite_collection=args.overwrite_collection,
                 automatic_sharding=not args.no_sample_sharding,
                 zarr_format=args.zarr_format,
             )
-            print(store.info())
+            print_text(store.info())
             return 0
 
         if import_format == "sigmf":
@@ -195,7 +196,7 @@ class ImportSigMFCommand(ImportCommand):
                 automatic_sharding=not args.no_sample_sharding,
                 zarr_format=args.zarr_format,
             )
-            print(recording.info())
+            print_text(recording.info())
             return 0
 
         raise ValueError(f"Unsupported SigMF import format: {import_format}")
