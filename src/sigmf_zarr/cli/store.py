@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from sigmf_zarr._text import escape_text
+from sigmf_zarr.cli.command import NotFoundError
 from sigmf_zarr.cli.context import StoreContext
 from sigmf_zarr.cli.group import CommandGroup
 from sigmf_zarr.cli.output import OutputCommand
@@ -94,6 +95,42 @@ def collection_result(collection: SigMFCollection) -> dict[str, Any]:
         "metadata_sha512": collection.metadata_sha512,
         "metadata_keys": sorted(collection.metadata),
     }
+
+
+def require_recording(store: SigMFZarrStore, name: str) -> SigMFZarrStore:
+    """Check that a selected recording exists.
+
+    Args:
+        store: Source store.
+        name: Recording name.
+
+    Returns:
+        The same store.
+
+    Raises:
+        NotFoundError: If the recording does not exist.
+    """
+    if name not in store.recordings:
+        raise NotFoundError("recording", name)
+    return store
+
+
+def require_collection(store: SigMFZarrStore, name: str) -> SigMFZarrStore:
+    """Check that a selected collection exists.
+
+    Args:
+        store: Source store.
+        name: Collection name.
+
+    Returns:
+        The same store.
+
+    Raises:
+        NotFoundError: If the collection does not exist.
+    """
+    if name not in store.collections:
+        raise NotFoundError("collection", name)
+    return store
 
 
 class StoreOutputCommand(OutputCommand):
@@ -347,7 +384,8 @@ class RecordingInfoCommand(StoreOutputCommand):
         Returns:
             Process exit status.
         """
-        recording = self.context.open(args.store).recordings[args.name]
+        store = require_recording(self.context.open(args.store), args.name)
+        recording = store.recordings[args.name]
         self.write_output(
             args,
             text=recording.info(),
@@ -509,7 +547,8 @@ class CollectionInfoCommand(StoreOutputCommand):
         Returns:
             Process exit status.
         """
-        collection = self.context.open(args.store).collections[args.name]
+        store = require_collection(self.context.open(args.store), args.name)
+        collection = store.collections[args.name]
         self.write_output(
             args,
             text=collection.info(),
@@ -568,7 +607,7 @@ class CollectionExportCommand(StoreOutputCommand):
             Process exit status.
         """
         path = export_sigmf_archive(
-            self.context.open(args.store),
+            require_collection(self.context.open(args.store), args.name),
             args.output,
             collection_name=args.name,
             overwrite=args.overwrite,

@@ -167,7 +167,8 @@ Every command exits with one of these statuses:
   subcommand and a message that starts with `sigmf-zarr: error:` to standard
   error. Where a library message names a Python parameter that has a
   command-line option, such as `overwrite=True`, the message names the
-  option, such as `--overwrite`.
+  option, such as `--overwrite`. A missing recording or collection is named
+  with its kind, as in `recording not found: 'name'`.
 
 With `--debug`, an input error prints its Python traceback to standard error
 instead, and the command exits with status 1.

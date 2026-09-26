@@ -69,6 +69,35 @@ class CommandParser(argparse.ArgumentParser):
         self.exit(2, f"{program}: error: {escape_text(message)}\n")
 
 
+class NotFoundError(KeyError):
+    """A named resource that a command selects does not exist."""
+
+    kind: str
+    """Resource kind, such as `recording` or `collection`."""
+
+    name: str
+    """Requested resource name."""
+
+    def __init__(self, kind: str, name: str) -> None:
+        """Record the missing resource.
+
+        Args:
+            kind: Resource kind.
+            name: Requested resource name.
+        """
+        super().__init__(name)
+        self.kind = kind
+        self.name = name
+
+    def __str__(self) -> str:
+        """Return a message that names the resource kind.
+
+        Returns:
+            Message such as `recording not found: 'name'`.
+        """
+        return f"{self.kind} not found: {self.name!r}"
+
+
 def error_message(
     exc: BaseException, options: Mapping[str, str] | None = None
 ) -> str:
@@ -87,7 +116,9 @@ def error_message(
         Printable message. An exception with an empty message, such as
         `MemoryError`, is reported by its type name.
     """
-    if isinstance(exc, KeyError) and exc.args:
+    if isinstance(exc, NotFoundError):
+        message = str(exc)
+    elif isinstance(exc, KeyError) and exc.args:
         # KeyError renders its key with quotes and no context.
         message = f"not found: {exc.args[0]!r}"
     else:
@@ -507,6 +538,7 @@ __all__ = [
     "CommandParser",
     "EscapingFormatter",
     "ImportCommand",
+    "NotFoundError",
     "error_message",
     "format_escaped_warning",
     "package_version",

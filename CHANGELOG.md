@@ -209,5 +209,6 @@ complete.
 - Escape each untrusted field before joining output lines, including
   `--debug` tracebacks, so names with line feeds cannot forge output lines.
 - Exit with status 2 for backend client, overflow, and memory errors.
-- Name command-line options rather than Python parameters in errors and print
-  the selected subcommand's usage line.
+- Name command-line options rather than Python parameters in errors, name
+  the kind of a missing resource, and print the selected subcommand's usage
+  line.
