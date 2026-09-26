@@ -440,6 +440,11 @@ leading `item` axis and `core:sample_start` defaults to the old item count.
 A shared capture timestamp applies only to the item at that offset. It does
 not establish timestamps for later items.
 
+A shared capture must pass the checks that `validate_store()` applies. Its
+`core:sample_start` must be a nonnegative integer that does not precede the
+start of the last stored capture, and the capture must satisfy the SigMF
+schema. `append_samples()` raises `ValueError` before any write otherwise.
+
 For independently acquired items, supply `item_captures` with one capture list
 per appended item. Use multiple captures within a list for transitions or
 acquisition gaps within one item:
@@ -720,8 +725,10 @@ Use `mutate_extensions()`, `mutate_item_metadata()`,
 setters instead of reaching through a public Zarr handle. These paths validate
 JSON metadata and invalidate the recording, collection, and root digests they
 affect. `set_global_field()` rejects the `sigmf-zarr` storage fields, which the
-recording maintains from its sample array. Updates to `core:extensions` retain
-one canonical SigMF-Zarr declaration and preserve other namespace declarations.
+recording maintains from its sample array. It also rejects a value that
+violates the SigMF schema that `validate_store()` applies, such as a string
+`core:sample_rate`. Updates to `core:extensions` retain one canonical
+SigMF-Zarr declaration and preserve other namespace declarations.
 
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
