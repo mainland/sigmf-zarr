@@ -16,7 +16,6 @@ from collections.abc import (
 )
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import cache
 from os import PathLike
 from pathlib import Path
 from typing import Any, cast
@@ -24,9 +23,6 @@ from typing import Any, cast
 import jsonschema
 import numpy as np
 import sigmf
-from jsonschema import ValidationError
-from sigmf.schema import SCHEMA_COLLECTION, get_schema
-from sigmf.sigmffile import SigMFFile
 from zarr.core.array import Array
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.group import Group
@@ -34,6 +30,10 @@ from zarr.core.sync import sync
 
 from sigmf_zarr._consolidated import members, without_consolidated_metadata
 from sigmf_zarr._text import escape_text
+from sigmf_zarr.export_plan import (
+    validate_sigmf_collection_schema,
+    validate_sigmf_schema,
+)
 from sigmf_zarr.integrity import (
     INTEGRITY_ATTR,
     _decoded_chunk_nbytes,
@@ -1137,17 +1137,6 @@ def _recording_issues(
     return issues, indexes_checked
 
 
-@cache
-def _collection_schema() -> dict[str, Any]:
-    """Return the SigMF collection schema of the installed sigmf package.
-
-    Returns:
-        Parsed JSON schema for `.sigmf-collection` documents.
-    """
-    schema: dict[str, Any] = get_schema(schema_file=SCHEMA_COLLECTION)
-    return schema
-
-
 def _collection_schema_issue(
     path: str, metadata: JSONObject
 ) -> ValidationIssue | None:
@@ -1160,23 +1149,23 @@ def _collection_schema_issue(
     Returns:
         Issue for the first schema violation, or None.
     """
-    # This applies the rule of the export check. Export derives `core:streams`
-    # from `recording_ids`, and the schema that sigmf-python bundles describes
-    # each stream as an array, contrary to the SigMF specification, so
-    # `core:streams` is not checked. Export writes the sigmf-python
-    # specification version when `core:version` is absent.
-    collection = {
-        key: value for key, value in metadata.items() if key != "core:streams"
-    }
+    # The shared check omits `core:streams`, which export derives from
+    # `recording_ids`. Export writes the sigmf-python specification version
+    # when `core:version` is absent.
+    collection = dict(metadata)
     collection.setdefault("core:version", sigmf.__specification__)
     try:
-        jsonschema.validate({"collection": collection}, _collection_schema())
-    except jsonschema.ValidationError as exc:
-        location = _json_path(exc.absolute_path)
+        validate_sigmf_collection_schema(collection)
+    except ValueError as exc:
+        cause = exc.__cause__
+        detail = (
+            f"{_json_path(cause.absolute_path)}: {cause.message}"
+            if isinstance(cause, jsonschema.ValidationError)
+            else str(exc)
+        )
         return ValidationIssue(
             path,
-            "metadata does not satisfy the SigMF collection schema: "
-            f"{location}: {exc.message}",
+            f"metadata does not satisfy the SigMF collection schema: {detail}",
         )
     return None
 
@@ -1388,33 +1377,6 @@ def _root_arrays(root: Group) -> Iterator[tuple[str, Array[Any]]]:
             for child, descendant in sorted(members(member, max_depth=None)):
                 if isinstance(descendant, Array):
                     yield f"{name}/{child}", descendant
-
-
-def validate_sigmf_schema(metadata: JSONObject) -> None:
-    """Check standard SigMF metadata against the SigMF core schema.
-
-    Validation applies this check. It uses the schema that sigmf-python selects
-    and also requires captures and annotations to be ordered by
-    `core:sample_start`. A declared `core:version` is checked as written.
-
-    Args:
-        metadata: SigMF metadata document with a `global` object. It is not
-            modified.
-
-    Raises:
-        ValueError: If the metadata violates the SigMF schema.
-    """
-    checker = SigMFFile(metadata=deepcopy(dict(metadata)))
-    global_info = metadata.get("global")
-    # sigmf-python replaces core:version with its own version.
-    if isinstance(global_info, dict) and "core:version" in global_info:
-        checker.set_global_field("core:version", global_info["core:version"])
-    try:
-        checker.validate()
-    except ValidationError as exc:
-        raise ValueError(
-            f"Metadata does not satisfy the SigMF schema: {exc.message}"
-        ) from exc
 
 
 def validate_store(
