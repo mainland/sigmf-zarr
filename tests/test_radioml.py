@@ -163,6 +163,130 @@ def _write_radioml2018_labels(
         source.create_dataset("Z", data=np.zeros((item_count, 1), np.int64))
 
 
+def _write_external_samples(directory: Path, kind: str) -> Path:
+    """Write an HDF5 file whose `X` data lives in another file.
+
+    Args:
+        directory: Directory for the input and the other file.
+        kind: Way in which `X` refers to the other file.
+
+    Returns:
+        Path of the HDF5 input file.
+    """
+    other_path = directory / "other.h5"
+    secret_path = directory / "secret.bin"
+    samples = np.arange(8, dtype=np.float32).reshape(1, 4, 2)
+    secret_path.write_bytes(samples.tobytes())
+    with h5py.File(other_path, "w") as other:
+        other.create_dataset("data/X", data=samples)
+    source_path = directory / "input.h5"
+    _write_radioml2018_labels(source_path, item_count=1)
+    with h5py.File(source_path, "a") as source:
+        if kind == "external-storage":
+            source.create_dataset(
+                "X",
+                shape=(1, 4, 2),
+                dtype=np.float32,
+                external=[(str(secret_path), 0, samples.nbytes)],
+            )
+        elif kind == "external-link":
+            source["X"] = h5py.ExternalLink(str(other_path), "data/X")
+        elif kind == "external-group-link":
+            source["data"] = h5py.ExternalLink(str(other_path), "data")
+            source["X"] = h5py.SoftLink("/data/X")
+        elif kind == "soft-link-through-external-link":
+            source["remote"] = h5py.ExternalLink(str(other_path), "/")
+            source["X"] = h5py.SoftLink("remote/data/X")
+        else:
+            layout = h5py.VirtualLayout(shape=(1, 4, 2), dtype=np.float32)
+            layout[:] = h5py.VirtualSource(
+                str(other_path), "data/X", shape=(1, 4, 2)
+            )
+            source.create_virtual_dataset("X", layout)
+    return source_path
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "external-storage",
+        "external-link",
+        "external-group-link",
+        "soft-link-through-external-link",
+        "virtual-dataset",
+    ],
+)
+def test_radioml2018_reads_only_its_input_file(
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    """Reject samples stored in, or linked from, any other file.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        kind: Way in which `X` refers to another file.
+    """
+    source_path = _write_external_samples(tmp_path, kind)
+    store_path = tmp_path / "store.zarr"
+
+    with pytest.raises(ValueError, match="input file"):
+        radioml2018.import_radioml2018_dataset(
+            store_path, source_path, modulation_classes=("A", "B")
+        )
+
+    assert not store_path.exists()
+
+
+@pytest.mark.parametrize("target", ["/data/X", "X", "./X"])
+def test_radioml2018_follows_soft_links_within_its_input_file(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    """Resolve absolute and relative soft links inside the input file.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        target: Soft-link target of `data/samples`.
+    """
+    source_path = tmp_path / "input.h5"
+    _write_radioml2018_labels(source_path, item_count=1)
+    samples = np.arange(8, dtype=np.float32).reshape(1, 4, 2)
+    with h5py.File(source_path, "a") as source:
+        source.create_dataset("data/X", data=samples)
+        source["data/samples"] = h5py.SoftLink(target)
+
+    store = radioml2018.import_radioml2018_dataset(
+        tmp_path / "store.zarr",
+        source_path,
+        modulation_classes=("A", "B"),
+        samples_dataset="/data/samples",
+    )
+
+    np.testing.assert_array_equal(
+        store.recordings["radioml2018"].samples[:],
+        np.moveaxis(samples, 2, 1),
+    )
+
+
+def test_radioml2018_rejects_soft_link_cycles(tmp_path: Path) -> None:
+    """Stop resolving a soft-link cycle with `ValueError`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    source_path = tmp_path / "input.h5"
+    _write_radioml2018_labels(source_path, item_count=1)
+    with h5py.File(source_path, "a") as source:
+        source["X"] = h5py.SoftLink("/X")
+
+    with pytest.raises(ValueError, match="soft links"):
+        radioml2018.import_radioml2018_dataset(
+            tmp_path / "store.zarr",
+            source_path,
+            modulation_classes=("A", "B"),
+        )
+
+
 @pytest.mark.parametrize(
     ("shape", "chunks", "message"),
     [
