@@ -243,6 +243,13 @@ def test_archive_member_names_raise_value_error(
             ),
             "more than once",
         ),
+        (
+            '{"collection": {"core:version": "1.2.0", "x:deep": '
+            + "[" * 100000
+            + "]" * 100000
+            + "}}",
+            "nests too deeply",
+        ),
     ],
 )
 def test_archive_collection_is_checked(

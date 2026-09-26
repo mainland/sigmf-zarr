@@ -185,8 +185,14 @@ complete.
 - Check exported metadata against the SigMF schema before writing output.
 - Move replaced recordings and collections to a backup during archive import
   instead of copying them.
-- Rename the public Python API parameter `archive_target` of
-  `export_sigmf_archive()` to `output_path`. The old name is not accepted.
+- Rename public Python API parameters to match the other importers and
+  exporters: `archive_source` and `overwrite_recordings` of
+  `import_sigmf_archive()` to `source_path` and `overwrite_recording`, and
+  `archive_target` of `export_sigmf_archive()` to `output_path`. The old names
+  are not accepted.
+- Accept `sample_chunks` and `sample_shards` in `import_sigmf_archive()`. They
+  apply to every recording in the archive, with the same meaning and defaults
+  as in `import_sigmf()`.
 - Read archive member headers with an offset and count bound, so a crafted
   archive cannot make `tarfile` loop (CVE-2025-8194). Count implied parent
   directories against the archive size. Report invalid member names and

@@ -14,6 +14,7 @@ import warnings
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, cast
@@ -23,6 +24,7 @@ import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
 from sigmf import __specification__ as SIGMF_SPECIFICATION
+from sigmf.error import SigMFError
 from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import (
     SigMFFile,
@@ -40,11 +42,13 @@ from sigmf_zarr._dtype import (
 )
 from sigmf_zarr._import_target import (
     open_import_store,
+    remove_new_store_on_failure,
 )
 from sigmf_zarr.export_plan import (
     _check_reserved_signal_fields,
     project_item_indexes,
     validate_sigmf_collection_schema,
+    validate_sigmf_schema,
 )
 from sigmf_zarr.integrity import integrity_is_supported
 from sigmf_zarr.json import (
@@ -60,6 +64,7 @@ from sigmf_zarr.store import (
     SigMFZarrStore,
     ZarrFormat,
 )
+from sigmf_zarr.store._common import _validate_resource_name
 from sigmf_zarr.store._transaction import (
     collection_import_transaction,
     recording_import_transaction,
@@ -715,6 +720,9 @@ def _validate_sample_metadata(
 ) -> None:
     """Validate sample-indexed metadata against a sample count.
 
+    Import and default export both apply this check, so that every imported
+    recording can be exported.
+
     Args:
         global_info: Global metadata with an optional `core:offset`.
         captures: Capture entries.
@@ -1201,6 +1209,368 @@ def _validate_import_zarr_namespace(global_info: JSONObject) -> None:
             f"SigMF import accepts only the canonical {namespace!r} "
             f"extension declaration {canonical!r}"
         )
+
+
+def _validate_import_source(metadata: JSONObject) -> None:
+    """Reject a source document that import cannot store and export again.
+
+    Args:
+        metadata: Original standard SigMF metadata document.
+
+    Raises:
+        ValueError: If `_validate_import_metadata` rejects the document, it
+            violates the SigMF schema that export applies, or a capture or
+            annotation has a reserved `sigmf-zarr:*` field.
+    """  # pydoclint noqa: DOC502
+    _validate_import_metadata(metadata)
+    for section in ("captures", "annotations"):
+        # The schema check below reports a missing section.
+        json_object_list(metadata.get(section, []), name=section)
+    _check_reserved_signal_fields(
+        metadata,
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF import",
+    )
+    validate_sigmf_schema(metadata)
+
+
+def _load_json_object(path: Path, *, name: str) -> JSONObject:
+    """Read one JSON object from a metadata file.
+
+    Args:
+        path: Metadata file path.
+        name: Document name for error messages.
+
+    Returns:
+        Parsed JSON object.
+
+    Raises:
+        ValueError: If the file is not UTF-8 JSON text, nests too deeply to
+            parse, or does not hold a valid JSON object.
+    """
+    try:
+        with path.open(encoding="utf-8") as handle:
+            return json_object(json.load(handle), name=name)
+    except RecursionError as exc:
+        raise ValueError(f"{name} in {str(path)!r} nests too deeply") from exc
+
+
+def _import_data_path(meta_path: Path, global_metadata: JSONObject) -> Path:
+    """Locate and check the dataset file of a standard SigMF recording.
+
+    A conforming dataset file shares the stem of `meta_path`, which the caller
+    named, so a symbolic link to it is followed. A non-conforming
+    `core:dataset` value names a file that the caller did not name, so it must
+    be a regular file and not a symbolic link.
+
+    Args:
+        meta_path: Source `.sigmf-meta` path.
+        global_metadata: Source global metadata with a validated `core:dataset`
+            value, if any.
+
+    Returns:
+        Dataset path. It may be missing, which sigmf-python reports.
+
+    Raises:
+        ValueError: If the dataset exists and is not a regular file, or a
+            `core:dataset` file is a symbolic link.
+    """
+    dataset = global_metadata.get("core:dataset")
+    if isinstance(dataset, str):
+        data_path = meta_path.parent / dataset
+        description = "core:dataset file"
+        status = os.lstat
+    else:
+        data_path = meta_path.parent / (
+            meta_path.name.removesuffix(".sigmf-meta") + ".sigmf-data"
+        )
+        description = "SigMF dataset"
+        status = os.stat
+    try:
+        mode = status(data_path).st_mode
+    except FileNotFoundError:
+        return data_path
+    if not stat.S_ISREG(mode):
+        raise ValueError(
+            f"{description} {str(data_path)!r} is not a regular file"
+        )
+    return data_path
+
+
+def _import_sample_count(data_path: Path, sample_bytes: int) -> int | None:
+    """Count the samples of a source dataset, which must hold at least one.
+
+    Args:
+        data_path: Source dataset path.
+        sample_bytes: Dataset bytes per sample across all channels.
+
+    Returns:
+        Number of complete samples, or `None` if the dataset is missing.
+
+    Raises:
+        ValueError: If the dataset exists and is shorter than one sample.
+    """
+    try:
+        size = data_path.stat().st_size
+    except FileNotFoundError:
+        # sigmf-python reports the missing dataset.
+        return None
+    if size < sample_bytes:
+        raise ValueError(
+            f"SigMF dataset {str(data_path)!r} holds no complete sample. "
+            "SigMF-Zarr recordings need at least one sample"
+        )
+    return size // sample_bytes
+
+
+@dataclass(frozen=True)
+class _SigMFSource:
+    """Standard SigMF recording that import has checked but not stored."""
+
+    name: str
+    """Target recording name."""
+
+    meta_path: Path
+    """Source `.sigmf-meta` path."""
+
+    data_path: Path
+    """Source dataset path."""
+
+    sigmf_file: SigMFFile
+    """Open reader for the source samples."""
+
+    global_metadata: JSONObject
+    """Source global metadata as written."""
+
+    captures: list[JSONObject]
+    """Source captures as written."""
+
+    annotations: list[JSONObject]
+    """Source annotations as written."""
+
+    sample_dtype: np.dtype[Any]
+    """Stored sample dtype."""
+
+    sample_shape: tuple[int, ...]
+    """Stored sample-array shape."""
+
+    sample_axes: tuple[str, ...]
+    """Stored sample axes."""
+
+    chunk_size: int
+    """Time samples per conversion buffer."""
+
+    sha512: str
+    """SHA-512 of the standard dataset bytes that conversion reproduces."""
+
+    def sample_storage(
+        self,
+        zarr_format: ZarrFormat,
+        *,
+        sample_chunks: tuple[int, ...] | None,
+        sample_shards: ShardsLike | None,
+        automatic_sharding: bool,
+    ) -> tuple[tuple[int, ...], ShardsLike | None]:
+        """Resolve the sample-array storage layout of this recording.
+
+        This operation raises `ValueError` if an explicit shape is invalid or
+        sharding is requested for Zarr format 2.
+
+        Args:
+            zarr_format: Physical Zarr format of the target store.
+            sample_chunks: Optional sample-array chunk shape.
+            sample_shards: Optional sample-array shard shape.
+            automatic_sharding: Whether to derive format-3 shards when explicit
+                shards are not supplied.
+
+        Returns:
+            Chunk shape and optional shard shape.
+        """
+        return resolve_import_sample_storage(
+            self.sample_dtype,
+            self.sample_shape,
+            1,
+            batched=False,
+            zarr_format=zarr_format,
+            sample_chunks=sample_chunks,
+            sample_shards=sample_shards,
+            automatic_sharding=automatic_sharding,
+        )
+
+
+def _read_sigmf_source(
+    source_path: str | PathLike[str], recording_name: str | None
+) -> _SigMFSource:
+    """Check a standard SigMF recording and verify its conversion.
+
+    The check reads every sample once, without changing any store.
+
+    Args:
+        source_path: Source `.sigmf-meta` path, `.sigmf-data` path, or path
+            stem.
+        recording_name: Optional recording name override.
+
+    Returns:
+        Checked source.
+
+    Raises:
+        ValueError: If the recording name or the source is invalid or
+            unsupported, default export would reject the metadata, or the
+            samples cannot reproduce the source bytes or `core:sha512`.
+    """
+    filenames = get_sigmf_filenames(str(source_path))
+    target_name = (
+        Path(filenames["base_fn"]).name
+        if recording_name is None
+        else recording_name
+    )
+    _validate_resource_name(target_name, kind="Recording")
+    # sigmf-python inserts defaults and rewrites core:version while reading.
+    # Keep source metadata separate from its normalized sample reader.
+    meta_path = Path(filenames["meta_fn"])
+    metadata = _load_json_object(meta_path, name="SigMF metadata")
+    _validate_import_source(metadata)
+    global_metadata = json_object(metadata.get("global"), name="global")
+    captures = json_object_list(metadata.get("captures"), name="captures")
+    annotations = json_object_list(
+        metadata.get("annotations"), name="annotations"
+    )
+    num_channels = _sigmf_num_channels(global_metadata)
+    datatype = global_metadata.get("core:datatype")
+    if not isinstance(datatype, str):
+        raise ValueError("SigMF global core:datatype must be a string")
+    data_path = _import_data_path(meta_path, global_metadata)
+    try:
+        sample_dtype, component_shape = sigmf_dtype_to_zarr(datatype)
+        bytes_per_time_sample = (
+            sample_dtype.itemsize
+            * num_channels
+            * (2 if component_shape else 1)
+        )
+        sample_count = _import_sample_count(data_path, bytes_per_time_sample)
+        if sample_count is not None:
+            # Apply the checks of default export, so that the recording can be
+            # exported again.
+            _validate_sample_metadata(
+                global_metadata,
+                captures,
+                annotations,
+                sample_count=sample_count,
+            )
+        # The core:sha512 check below verifies the converted byte stream, so
+        # sigmf-python's own full read of the dataset is redundant.
+        sigmf_file = fromfile(str(meta_path), skip_checksum=True)
+    except SigMFError as exc:
+        raise ValueError(f"Invalid SigMF recording: {exc}") from exc
+    sample_count = int(sigmf_file.sample_count)
+    sample_shape = (
+        *((num_channels,) if num_channels > 1 else ()),
+        *component_shape,
+        sample_count,
+    )
+    sample_axes = (
+        *(("channel",) if num_channels > 1 else ()),
+        *(("iq",) if component_shape else ()),
+        "time",
+    )
+    # Limit conversion buffers to approximately eight MiB of source samples.
+    chunk_size = max(1, (8 * 1024 * 1024) // bytes_per_time_sample)
+
+    # Verify representability before changing the target store. Conversion of a
+    # source datatype must reproduce the exact standard SigMF byte stream.
+    source_sha512 = sigmf_file.get_global_field(SHA512_KEY)
+    digest = hashlib.sha512()
+    for samples in _iter_import_sample_chunks(
+        sigmf_file, chunk_size=chunk_size
+    ):
+        digest.update(
+            _encode_sigmf_samples(
+                samples,
+                sample_axes=sample_axes,
+                global_metadata=global_metadata,
+            ).tobytes()
+        )
+    imported_sha512 = digest.hexdigest()
+    if isinstance(source_sha512, str) and not hmac.compare_digest(
+        source_sha512.lower(), imported_sha512
+    ):
+        raise ValueError(
+            "Imported samples do not reproduce the source core:sha512. "
+            "The declared hash is stale, or the source datatype or byte "
+            "layout cannot be represented losslessly"
+        )
+    return _SigMFSource(
+        name=target_name,
+        meta_path=meta_path,
+        data_path=data_path,
+        sigmf_file=sigmf_file,
+        global_metadata=global_metadata,
+        captures=captures,
+        annotations=annotations,
+        sample_dtype=sample_dtype,
+        sample_shape=sample_shape,
+        sample_axes=sample_axes,
+        chunk_size=chunk_size,
+        sha512=imported_sha512,
+    )
+
+
+def _write_sigmf_recording(
+    store: SigMFZarrStore,
+    source: _SigMFSource,
+    *,
+    sample_storage: tuple[tuple[int, ...], ShardsLike | None],
+    overwrite_recording: bool,
+) -> SigMFRecording:
+    """Store a checked SigMF recording inside an import transaction.
+
+    Args:
+        store: Target store.
+        source: Checked source recording.
+        sample_storage: Resolved chunk shape and optional shard shape.
+        overwrite_recording: Whether to replace an existing recording.
+
+    Returns:
+        Imported recording with current hashes.
+
+    Raises:
+        ValueError: If the source samples changed after the check.
+    """
+    sample_chunks, sample_shards = sample_storage
+    recording = store.recordings.create(
+        source.name,
+        batched=False,
+        sample_dtype=source.sample_dtype,
+        sample_shape=source.sample_shape,
+        sample_axes=source.sample_axes,
+        global_metadata=source.global_metadata,
+        captures=source.captures,
+        annotations=source.annotations,
+        sample_chunks=sample_chunks,
+        sample_shards=sample_shards,
+        overwrite=overwrite_recording,
+    )
+    written_digest = hashlib.sha512()
+    with recording.mutate_samples() as destination:
+        start = 0
+        for samples in _iter_import_sample_chunks(
+            source.sigmf_file, chunk_size=source.chunk_size
+        ):
+            stop = start + samples.shape[-1]
+            destination[..., start:stop] = samples
+            written_digest.update(
+                _encode_sigmf_samples(
+                    samples,
+                    sample_axes=source.sample_axes,
+                    global_metadata=source.global_metadata,
+                ).tobytes()
+            )
+            start = stop
+    if not hmac.compare_digest(source.sha512, written_digest.hexdigest()):
+        raise ValueError("SigMF source data changed during import")
+    recording.set_global_field(SHA512_KEY, source.sha512)
+    recording.update_integrity()
+    return recording
 
 
 def _check_export_loss(
@@ -1807,10 +2177,9 @@ def _read_archive_collection(
             `collection` object, the collection violates the SigMF collection
             schema, or `_archive_collection_recording_ids` rejects its streams.
     """
-    with collection_file.open(encoding="utf-8") as handle:
-        metadata = json_object(
-            json.load(handle), name="SigMF collection metadata"
-        )
+    metadata = _load_json_object(
+        collection_file, name="SigMF collection metadata"
+    )
     extra = sorted(set(metadata) - {"collection"})
     if extra:
         raise ValueError(
@@ -1829,6 +2198,34 @@ def _read_archive_collection(
     return name, collection_metadata, recording_ids
 
 
+def _check_archive_files(
+    root: Path,
+    sources: Sequence[_SigMFSource],
+    collection_files: list[Path],
+) -> None:
+    """Reject archive files that import would otherwise discard.
+
+    Args:
+        root: Extracted archive root.
+        sources: Checked recordings.
+        collection_files: Collection metadata files.
+
+    Raises:
+        ValueError: If the archive has a file other than recording metadata,
+            recording datasets, and collection metadata.
+    """
+    retained = set(collection_files)
+    for source in sources:
+        retained.update((source.meta_path, source.data_path))
+    extra = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and path not in retained
+    )
+    if extra:
+        raise ValueError(f"Unsupported auxiliary SigMF archive files: {extra}")
+
+
 # Leading bytes of compressed streams that tarfile would otherwise expand.
 _COMPRESSION_SIGNATURES = (
     ("gzip", b"\x1f\x8b"),
@@ -1837,10 +2234,8 @@ _COMPRESSION_SIGNATURES = (
     ("Zstandard", b"\x28\xb5\x2f\xfd"),
 )
 
-
 # File suffixes that name SigMF files, which a directory must not use.
 _SIGMF_FILE_SUFFIXES = (".sigmf-meta", ".sigmf-data", ".sigmf-collection")
-
 
 # Errors that a malformed header, member name, or member layout causes,
 # rather than the file system that holds or receives the files.
@@ -2064,51 +2459,16 @@ def _extract_sigmf_archive(
             raise ValueError(f"Invalid SigMF archive: {detail}") from exc
 
 
-def _validate_archive_contents(
-    root: Path, meta_files: list[Path], collection_files: list[Path]
-) -> None:
-    """Reject archive members that import would otherwise discard.
-
-    Args:
-        root: Extracted archive root.
-        meta_files: Recording metadata files.
-        collection_files: Collection metadata files.
-
-    Raises:
-        ValueError: If the archive has no recordings, multiple collections, or
-            auxiliary files without a supported storage representation.
-    """
-    if not meta_files:
-        raise ValueError("No SigMF recordings in archive")
-    if len(collection_files) > 1:
-        raise ValueError("Multiple SigMF collections in one archive")
-    retained = set(meta_files + collection_files)
-    for path in meta_files:
-        with path.open(encoding="utf-8") as handle:
-            metadata = json_object(json.load(handle), name="SigMF metadata")
-        _validate_import_metadata(metadata)
-        global_info = json_object(metadata.get("global", {}), name="global")
-        dataset = global_info.get("core:dataset")
-        if isinstance(dataset, str):
-            retained.add(path.parent / dataset)
-        else:
-            retained.add(path.with_suffix(".sigmf-data"))
-    extra = sorted(
-        str(path.relative_to(root))
-        for path in root.rglob("*")
-        if path.is_file() and path not in retained
-    )
-    if extra:
-        raise ValueError(f"Unsupported auxiliary SigMF archive files: {extra}")
-
-
+@remove_new_store_on_failure
 def import_sigmf_archive(
     store_path: str | PathLike[str],
-    archive_source: str | PathLike[str],
+    source_path: str | PathLike[str],
     *,
     overwrite_store: bool = False,
-    overwrite_recordings: bool = False,
+    overwrite_recording: bool = False,
     overwrite_collection: bool = False,
+    sample_chunks: tuple[int, ...] | None = None,
+    sample_shards: ShardsLike | None = None,
     automatic_sharding: bool = True,
     zarr_format: ZarrFormat | None = None,
 ) -> SigMFZarrStore:
@@ -2116,13 +2476,20 @@ def import_sigmf_archive(
 
     Args:
         store_path: Target SigMF-Zarr store path.
-        archive_source: Source `.sigmf` archive path.
-        overwrite_store: Whether to recreate the target store root.
-        overwrite_recordings: Whether to replace existing recordings.
+        source_path: Source `.sigmf` archive path.
+        overwrite_store: Whether to replace an existing SigMF-Zarr store at
+            `store_path`. The target must be absent, an empty directory, or a
+            SigMF-Zarr store, and must not contain the archive.
+        overwrite_recording: Whether to replace each existing recording that
+            has the same name as an archived recording.
         overwrite_collection: Whether to replace an existing collection that
             has the same name as the archived collection.
+        sample_chunks: Optional sample-array chunk shape for every imported
+            recording. Its rank must match each recording's sample array.
+        sample_shards: Optional sample-array shard shape for every imported
+            recording.
         automatic_sharding: Whether to derive format-3 shards for imported
-            recordings.
+            recordings when explicit shards are not supplied.
         zarr_format: Optional physical Zarr format requirement. Existing stores
             are auto-detected when omitted. New stores default to Zarr format
             3.
@@ -2136,12 +2503,14 @@ def import_sigmf_archive(
             directory, a member outside the archive root, conflicting or
             duplicate member names, or members that declare more bytes or
             entries than the archive holds, or has invalid, unsupported, or
-            inconsistent SigMF content, or a recording or the collection exists
-            without overwrite permission.
+            inconsistent SigMF content. Also if a sample chunk or shard shape
+            is invalid, sample sharding is requested for Zarr format 2,
+            `overwrite_store` names a target that it may not replace, or a
+            recording or the collection exists without overwrite permission.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
-        _extract_sigmf_archive(archive_source, tmp_path)
+        _extract_sigmf_archive(source_path, tmp_path)
 
         meta_files = sorted(tmp_path.rglob("*.sigmf-meta"))
         target_names = tuple(
@@ -2149,17 +2518,32 @@ def import_sigmf_archive(
         )
         _validate_archive_names(target_names)
         collection_files = sorted(tmp_path.rglob("*.sigmf-collection"))
-        _validate_archive_contents(tmp_path, meta_files, collection_files)
+        if not meta_files:
+            raise ValueError("No SigMF recordings in archive")
+        if len(collection_files) > 1:
+            raise ValueError("Multiple SigMF collections in one archive")
+        sources = [_read_sigmf_source(path, None) for path in meta_files]
+        _check_archive_files(tmp_path, sources, collection_files)
         collection = (
             _read_archive_collection(collection_files[0], meta_files)
             if collection_files
             else None
         )
 
-        store = SigMFZarrStore(
+        store, sample_storage = open_import_store(
             store_path,
-            overwrite=overwrite_store,
+            overwrite_store=overwrite_store,
             zarr_format=zarr_format,
+            sources=(source_path,),
+            resolve_storage=lambda target_format: [
+                source.sample_storage(
+                    target_format,
+                    sample_chunks=sample_chunks,
+                    sample_shards=sample_shards,
+                    automatic_sharding=automatic_sharding,
+                )
+                for source in sources
+            ],
         )
         if (
             collection is not None
@@ -2174,21 +2558,19 @@ def import_sigmf_archive(
             for name in target_names:
                 rollback.enter_context(
                     recording_import_transaction(
-                        store, name, overwrite=overwrite_recordings
+                        store, name, overwrite=overwrite_recording
                     )
                 )
             if collection is not None:
                 rollback.enter_context(
                     collection_import_transaction(store, collection[0])
                 )
-            for meta_file in meta_files:
-                import_sigmf(
-                    store_path,
-                    meta_file,
-                    overwrite_store=False,
-                    overwrite_recording=overwrite_recordings,
-                    automatic_sharding=automatic_sharding,
-                    zarr_format=zarr_format,
+            for source, storage in zip(sources, sample_storage, strict=True):
+                _write_sigmf_recording(
+                    store,
+                    source,
+                    sample_storage=storage,
+                    overwrite_recording=overwrite_recording,
                 )
 
             if collection is not None:
