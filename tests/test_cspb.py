@@ -14,6 +14,7 @@ import numpy.typing as npt
 import pytest
 
 import sigmf_zarr._import_limits as import_limits
+from sigmf_zarr.cli.sigmf import SigMFCommand
 from sigmf_zarr.cspb import import_cspb_dataset, load_cspb_truth
 from sigmf_zarr.json import JSONObject, json_object, json_object_list
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
@@ -627,6 +628,29 @@ def test_import_cspb_rejects_corrupt_zip_member(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Corrupt CSPB archive") as failure:
         import_cspb_dataset(store_path, archive_path)
     assert isinstance(failure.value.__cause__, BadZipFile)
+    assert not store_path.exists()
+
+
+def test_cspb_command_reports_corrupt_zip_member(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The command line must report a CRC failure without a traceback.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+        capsys: Pytest output capture fixture.
+    """
+    archive_path = tmp_path / "batch.zip"
+    _zip_with_bad_crc(archive_path)
+    store_path = tmp_path / "store.zarr"
+    with pytest.raises(SystemExit) as failure:
+        SigMFCommand().run(
+            ["import", "cspb", str(archive_path), str(store_path)]
+        )
+    assert failure.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert "Corrupt CSPB archive member 'signal_2.tim'" in diagnostic
+    assert "Traceback" not in diagnostic
     assert not store_path.exists()
 
 
