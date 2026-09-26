@@ -31,6 +31,21 @@ def nested(metadata: JSONObject | None, key: str) -> JSONObject:
     return value
 
 
+def test_peak_selection_decodes_named_axes(source: DatasetSource) -> None:
+    """Envelope reads must honor item, channel, and time-axis selections.
+
+    Args:
+        source: Recording with reversed time/IQ order and two channels.
+    """
+    raw = source.read_window(
+        "rec", item=2, start=3, count=4, coordinates={"channel": 1}
+    )
+    peaks = source.read_peaks(
+        "rec", item=2, start=3, count=4, coordinates={"channel": 1}
+    )
+    np.testing.assert_array_equal(peaks, np.abs(raw.samples))
+
+
 @pytest.fixture(params=[2, 3])
 def source(tmp_path: Path, request: pytest.FixtureRequest) -> DatasetSource:
     """Create a recording with reversed time/IQ order and two channels.

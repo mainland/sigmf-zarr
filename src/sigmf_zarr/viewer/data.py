@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from os import PathLike
@@ -12,6 +13,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from sigmf_zarr._chunks import chunk_spans
 from sigmf_zarr._dtype import _complex_from_iq, is_integer_scalar
 from sigmf_zarr.filtering import IndexFilter, filter_items
 from sigmf_zarr.indexes import (
@@ -24,6 +26,9 @@ from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._common import store_location
 from sigmf_zarr.viewer.captures import item_capture_metadata
+from sigmf_zarr.viewer.overview import (
+    summarize_peaks,
+)
 
 
 @dataclass(frozen=True)
@@ -368,6 +373,62 @@ class DatasetSource:
                 for row, item in enumerate(positions)
             ]
 
+    def read_peaks(
+        self,
+        recording_name: str,
+        *,
+        item: int | None = None,
+        start: int = 0,
+        count: int,
+        coordinates: Mapping[str, int] | None = None,
+        bins: int = 1024,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> npt.NDArray[np.float64]:
+        """Read a magnitude envelope without computing spectra or metadata.
+
+        Args:
+            recording_name: Recording name.
+            item: Original item position for a batched recording.
+            start: Inclusive time-axis coordinate.
+            count: Exact positive sample count.
+            coordinates: Positions for additional sample axes.
+            bins: Maximum number of peak bins, from 1 through 4096.
+            cancelled: Cancellation callback checked between bounded reads.
+
+        Returns:
+            Peak magnitudes over uniformly spaced integer sample bins.
+
+        Raises:
+            ValueError: If the settings or selection are invalid.
+            IndexError: If the interval exceeds the recording.
+            concurrent.futures.CancelledError: If cancellation is requested.
+        """  # pydoclint noqa: DOC503
+        if cancelled is not None and cancelled():
+            raise CancelledError()
+        coordinates = dict(coordinates or {})
+        with self._recording(recording_name) as recording:
+            length = recording.samples.shape[
+                recording.runtime_axes.index("time")
+            ]
+            if type(count) is not int or count < 1:
+                raise ValueError("Peak count must be a positive integer")
+            _selection(recording, item, start, count, coordinates)
+            if start + count > length:
+                raise IndexError("Peak interval is out of range")
+
+            return summarize_peaks(
+                _blocks(
+                    recording,
+                    item,
+                    start,
+                    count,
+                    coordinates,
+                    cancelled=cancelled,
+                ),
+                count,
+                bins=bins,
+            )
+
     def read_window(
         self,
         recording_name: str,
@@ -448,6 +509,74 @@ class DatasetSource:
                     recording.runtime_axes.index("time")
                 ],
             )
+
+
+def _blocks(
+    recording: SigMFRecording,
+    item: int | None,
+    start: int,
+    count: int,
+    coordinates: Mapping[str, int],
+    *,
+    cancelled: Callable[[], bool] | None = None,
+    progress: Callable[[int, int], None] | None = None,
+) -> Generator[npt.NDArray[Any], None, None]:
+    """Yield consecutive decoded blocks of a validated interval.
+
+    Reads follow chunk-aligned spans along the time axis, so each stored chunk
+    is decoded once even when it is much longer than a block. One span holds at
+    most the larger of 65536 samples and one chunk.
+
+    Args:
+        recording: Structurally opened recording.
+        item: Optional item position.
+        start: Interval start on the time axis.
+        count: Interval length, within the recording.
+        coordinates: Positions for additional sample axes.
+        cancelled: Cancellation callback checked between blocks.
+        progress: Callback receiving examined and total sample counts.
+
+    Yields:
+        Up to 65536 decoded samples per block.
+
+    Raises:
+        concurrent.futures.CancelledError: If cancellation is requested.
+    """  # pydoclint noqa: DOC503
+    chunk = recording.samples.chunks[recording.runtime_axes.index("time")]
+    # Scalar selections remove every axis except iq and time.
+    time_axis = [
+        axis for axis in recording.runtime_axes if axis in {"iq", "time"}
+    ].index("time")
+    for span_start, span_stop in chunk_spans(
+        start, start + count, int(chunk), 65536
+    ):
+        if cancelled is not None and cancelled():
+            raise CancelledError()
+        # Keep the span in its stored dtype and convert one block at a time,
+        # so a long chunk does not also expand to complex128 at once.
+        stored = np.asarray(
+            recording.samples[
+                _selection(
+                    recording,
+                    item,
+                    span_start,
+                    span_stop - span_start,
+                    coordinates,
+                )
+            ]
+        )
+        prefix = (slice(None),) * time_axis
+        for offset in range(0, span_stop - span_start, 65536):
+            if cancelled is not None and cancelled():
+                raise CancelledError()
+            block = _decode_samples(
+                recording, stored[(*prefix, slice(offset, offset + 65536))]
+            )
+            yield block
+            if progress is not None:
+                progress(span_start - start + offset + len(block), count)
+    if cancelled is not None and cancelled():
+        raise CancelledError()
 
 
 def _read_samples(
