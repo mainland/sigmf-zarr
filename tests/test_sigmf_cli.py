@@ -10,7 +10,7 @@ from typing import NoReturn
 import pytest
 
 import sigmf_zarr.cli.sigmf as sigmf_cli
-from sigmf_zarr.cli import Command
+from sigmf_zarr.cli import Command, ImportCommand
 
 
 def test_command_base_class_is_abstract() -> None:
@@ -133,6 +133,22 @@ def test_command_run_reports_runtime_errors(
     assert "checksum do not match" in capsys.readouterr().err
     with pytest.raises(RuntimeError, match="checksum"):
         FailingCommand().run(["--debug"])
+
+
+def test_import_commands_share_import_base() -> None:
+    """All concrete importers should inherit shared import behavior."""
+    assert issubclass(sigmf_cli.ImportSigMFCommand, ImportCommand)
+
+
+def test_import_command_format_choices_match_literal() -> None:
+    """The --format parser choices should derive from ImportFormat."""
+    parser = sigmf_cli.ImportSigMFCommand().build_parser()
+    format_action = next(
+        action for action in parser._actions if action.dest == "format"
+    )
+
+    assert format_action.choices is not None
+    assert tuple(format_action.choices) == sigmf_cli.IMPORT_FORMAT_CHOICES
 
 
 def test_detect_import_format_from_suffixes() -> None:
