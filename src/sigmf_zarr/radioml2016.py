@@ -26,7 +26,7 @@ from sigmf_zarr._import_target import (
 from sigmf_zarr.integrity import calculate_array_sha512
 from sigmf_zarr.json import JSONObject
 from sigmf_zarr.provenance import import_metadata
-from sigmf_zarr.sample_storage import _resolve_import_layout
+from sigmf_zarr.sample_storage import resolve_import_sample_storage
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 from sigmf_zarr.store._transaction import recording_import_transaction
 
@@ -1268,8 +1268,9 @@ def import_radioml2016_dataset(
     overwrite_recording: bool = False,
     batch_size: int = 4096,
     global_metadata: JSONObject | None = None,
-    iq_chunks: tuple[int, int, int] | None = None,
+    sample_chunks: tuple[int, int, int] | None = None,
     sample_shards: ShardsLike | None = None,
+    automatic_sharding: bool = True,
     sample_compressor: CompressorLike = "auto",
     zarr_format: ZarrFormat | None = None,
 ) -> SigMFZarrStore:
@@ -1292,8 +1293,10 @@ def import_radioml2016_dataset(
         batch_size: Maximum number of sample items copied per write.
             Consecutive source batches share a write when they fit.
         global_metadata: Optional SigMF global metadata to merge.
-        iq_chunks: Optional IQ sample chunks.
-        sample_shards: Optional IQ sample shards.
+        sample_chunks: Optional sample-array chunk shape.
+        sample_shards: Optional sample-array shard shape.
+        automatic_sharding: Whether to derive format-3 shards when explicit
+            shards are not supplied.
         sample_compressor: Optional IQ sample compressor.
         zarr_format: Optional physical Zarr format requirement. Existing stores
             are auto-detected when omitted. New stores default to Zarr format
@@ -1303,14 +1306,12 @@ def import_radioml2016_dataset(
         Updated SigMF-Zarr store.
 
     Raises:
-        ValueError: If shapes, labels, or the batch size are invalid, or sample
-            sharding is requested for Zarr format 2.
+        ValueError: If shapes, labels, or the batch size are invalid, the
+            mapping has more than 4,096 batches, a batch has no items, a sample
+            chunk or shard shape is invalid, sample sharding is requested for
+            Zarr format 2, or `overwrite_store` names a target that it may not
+            replace.
     """
-    if zarr_format == 2 and sample_shards is not None:
-        raise ValueError(
-            "Sample sharding requires Zarr format 3. Omit sample_shards or "
-            "create a Zarr format 3 store"
-        )
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
     dataset = as_radioml2016_dict(dataset)
@@ -1355,19 +1356,27 @@ def import_radioml2016_dataset(
         },
     )
 
-    store, (resolved_chunks, resolved_shards) = open_import_store(
-        store_path,
-        overwrite_store=overwrite_store,
-        zarr_format=zarr_format,
-        sources=(),
-        resolve_storage=lambda fmt: _resolve_import_layout(
-            np.float32,
-            sample_shape,
-            ("iq", "time"),
-            iq_chunks,
-            sample_shards,
-            fmt,
-        ),
+    # The dataset is already in memory, so the target has no source paths to
+    # protect.
+    store, (resolved_sample_chunks, resolved_sample_shards) = (
+        open_import_store(
+            store_path,
+            overwrite_store=overwrite_store,
+            zarr_format=zarr_format,
+            sources=(),
+            resolve_storage=lambda target_format: (
+                resolve_import_sample_storage(
+                    np.float32,
+                    sample_shape,
+                    item_count,
+                    batched=True,
+                    zarr_format=target_format,
+                    sample_chunks=sample_chunks,
+                    sample_shards=sample_shards,
+                    automatic_sharding=automatic_sharding,
+                )
+            ),
+        )
     )
     if recording_name in store.recordings and not overwrite_recording:
         raise ValueError(
@@ -1384,8 +1393,8 @@ def import_radioml2016_dataset(
             sample_shape=sample_shape,
             sample_axes=("iq", "time"),
             global_metadata=metadata,
-            sample_chunks=resolved_chunks,
-            sample_shards=resolved_shards,
+            sample_chunks=resolved_sample_chunks,
+            sample_shards=resolved_sample_shards,
             sample_compressor=sample_compressor,
             overwrite=overwrite_recording,
         )
