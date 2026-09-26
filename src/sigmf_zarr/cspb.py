@@ -939,6 +939,37 @@ def _zarr_sample(samples: npt.NDArray[np.generic]) -> npt.NDArray[np.float32]:
     return np.asarray(samples, dtype=np.float32)
 
 
+def cspb_sample_shape(
+    source_path: str | PathLike[str],
+) -> tuple[int, ...]:
+    """Inspect the first CSPB file and return its Zarr sample shape.
+
+    This operation raises `FileNotFoundError` if the source does not exist.
+
+    Args:
+        source_path: Source ``.tim`` file, ZIP archive, or directory.
+
+    Returns:
+        Per-item shape using an explicit I/Q axis for complex samples.
+
+    Raises:
+        ValueError: If no valid, non-empty ``.tim`` file is found, the source
+            is otherwise invalid as for `import_cspb_dataset`, or the first
+            file exceeds the per-item byte limit.
+    """
+    entries, _ = _discover_tim_entries(Path(source_path))
+    entry = entries[0]
+    if entry.member is None:
+        samples = decode_tim(_read_tim_file(entry.container))
+    else:
+        with ZipFile(entry.container) as archive:
+            samples = decode_tim(_read_zip_member(archive, entry.member))
+    sample = _zarr_sample(samples)
+    if sample.size == 0:
+        raise ValueError("CSPB .tim files must contain samples")
+    return tuple(int(dim) for dim in sample.shape)
+
+
 def _merge_truth_files(
     truth_paths: Sequence[str | PathLike[str]],
 ) -> tuple[dict[int, CSPBTruthRecord], tuple[CSPBTruthFormat, ...]]:
@@ -1569,6 +1600,7 @@ __all__ = [
     "CSPBTruth",
     "CSPBTruthFormat",
     "CSPBTruthRecord",
+    "cspb_sample_shape",
     "import_cspb_dataset",
     "load_cspb_truth",
 ]

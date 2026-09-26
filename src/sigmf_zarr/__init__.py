@@ -6,6 +6,7 @@ from sigmf_zarr.cspb import (
     CSPBSignalMetadata,
     CSPBTruth,
     CSPBTruthRecord,
+    cspb_sample_shape,
     import_cspb_dataset,
     load_cspb_truth,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "as_radioml2016_dict",
     "calculate_sha512",
     "capture_inputs",
+    "cspb_sample_shape",
     "decode_tim",
     "export_sigmf",
     "export_sigmf_archive",
