@@ -178,6 +178,8 @@ complete.
 - Record `radioml:source_dataset` from `import_radioml2018_dataset()` only when
   `source_dataset` is given, as the other RadioML importers do. The command
   line still defaults it to the source file name without its suffix.
+- Require ASCII decimal numbers in CSPB truth files, rejecting underscores and
+  other Unicode digits.
 - Load RadioML pickles with a restricted opcode interpreter that never calls a
   function named by the file, accepts only plain integer and floating-point
   arrays, checks declared array sizes against the file size before
@@ -196,6 +198,7 @@ complete.
   of the binary pickle opcodes and dictionaries to 65,536 entries.
 - Combine RadioML 2016 buckets into writes of up to `batch_size` items, and
   reject mappings with more than 4,096 buckets.
+- Require CSPB truth integers to fit `int64`.
 - Allow only the gzip, shuffle, and fletcher32 HDF5 filters in RadioML 2018
   files, inflate gzip chunks with a bound, verify Fletcher-32 checksums, and
   disable HDF5 plugin loading during import. Require scalar numeric label

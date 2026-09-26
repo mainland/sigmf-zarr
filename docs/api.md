@@ -95,6 +95,10 @@
 .. automodule:: sigmf_zarr.tim
    :members:
    :undoc-members:
+
+.. automodule:: sigmf_zarr.cspb
+   :members:
+   :undoc-members:
 ```
 
 ## Command line
