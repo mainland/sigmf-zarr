@@ -299,6 +299,12 @@ complete.
   `validity` mask and empty-string group identities when a split is created.
 - Reject object index values that are not strings instead of storing their
   `str()` text.
+- Reserve `true`, `false`, `and`, `or`, and `in` as bare query names, require
+  a word boundary after keywords, limit numeric literals to 100 characters, and
+  report operand errors with their query line and column.
+- Store `IndexFilter` membership operands as tuples, so compiled queries are
+  hashable and `IndexFilter.value` is a tuple for `in` comparisons. The new
+  `QueryScalar` type names a scalar comparison operand.
 
 ### Machine learning
 
