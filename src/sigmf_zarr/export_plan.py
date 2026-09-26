@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import jsonschema
@@ -12,14 +14,79 @@ from sigmf.sigmffile import SigMFFile
 
 from sigmf_zarr.json import (
     JSONObject,
+    json_object,
 )
+from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 
 if TYPE_CHECKING:
-    pass
+    from sigmf_zarr.store import SigMFRecording
+
+
+@dataclass(frozen=True)
+class SigMFExportPlan:
+    """Detached preflight result of an export.
+
+    A plan is never a cached authorization to publish data.
+    """
+
+    metadata: JSONObject
+    """Proposed metadata after scope resolution and explicit index
+    projection.
+    """
+
+    preserved: tuple[str, ...]
+    """Metadata sections whose supported values remain present."""
+
+    translated: tuple[str, ...]
+    """Coordinates and selected index representations that change."""
+
+    regenerated: tuple[str, ...]
+    """Storage-dependent values produced for the exported representation."""
+
+    omitted: tuple[str, ...]
+    """Native paths with no selected interchange representation."""
+
+    rejected: tuple[str, ...]
+    """Reasons the proposed export cannot proceed."""
+
+    samples_verified: bool
+    """Whether this inspection checked every selected sample's encoding."""
+
+    @property
+    def lossless(self) -> bool:
+        """Return whether the inspected export preserves all selected content.
+
+        Returns:
+            True after sample verification, without omissions or errors.
+        """
+        return self.samples_verified and not self.omitted and not self.rejected
+
+    def as_dict(self) -> JSONObject:
+        """Return a JSON report suitable for review or command output.
+
+        Returns:
+            Detached metadata and disposition lists.
+        """
+        return json_object(
+            {
+                "metadata": self.metadata,
+                "preserved": list(self.preserved),
+                "translated": list(self.translated),
+                "regenerated": list(self.regenerated),
+                "omitted": list(self.omitted),
+                "rejected": list(self.rejected),
+                "samples_verified": self.samples_verified,
+                "lossless": self.lossless,
+            },
+            name="export plan",
+        )
 
 
 # Recording members that the format defines. Export represents `samples` and
 # `item_metadata` and reports content of the others that it omits.
+_RECORDING_MEMBERS = frozenset(
+    {"samples", "channels", "extensions", "indexes", "item_metadata"}
+)
 
 
 def validate_sigmf_schema(metadata: JSONObject) -> None:
@@ -83,4 +150,76 @@ def validate_sigmf_collection_schema(collection: JSONObject) -> None:
         ) from exc
 
 
-__all__ = []
+def _undefined_members(recording: SigMFRecording) -> list[str]:
+    """List recording nodes outside the defined layout.
+
+    Args:
+        recording: Source recording.
+
+    Returns:
+        Paths of unknown recording members, of `channels/` members other than
+        the channel subgroups, and of nodes inside channel subgroups.
+        Attributes of `samples` and `channels/` are reported as
+        `<path>/@attributes`.
+    """
+    undefined = []
+    for name, member in recording.group.members():
+        if name not in _RECORDING_MEMBERS:
+            undefined.append(name)
+        elif name == "samples" and member.attrs:
+            undefined.append("samples/@attributes")
+    channels = recording.channels
+    if channels.attrs:
+        undefined.append("channels/@attributes")
+    expected = (
+        {str(index) for index in range(recording.num_channels)}
+        if "channel" in recording.sample_axes
+        else set()
+    )
+    for name, member in channels.members():
+        if name not in expected or not isinstance(member, ReadOnlyGroup):
+            undefined.append(f"channels/{name}")
+            continue
+        undefined.extend(
+            f"channels/{name}/{child}"
+            for child, _ in member.members(max_depth=None)
+        )
+    return undefined
+
+
+def export_omissions(
+    recording: SigMFRecording,
+    projected_indexes: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Identify omitted native paths without reading sample or index payloads.
+
+    Args:
+        recording: Source recording.
+        projected_indexes: Explicitly selected item-index paths.
+
+    Returns:
+        Deterministically ordered omissions for the selected signal. These
+        include nodes outside the defined recording layout.
+    """
+    omitted = _undefined_members(recording)
+    if recording.indexes.attrs:
+        omitted.append("indexes/@attributes")
+    if len(recording.indexes):
+        for name, member in recording.indexes.members(max_depth=None):
+            if isinstance(member, ReadOnlyArray):
+                if name not in projected_indexes:
+                    omitted.append(f"indexes/{name}")
+            elif member.attrs:
+                omitted.append(f"indexes/{name}/@attributes")
+    if len(recording.extensions) or recording.extensions.attrs:
+        omitted.append("extension groups or arrays")
+    if "channel" in recording.sample_axes:
+        omitted.extend(
+            f"channels/{index}/@attributes"
+            for index in range(recording.num_channels)
+            if recording.channel_metadata(index)
+        )
+    return tuple(sorted(omitted))
+
+
+__all__ = ["SigMFExportPlan"]
