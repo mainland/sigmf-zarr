@@ -5,12 +5,25 @@ from __future__ import annotations
 import csv
 import re
 from decimal import Decimal, InvalidOperation
+from os import PathLike
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+from zarr.core.array import CompressorLike, ShardsLike
 
-from sigmf_zarr._import_limits import check_item_bytes
+from sigmf_zarr._dtype import logical_sample_dtype
+from sigmf_zarr._import_limits import batch_items, check_item_bytes
+from sigmf_zarr._import_target import (
+    open_import_store,
+    remove_new_store_on_failure,
+)
+from sigmf_zarr.json import JSONObject
+from sigmf_zarr.provenance import file_identity, import_metadata
+from sigmf_zarr.sample_storage import resolve_import_sample_storage
+from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
+from sigmf_zarr.store._transaction import recording_import_transaction
 
 _INDEX_PATTERN = re.compile(r"[0-9]+")
 """ASCII decimal sample index."""
@@ -161,4 +174,154 @@ def _load_panoradio_tags(
     return classes, mode_id, snr_db
 
 
-__all__ = []
+@remove_new_store_on_failure
+def import_panoradio_dataset(
+    store_path: str | PathLike[str],
+    source_path: str | PathLike[str],
+    tags_path: str | PathLike[str],
+    *,
+    source_dataset: str | None = None,
+    recording_name: str = "panoradio",
+    overwrite_store: bool = False,
+    overwrite_recording: bool = False,
+    batch_size: int = 4096,
+    global_metadata: JSONObject | None = None,
+    sample_chunks: tuple[int, int, int] | None = None,
+    sample_shards: ShardsLike | None = None,
+    automatic_sharding: bool = True,
+    sample_compressor: CompressorLike = "auto",
+    zarr_format: ZarrFormat | None = None,
+) -> SigMFZarrStore:
+    """Stream a Panoradio HF dataset into a batched recording.
+
+    The importer preserves source sample order and component precision. CSV
+    `idx` values align the mode and SNR tags with the sample vectors. Samples
+    use the canonical `(N, 2, T)` I/Q layout and the published 6000 Hz sample
+    rate. The complete tag arrays remain in memory. Samples are memory mapped
+    and converted in batches of at most `batch_size` items and at most 64 MiB
+    of samples, but always at least one item.
+
+    This operation raises `OSError` if a source file cannot be read.
+
+    Args:
+        store_path: Target SigMF-Zarr store.
+        source_path: NumPy file containing complex samples with shape `(N, T)`.
+        tags_path: CSV file with `idx`, `mode`, and `snr` columns.
+        source_dataset: Source dataset name. Defaults to the NumPy file stem.
+        recording_name: Recording name to create.
+        overwrite_store: Whether to replace an existing SigMF-Zarr store at
+            `store_path`. The target must be absent, an empty directory, or a
+            SigMF-Zarr store, and must not contain a source file.
+        overwrite_recording: Whether to replace an existing recording.
+        batch_size: Maximum number of items per sample conversion and append.
+        global_metadata: Optional global metadata. Source dataset, datatype,
+            and sample rate values take precedence over supplied values.
+        sample_chunks: Optional sample-array chunk shape.
+        sample_shards: Optional sample-array shard shape.
+        automatic_sharding: Whether to derive format-3 shards when explicit
+            shards are not supplied.
+        sample_compressor: Optional sample compressor.
+        zarr_format: Optional physical Zarr format requirement. Existing stores
+            are auto-detected. New stores default to Zarr format 3.
+
+    Returns:
+        Updated SigMF-Zarr store.
+
+    Raises:
+        ValueError: If samples, tags, or import options are invalid, one sample
+            item exceeds 64 MiB, `overwrite_store` names a target that it may
+            not replace, or the recording exists and replacement is disabled.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    samples = _load_panoradio_samples(Path(source_path))
+    item_count = int(samples.shape[0])
+    sample_shape = (2, int(samples.shape[1]))
+    classes, mode_id, snr_db = _load_panoradio_tags(
+        Path(tags_path), item_count
+    )
+    sample_dtype = logical_sample_dtype(samples.real.dtype)
+    metadata = dict(global_metadata or {})
+    metadata["panoradio:source_dataset"] = (
+        source_dataset or Path(source_path).stem
+    )
+    metadata["core:sample_rate"] = 6000
+    metadata["core:datatype"] = f"cf{sample_dtype.itemsize * 8}_le"
+    metadata = import_metadata(
+        metadata,
+        sources=[
+            file_identity(Path(source_path), role="samples"),
+            file_identity(Path(tags_path), role="truth"),
+        ],
+        operation="import_panoradio_dataset",
+        source_namespace="panoradio",
+        parameters={
+            "source_rows": [0, item_count],
+            "classes": list(classes),
+            "sample_rate": 6000,
+            "sample_axes": ["iq", "time"],
+            "sample_conversion": "complex-to-components-preserve-precision",
+        },
+    )
+    store, (resolved_chunks, resolved_shards) = open_import_store(
+        store_path,
+        overwrite_store=overwrite_store,
+        zarr_format=zarr_format,
+        sources=(source_path, tags_path),
+        resolve_storage=lambda target_format: resolve_import_sample_storage(
+            sample_dtype,
+            sample_shape,
+            item_count,
+            batched=True,
+            zarr_format=target_format,
+            sample_chunks=sample_chunks,
+            sample_shards=sample_shards,
+            automatic_sharding=automatic_sharding,
+        ),
+    )
+    with recording_import_transaction(
+        store, recording_name, overwrite=overwrite_recording
+    ):
+        recording = store.recordings.create(
+            recording_name,
+            batched=True,
+            sample_dtype=sample_dtype,
+            sample_shape=sample_shape,
+            sample_axes=("iq", "time"),
+            global_metadata=metadata,
+            sample_chunks=resolved_chunks,
+            sample_shards=resolved_shards,
+            sample_compressor=sample_compressor,
+            overwrite=overwrite_recording,
+        )
+        # Split complex values into I and Q planes only for the current batch.
+        # The memory map keeps the full source tensor out of the conversion
+        # buffer, while sample_dtype preserves each component's precision.
+        step = batch_items(int(samples[0].nbytes), batch_size)
+        for start in range(0, item_count, step):
+            batch: npt.NDArray[Any] = samples[start : start + step]
+            recording.append_samples(
+                np.stack((batch.real, batch.imag), axis=1).astype(
+                    sample_dtype, copy=False
+                )
+            )
+        recording.add_index(
+            "mode_id",
+            mode_id,
+            axis="item",
+            field="panoradio:mode",
+            labels=tuple(classes),
+        )
+        recording.add_index(
+            "snr_db",
+            snr_db,
+            axis="item",
+            field="panoradio:snr",
+            unit="dB",
+        )
+        recording.update_integrity()
+        store._update_metadata_integrity_when_complete()
+    return store
+
+
+__all__ = ["import_panoradio_dataset"]
