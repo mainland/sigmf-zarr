@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import operator
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal, cast
@@ -17,7 +18,9 @@ import numpy as np
 import numpy.typing as npt
 from lark import Lark, Token, Tree, UnexpectedInput
 
+from sigmf_zarr._chunks import SpanReader
 from sigmf_zarr.indexes import (
+    _check_category_bounds,
     validate_categorical_values,
 )
 from sigmf_zarr.json import JSONValue, json_value
@@ -621,6 +624,133 @@ class IndexQuery:
             Unique names in sorted order.
         """
         return tuple(sorted({c.name for c in self._root.predicates()}))
+
+    def select(
+        self,
+        recording: SigMFRecording,
+        *,
+        batch_size: int = 4096,
+        cancelled: Callable[[], bool] | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> npt.NDArray[np.int64]:
+        """Return matching original item positions without reading item JSON.
+
+        This operation raises `ValueError` if an index, operand, or batch size
+        is unsupported.
+
+        This operation raises `KeyError` if an index is absent.
+
+        This operation raises `concurrent.futures.CancelledError` if cancelled.
+        No partial result is returned.
+
+        Args:
+            recording: Batched recording, preferably opened structurally.
+            batch_size: Maximum index values evaluated at once.
+            cancelled: Cooperative cancellation callback.
+            progress: Callback receiving examined and total item counts.
+
+        Returns:
+            Ascending original positions. Memory scales with matches and, for
+            each referenced index, one batch plus one stored chunk. Each stored
+            chunk is decoded once. Selection does not modify the store.
+        """
+        matches = [
+            batch
+            for batch in self._iter_batches(
+                recording,
+                batch_size=batch_size,
+                cancelled=cancelled,
+                progress=progress,
+            )
+            if batch.size
+        ]
+        return np.concatenate(matches) if matches else np.empty(0, np.int64)
+
+    def _iter_batches(
+        self,
+        recording: SigMFRecording,
+        *,
+        filters: Sequence[IndexFilter] = (),
+        batch_size: int = 4096,
+        cancelled: Callable[[], bool] | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> Iterator[npt.NDArray[np.int64]]:
+        """Yield index candidates for an optional downstream JSON filter.
+
+        This operation raises `KeyError` if an index is absent.
+
+        This operation raises `concurrent.futures.CancelledError` if cancelled.
+
+        Args:
+            recording: Batched source recording.
+            filters: Additional comparisons combined with AND.
+            batch_size: Maximum values evaluated per index per batch.
+            cancelled: Cooperative cancellation callback.
+            progress: Callback receiving examined and total item counts.
+
+        Yields:
+            Matching original positions for each contiguous batch.
+
+        Raises:
+            ValueError: If the recording or index descriptors are unsupported.
+        """
+        if not recording.batched:
+            raise ValueError("Item filtering requires a batched recording")
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
+        _check_cancelled(cancelled)
+        root = _Node(
+            "all_of",
+            (
+                self._root,
+                *(_Node("predicate", predicate=c) for c in filters),
+            ),
+        )
+        prepared = _prepare(recording, list(root.predicates()))
+        # Predicates bind independently, but comparisons of the same index
+        # share one array read per batch, including raw and decoded predicates.
+        # Each reader decodes a stored chunk once, however long the chunk.
+        arrays = {
+            p.condition.name: SpanReader(p.array) for p in prepared.values()
+        }
+        decoded = {
+            p.condition.name: p.label_count
+            for p in prepared.values()
+            if p.label_count is not None
+        }
+        total = len(recording)
+        if progress is not None:
+            progress(0, total)
+        for start in range(0, total, batch_size):
+            batches = {}
+            stop = min(start + batch_size, total)
+            _check_cancelled(cancelled)
+            for name, array in arrays.items():
+                _check_cancelled(cancelled)
+                values = batches[name] = array.read(start, stop)
+                # _prepare validated the label table and the integer dtype,
+                # so each batch needs only a bounds check.
+                if name in decoded:
+                    _check_category_bounds(values, decoded[name])
+            keep, _ = _evaluate(root, prepared, batches, stop - start)
+            yield np.flatnonzero(keep).astype(np.int64) + start
+            _check_cancelled(cancelled)
+            if progress is not None:
+                progress(stop, total)
+        _check_cancelled(cancelled)
+
+
+def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    """Raise when the caller requests cancellation.
+
+    Args:
+        cancelled: Optional cooperative cancellation callback.
+
+    Raises:
+        CancelledError: If cancellation was requested.
+    """
+    if cancelled is not None and cancelled():
+        raise CancelledError("Filtering cancelled")
 
 
 __all__ = [
