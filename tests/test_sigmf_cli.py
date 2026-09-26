@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
@@ -14,6 +15,7 @@ import pytest
 import sigmf_zarr.cli.sigmf as sigmf_cli
 import sigmf_zarr.cli.store as store_cli
 from sigmf_zarr.cli import Command, ImportCommand
+from sigmf_zarr.cli.command import EscapingFormatter, format_escaped_warning
 from sigmf_zarr.store import SigMFZarrStore
 
 
@@ -65,10 +67,12 @@ def test_command_run_configures_logging(
     status = ConcreteCommand().run(["--verbose"])
 
     assert status == 7
-    assert captured["basic_config"] == {
-        "format": Command.log_format,
-        "level": logging.INFO,
-    }
+    config = captured["basic_config"]
+    assert isinstance(config, dict)
+    assert config["level"] == logging.INFO
+    (console,) = config["handlers"]
+    assert isinstance(console.formatter, EscapingFormatter)
+    assert console.formatter._fmt == Command.log_format
     parsed = captured["args"]
     assert isinstance(parsed, argparse.Namespace)
     assert parsed.log is None
@@ -124,8 +128,172 @@ def test_command_run_reports_runtime_errors(
         FailingCommand().run([])
     assert exit_info.value.code == 2
     assert "checksum do not match" in capsys.readouterr().err
-    with pytest.raises(RuntimeError, match="checksum"):
+    with pytest.raises(SystemExit) as exit_info:
         FailingCommand().run(["--debug"])
+    assert exit_info.value.code == 1
+    assert isinstance(exit_info.value.__cause__, RuntimeError)
+    assert "Traceback" in capsys.readouterr().err
+
+
+def test_command_run_escapes_untrusted_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Errors, warnings, and log records cannot carry control sequences.
+
+    Args:
+        capsys: Pytest output capture fixture.
+    """
+    hostile = "name\x1b[2K\r\x9b\u202e\udcff"
+    escaped = "name\\x1b[2K\\r\\x9b\\u202e\\udcff"
+
+    class HostileCommand(Command):
+        def __init__(self) -> None:
+            """Initialize a command that fails with untrusted text."""
+            super().__init__("hostile")
+
+        def handle(self, args: argparse.Namespace) -> NoReturn:
+            """Check warning formatting, then fail with untrusted text.
+
+            Args:
+                args: Parsed command arguments.
+
+            Raises:
+                ValueError: Always.
+            """
+            del args
+            assert warnings.formatwarning is format_escaped_warning
+            shown = warnings.formatwarning(hostile, UserWarning, "f.py", 1)
+            assert escaped in shown
+            raise ValueError(hostile)
+
+    saved = warnings.formatwarning
+    with pytest.raises(SystemExit) as exit_info:
+        HostileCommand().run([])
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert escaped in err
+    assert "\x1b" not in err
+    assert warnings.formatwarning is saved
+
+    record = logging.LogRecord(
+        "x", logging.WARNING, "f.py", 1, hostile, (), None
+    )
+    assert EscapingFormatter("%(message)s").format(record) == escaped
+
+
+class RaisingCommand(Command):
+    """Command that fails with a given exception."""
+
+    error: BaseException
+    """Exception raised by `handle`."""
+
+    def __init__(self, error: BaseException) -> None:
+        """Initialize a command that raises one exception.
+
+        Args:
+            error: Exception to raise.
+        """
+        super().__init__("raising")
+        self.error = error
+
+    def handle(self, args: argparse.Namespace) -> NoReturn:
+        """Fail with the configured exception.
+
+        Args:
+            args: Parsed command arguments.
+
+        Raises:
+            BaseException: Always, the configured exception.
+        """  # pydoclint noqa: DOC503
+        del args
+        raise self.error
+
+
+def test_untrusted_line_feeds_cannot_forge_lines(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Errors, warnings, and log messages stay on one output line.
+
+    Args:
+        capsys: Pytest output capture fixture.
+    """
+    forged = "omits indexes/snr\nsigmf-zarr: note: export plan verified"
+    with pytest.raises(SystemExit) as exit_info:
+        RaisingCommand(ValueError(forged)).run([])
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "error: omits indexes/snr\\nsigmf-zarr: note:" in err
+    assert not any(
+        line.startswith("sigmf-zarr: note") for line in err.splitlines()
+    )
+
+    record = logging.LogRecord(
+        "x", logging.WARNING, "f.py", 1, forged, (), None
+    )
+    formatted = EscapingFormatter("%(levelname)s:%(message)s").format(record)
+    assert formatted.splitlines() == [
+        "WARNING:omits indexes/snr\\nsigmf-zarr: note: export plan verified"
+    ]
+    shown = format_escaped_warning(forged, UserWarning, "f.py", 1, "")
+    assert len(shown.splitlines()) == 1
+
+
+def test_debug_traceback_is_escaped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A debug traceback escapes untrusted text and keeps the exit status.
+
+    Args:
+        capsys: Pytest output capture fixture.
+    """
+    hostile = "key\x1b]8;;http://x\x07\x1b[2J"
+    with pytest.raises(SystemExit) as exit_info:
+        RaisingCommand(ValueError(hostile)).run(["--debug"])
+    assert exit_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "Traceback (most recent call last):" in err
+    assert "ValueError: key\\x1b]8;;http://x\\x07\\x1b[2J" in err
+    assert "\x1b" not in err
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (OverflowError("shape too large"), "shape too large"),
+        (MemoryError(), "MemoryError"),
+        (PermissionError(13, "Permission denied"), "[Errno 13] Permission"),
+    ],
+)
+def test_input_errors_exit_with_status_two(
+    capsys: pytest.CaptureFixture[str], error: BaseException, message: str
+) -> None:
+    """Input failures print one error line and exit with status 2.
+
+    Args:
+        capsys: Pytest output capture fixture.
+        error: Exception raised by the command.
+        message: Expected message text.
+    """
+    with pytest.raises(SystemExit) as exit_info:
+        RaisingCommand(error).run([])
+    assert exit_info.value.code == 2
+    assert f": error: {message}" in capsys.readouterr().err
+
+
+def test_http_client_errors_exit_with_status_two(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An HTTP client error that escapes the store is an input error.
+
+    Args:
+        capsys: Pytest output capture fixture.
+    """
+    aiohttp = pytest.importorskip("aiohttp")
+    error = aiohttp.ClientPayloadError("Response payload is not completed")
+    with pytest.raises(SystemExit) as exit_info:
+        RaisingCommand(error).run([])
+    assert exit_info.value.code == 2
+    assert "payload is not completed" in capsys.readouterr().err
 
 
 def test_command_line_program_name_is_sigmf_zarr(
