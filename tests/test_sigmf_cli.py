@@ -1011,6 +1011,7 @@ def test_radioml2016_command_dispatches_pickle(
         store_path: object,
         dataset: object,
         *,
+        dataset_version: str,
         source_dataset: str | None = None,
         recording_name: str = "radioml",
         overwrite_store: bool = False,
@@ -1030,6 +1031,7 @@ def test_radioml2016_command_dispatches_pickle(
         Args:
             store_path: Target store path.
             dataset: RadioML dataset.
+            dataset_version: RadioML dataset version.
             source_dataset: Optional source dataset name.
             recording_name: Recording name.
             overwrite_store: Whether to recreate the store.
@@ -1048,6 +1050,7 @@ def test_radioml2016_command_dispatches_pickle(
             Fake store.
         """
         captured["store_path"] = store_path
+        captured["dataset_version"] = dataset_version
         captured["dataset"] = dataset
         captured["source_dataset"] = source_dataset
         captured["recording_name"] = recording_name
@@ -1105,6 +1108,7 @@ def test_radioml2016_command_dispatches_pickle(
     assert isinstance(captured["dataset"], dict)
     assert set(captured["dataset"]) == {("BPSK", 0)}
     assert captured["store_path"] == "store.zarr"
+    assert captured["dataset_version"] == "2016"
     assert captured["source_dataset"] == "RML2016.10a"
     assert captured["recording_name"] == "radioml2016"
     assert captured["overwrite_store"] is True

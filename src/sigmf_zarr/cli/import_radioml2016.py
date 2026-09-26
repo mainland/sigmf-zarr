@@ -32,15 +32,24 @@ class ImportRadioML2016Command(ImportCommand):
     help = "Import a RadioML 2016 pickle dataset"
     """Short description shown in the subcommand listing."""
 
+    dataset_version = "2016"
+    """Version identifier for the imported dataset."""
+    dataset_label = "RadioML 2016"
+    """Dataset name used in command messages."""
+    mapping_description = (
+        "Import a RadioML 2016 pickle mapping into SigMF-Zarr."
+    )
+    """Description of the pickle mapping import."""
+
     def __init__(self) -> None:
-        """Initialize the RadioML 2016 import command."""
+        """Initialize the pickle import command for this dataset."""
         super().__init__(
-            "Import a RadioML 2016 pickle mapping into SigMF-Zarr.",
+            self.mapping_description,
             source_help=(
-                "RadioML 2016 pickle file. Only NumPy arrays and built-in "
-                "containers are unpickled."
+                f"{self.dataset_label} pickle file. Only NumPy arrays and "
+                "built-in containers are unpickled."
             ),
-            default_recording_name="radioml2016",
+            default_recording_name=self.name,
         )
 
     def add_import_arguments(
@@ -78,10 +87,17 @@ class ImportRadioML2016Command(ImportCommand):
 
         Returns:
             Process exit status.
+
+        Raises:
+            ValueError: If the source pickle is invalid.
         """
-        dataset = as_radioml2016_dict(
-            load_radioml2016_pickle(args.source, encoding=args.encoding)
-        )
+        payload = load_radioml2016_pickle(args.source, encoding=args.encoding)
+        try:
+            dataset = as_radioml2016_dict(payload)
+        except TypeError as exc:
+            raise ValueError(
+                f"Invalid RadioML pickle {args.source}: {exc}"
+            ) from exc
         sample_shape = tuple(
             int(dim) for dim in next(iter(dataset.values())).shape[1:]
         )
@@ -93,6 +109,7 @@ class ImportRadioML2016Command(ImportCommand):
         store = import_radioml2016_dataset(
             args.store,
             dataset,
+            dataset_version=self.dataset_version,
             source_dataset=args.source_dataset or args.source.stem,
             recording_name=args.recording_name,
             overwrite_store=args.overwrite_store,
