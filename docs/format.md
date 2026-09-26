@@ -530,8 +530,8 @@ Each recording-level index has these attributes:
 : Reserved. Its presence declares that some index values are missing and that
   a validity mask identifies the present values. Schema version 1 does not
   define the mask representation. A reader that requires one value for every
-  position, such as splits, the PyTorch adapter, and index projection during
-  export, must reject an index that declares `validity`.
+  position, such as queries, splits, the PyTorch adapter, and index projection
+  during export, must reject an index that declares `validity`.
 
 An index array is a materialized metadata vector, not an automatically
 maintained secondary index. Its `field` attribute is descriptive. Multiple
