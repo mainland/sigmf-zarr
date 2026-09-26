@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from typing import NoReturn
 import pytest
 
 import sigmf_zarr.cli.sigmf as sigmf_cli
+import sigmf_zarr.cli.store as store_cli
 from sigmf_zarr import SigMFZarrStore
 from sigmf_zarr.cli import Command, ImportCommand, StoreContext
 
@@ -81,22 +83,11 @@ def test_failed_log_open_escapes_control_characters(
         tmp_path: Pytest temporary path fixture.
         capsys: Pytest output capture fixture.
     """
-
-    class ConcreteCommand(Command):
-        def handle(self, args: argparse.Namespace) -> int:
-            """Return success for a valid invocation.
-
-            Args:
-                args: Parsed command-line arguments.
-
-            Returns:
-                Zero to indicate success.
-            """
-            return 0
-
     log_path = tmp_path / f"missing-{chr(27)}[31m" / "run.log"
     with pytest.raises(SystemExit) as error:
-        ConcreteCommand("concrete").run(["--log", str(log_path)])
+        sigmf_cli.SigMFCommand().run(
+            ["--log", str(log_path), "store", str(tmp_path / "store"), "info"]
+        )
     assert error.value.code == 2
     stderr = capsys.readouterr().err
     assert "\\x1b[31m" in stderr
@@ -167,6 +158,30 @@ def test_store_context_reuses_one_store(tmp_path: Path) -> None:
     store.close()
 
 
+def test_store_info_command_supports_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Resource commands should expose simple machine-readable output.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        capsys: Pytest capture fixture.
+    """
+    store_path = tmp_path / "empty.sigmf-zarr"
+    SigMFZarrStore.create(store_path)
+
+    status = sigmf_cli.SigMFCommand().run(
+        ["store", str(store_path), "info", "--format", "json"]
+    )
+    result = json.loads(capsys.readouterr().out)
+
+    assert status == 0
+    assert result["schema_name"] == "sigmf-zarr"
+    assert result["zarr_format"] == 3
+    assert result["recordings"] == []
+    assert result["collections"] == []
+
+
 def test_sigmf_command_registers_subcommand_classes() -> None:
     """Top-level parser should dispatch to command objects."""
     parser = sigmf_cli.SigMFCommand().build_parser()
@@ -180,6 +195,7 @@ def test_sigmf_command_registers_subcommand_classes() -> None:
     export_args = parser.parse_args(
         ["export", "store.zarr", "output.sigmf-meta"]
     )
+    store_args = parser.parse_args(["store", "store.zarr", "info"])
 
     assert verbose_args.loglevel == logging.INFO
     assert isinstance(import_args.command, sigmf_cli.ImportSigMFCommand)
@@ -188,6 +204,7 @@ def test_sigmf_command_registers_subcommand_classes() -> None:
     assert import_args.zarr_format is None
     assert isinstance(export_args.command, sigmf_cli.ExportCommand)
     assert export_args.handler == export_args.command.handle
+    assert isinstance(store_args.command, store_cli.StoreInfoCommand)
 
 
 def test_import_commands_share_import_base() -> None:

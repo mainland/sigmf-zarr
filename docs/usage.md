@@ -27,7 +27,21 @@ Run commands from the repository environment:
 
 ## Command line
 
-The package installs the `sigmf-zarr` command.
+The package installs the `sigmf-zarr` command. Its resource-oriented commands
+inspect a store and its recordings and collections:
+
+```bash
+sigmf-zarr store store.zarr info
+sigmf-zarr store store.zarr recordings
+sigmf-zarr store store.zarr recording myrec info --format json
+sigmf-zarr store store.zarr collections
+sigmf-zarr store store.zarr collection paired info
+```
+
+Inspection commands produce human-readable text by default and accept
+`--format json` for scripts. A store argument is a Zarr URL only when it starts
+with an explicit scheme, such as `s3://` or `file://`. Any other store argument
+names a local directory, including one whose name contains `#` or `?`.
 
 All importers are subcommands of `sigmf-zarr import`. List the supported
 formats with:
@@ -81,6 +95,35 @@ path separator, and a target whose final component is `.` or `..` are errors.
 
 The import command can infer standard SigMF input from the file suffix. Use
 `--format` when the suffix is ambiguous.
+
+### Text and JSON output
+
+Text output escapes every nonprintable character in store names, metadata, and
+validation messages. Control characters, such as the escape character and
+carriage return, appear as Python-style backslash escapes, for example `\x1b`
+and `\r`. A line feed in a name or message appears as `\n`, so each name,
+issue, and message occupies one output line. A file name that is not valid
+UTF-8 appears with escapes such as `\udcff`. Backslashes in names are not
+escaped, so text output is for display only. JSON output escapes every
+non-ASCII character, and its strings decode to the stored names.
+
+With `--format json`, each `store` command prints one JSON object:
+
+- `store STORE info` prints `schema_name`, `schema_version`, `zarr_format`,
+  `metadata_sha512`, and the `recordings`, `collections`, and `indexes` name
+  lists.
+- `store STORE recordings` prints `{"recordings": [...]}`, and
+  `store STORE collections` prints `{"collections": [...]}`.
+- `store STORE recording NAME info` prints `name`, `zarr_format`,
+  `sample_count`, `item_count`, `batched`, `samples_shape`, `samples_chunks`,
+  `sample_axes`, `sample_dtype`, `sample_checksum`, `sha512`,
+  `sample_sha512`, `metadata_sha512`, `num_channels`, `has_item_metadata`,
+  `global_keys`, `num_captures`, `num_annotations`, `extensions`, and
+  `indexes`. `sample_count` is the length of the `time` axis, which is the
+  item length in a batched recording. `item_count` is the number of batch
+  items, or `1` for an unbatched recording.
+- `store STORE collection NAME info` prints `name`, `recording_ids`,
+  `metadata_sha512`, and `metadata_keys`.
 
 ## Create a recording
 
