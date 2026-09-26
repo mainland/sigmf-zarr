@@ -27,6 +27,7 @@ import sigmf_zarr.cli.store as store_cli
 from sigmf_zarr.cli import Command, ImportCommand, StoreContext, positive_int
 from sigmf_zarr.cli.command import EscapingFormatter, format_escaped_warning
 from sigmf_zarr.store import SigMFZarrStore
+from tests.testdata import INVALID_SIGMF_SOURCES, write_invalid_sigmf_source
 
 
 def test_command_base_class_is_abstract() -> None:
@@ -489,6 +490,31 @@ def test_import_commands_share_import_base() -> None:
         ImportCommand,
     )
     assert issubclass(cspb_cli.ImportCSPBCommand, ImportCommand)
+
+
+@pytest.mark.parametrize("kind", INVALID_SIGMF_SOURCES)
+def test_sigmf_import_reports_invalid_source_without_traceback(
+    tmp_path: Path, kind: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Report corrupt or unsafe SigMF input as a one-line usage error.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        kind: Invalid source to import.
+        capsys: Pytest capture fixture.
+    """
+    source = write_invalid_sigmf_source(tmp_path, kind)
+    destination = tmp_path / "store.zarr"
+    with pytest.raises(SystemExit) as exit_info:
+        sigmf_cli.SigMFCommand().run(
+            ["import", "sigmf", str(source), str(destination)]
+        )
+    assert exit_info.value.code == 2
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert error.startswith("usage:")
+    assert ": error: " in error.splitlines()[-1]
+    assert not destination.exists()
 
 
 def test_import_parsers_accept_zarr_format_2() -> None:

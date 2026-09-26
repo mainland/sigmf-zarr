@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import sigmf_zarr.cli.sigmf as sigmf_cli
-from sigmf_zarr import SigMFZarrStore, import_sigmf_archive
+from sigmf_zarr import SigMFZarrStore, import_sigmf, import_sigmf_archive
 from sigmf_zarr.sigmf import _check_archive_members, _read_archive_members
 
 SAMPLES = np.arange(8, dtype="<f4")
@@ -342,3 +342,122 @@ def test_cli_rejects_overwrite_collection_for_one_recording(
         )
     assert exit_info.value.code == 2
     assert not (tmp_path / "out.zarr").exists()
+
+
+def test_deeply_nested_metadata_raises_value_error(tmp_path: Path) -> None:
+    """JSON nesting beyond the parser's limit is invalid input.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    meta = _write_pair(tmp_path, _metadata())
+    meta.write_text(
+        '{"global": {"core:datatype": "rf32_le", "x:deep": '
+        + "[" * 100000
+        + "]" * 100000
+        + '}, "captures": [], "annotations": []}'
+    )
+    with pytest.raises(ValueError, match="nests too deeply"):
+        import_sigmf(tmp_path / "out.zarr", meta)
+
+
+@pytest.mark.parametrize(
+    ("section", "entry", "global_fields", "message"),
+    [
+        ("captures", {"core:sample_start": 0.0}, {}, "must be an integer"),
+        (
+            "annotations",
+            {"core:sample_start": 0, "core:sample_count": 2.0},
+            {},
+            "must be an integer",
+        ),
+        (
+            "captures",
+            {"core:sample_start": 0},
+            {"core:offset": 0.0},
+            "integer",
+        ),
+        (
+            "annotations",
+            {"core:sample_start": 4, "core:sample_count": 5},
+            {},
+            "beyond sample end 8",
+        ),
+        (
+            "captures",
+            {"core:sample_start": 9},
+            {},
+            "outside sample range 0..8",
+        ),
+        (
+            "captures",
+            {"core:sample_start": 0, "core:sample_count": 3},
+            {},
+            "describes 3 samples",
+        ),
+    ],
+)
+def test_import_applies_the_checks_of_default_export(
+    tmp_path: Path,
+    section: str,
+    entry: dict[str, Any],
+    global_fields: dict[str, Any],
+    message: str,
+) -> None:
+    """Import rejects metadata that default export would reject.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        section: Metadata section of `entry`.
+        entry: Capture or annotation entry.
+        global_fields: Extra global fields.
+        message: Expected error text.
+    """
+    metadata = _metadata(**global_fields)
+    metadata[section] = [entry]
+    if section == "annotations":
+        metadata["captures"] = [{"core:sample_start": 0}]
+    meta = _write_pair(tmp_path, metadata)
+    with pytest.raises(ValueError, match=message):
+        import_sigmf(tmp_path / "out.zarr", meta)
+    assert not (tmp_path / "out.zarr").exists()
+
+
+def test_import_rejects_a_dataset_file_that_is_a_link(tmp_path: Path) -> None:
+    """A `core:dataset` file must be a regular file, not a link.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret").write_bytes(SAMPLES.tobytes())
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "samples.bin").symlink_to(elsewhere / "secret")
+    meta = source / "rec.sigmf-meta"
+    meta.write_text(json.dumps(_metadata(**{"core:dataset": "samples.bin"})))
+    with pytest.raises(ValueError, match="not a regular file"):
+        import_sigmf(tmp_path / "out.zarr", meta)
+
+    (source / "samples.bin").unlink()
+    (source / "samples.bin").mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        import_sigmf(tmp_path / "out.zarr", meta)
+    assert not (tmp_path / "out.zarr").exists()
+
+
+def test_import_follows_a_link_to_the_conforming_dataset(
+    tmp_path: Path,
+) -> None:
+    """The caller names the conforming pair, so its links are followed.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    (tmp_path / "real.bin").write_bytes(SAMPLES.tobytes())
+    meta = tmp_path / "rec.sigmf-meta"
+    meta.write_text(json.dumps(_metadata()))
+    (tmp_path / "rec.sigmf-data").symlink_to(tmp_path / "real.bin")
+    recording = import_sigmf(tmp_path / "out.zarr", meta)
+    np.testing.assert_array_equal(recording.samples[:], SAMPLES)

@@ -838,6 +838,10 @@ does not require materializing the complete dataset. Export regenerates the
 dataset reference for its output files and preserves dotted recording names
 and collection membership in archives.
 
+Import names a recording after its source file without the SigMF suffix, so
+`rec.sigmf-meta` and `rec.sigmf-data` both import as `rec`. An explicit empty
+`recording_name` is an error.
+
 Import retains the source `core:version`, capture timestamps, annotations, and
 namespaced fields within the three standard metadata sections. Collection
 versions and custom fields are also retained when the collection is selected
@@ -846,21 +850,38 @@ layout, or metadata-file bytes. Export may insert default `core:num_channels`
 and `core:offset` values, removes `core:dataset` for its conforming output pair,
 and regenerates dataset and collection stream hashes.
 
+Import checks the source metadata against the SigMF schema and the sample-index
+checks that default export applies, so every imported recording can be
+exported. For example, import rejects captures that are not ordered by
+`core:sample_start`, a `core:sample_rate` above the schema maximum, an integral
+floating-point value such as `0.0` for `core:sample_start`,
+`core:sample_count`, or `core:offset`, and a capture or annotation that extends
+past the last sample.
+
+Import reads the metadata file and the conforming `.sigmf-data` file that the
+caller names, and follows symbolic links to them. A non-conforming
+`core:dataset` value names a file that the caller did not name, so that file
+must be a regular file and must not be a symbolic link. A dataset that is not a
+regular file, such as a directory or a named pipe, is an error in either case.
+
 Import rejects metadata-only inputs, datasets with nonzero `core:header_bytes`
-or `core:trailing_bytes`, and extension-defined top-level objects. Import also
-rejects `sigmf-zarr:*` fields in global metadata and a `sigmf-zarr` extension
-declaration that differs from the one that SigMF-Zarr writes, because the store
-derives these fields from its sample array. Archive import also rejects
-auxiliary files, multiple collections, top-level `.sigmf-collection` objects
-other than `collection`, extra fields in `core:streams` entries, stream names
-with path components, and two streams that name the same recording. The
-collection object must satisfy the SigMF collection schema, except for
-`core:streams`. The schema bundled with sigmf-python describes stream entries
-as arrays, while the SigMF specification uses objects with `name` and `hash`
-fields. Archive export applies the same collection checks. These checks run
-before destination creation. Export rejects header/footer metadata because it
-writes sample-only datasets. These limits mean conversion supports a subset of
-SigMF rather than every valid SigMF representation.
+or `core:trailing_bytes`, datasets without a complete sample, and
+extension-defined top-level objects. SigMF-Zarr recordings need at least one
+sample. Import also rejects `sigmf-zarr:*` fields in global metadata,
+captures, and annotations, and a `sigmf-zarr` extension declaration that
+differs from the one that SigMF-Zarr writes, because the store derives these
+fields from its sample array. Archive import also rejects auxiliary files,
+multiple collections, top-level `.sigmf-collection` objects other than
+`collection`, extra fields in `core:streams` entries, stream names with
+path components, and two streams that name the same recording. The collection
+object must satisfy the SigMF collection schema, except for `core:streams`. The
+schema bundled with sigmf-python describes stream entries as arrays, while the
+SigMF specification uses objects with `name` and `hash` fields. Archive export
+applies the same collection checks. Metadata that nests JSON values too deeply
+to parse is an error. These checks run before destination creation. Export
+rejects header/footer metadata because it writes sample-only datasets. These
+limits mean conversion supports a subset of SigMF rather than every valid
+SigMF representation.
 
 Sample starts use absolute indices. For a recording with `core:offset` equal to
 1000 and four samples, export validates metadata against the interval from 1000
@@ -870,9 +891,10 @@ Import verifies that the reconstructed standard dataset bytes match the source
 `core:sha512` and stores that digest. If the declared digest is stale or
 conversion cannot preserve the source bytes exactly, import raises `ValueError`
 instead of retaining a misleading digest. Import also raises `ValueError` for
-an unreadable archive and an archive member that the `tarfile` `data` extraction
-filter rejects. Export adds `core:sha512` when it is absent and rejects a stored
-digest that does not match the bytes being written.
+an unreadable archive, an archive member that the `tarfile` `data` extraction
+filter rejects, and a recording that sigmf-python cannot read, such as one
+whose `core:dataset` file is missing. Export adds `core:sha512` when it is
+absent and rejects a stored digest that does not match the bytes being written.
 
 A `.sigmf` archive must be an uncompressed tar file. Archive import raises
 `ValueError` for a gzip, bzip2, xz, or Zstandard stream, and checks every member

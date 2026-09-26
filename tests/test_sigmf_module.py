@@ -15,6 +15,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 from sigmf import DATATYPE_KEY, SAMPLE_COUNT_KEY, SAMPLE_START_KEY, SHA512_KEY
+from sigmf.error import SigMFError
 from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import SigMFFile, fromfile
 
@@ -35,8 +36,10 @@ from sigmf_zarr.store import (
     ZarrFormat,
 )
 from tests.testdata import (
+    INVALID_SIGMF_SOURCES,
     TEST_FLOAT32_DATA,
     TEST_METADATA,
+    write_invalid_sigmf_source,
 )
 
 
@@ -686,7 +689,7 @@ def test_import_sigmf_stores_complex_samples_with_iq_axis(
     write_standard_sigmf(meta_path, samples, metadata)
 
     monkeypatch.setattr(
-        sigmf_module,
+        import_target_module,
         "SigMFZarrStore",
         lambda *args, **kwargs: store,
     )
@@ -842,7 +845,7 @@ def test_import_sigmf_stores_real_multichannel_samples(
     write_standard_sigmf(meta_path, samples, metadata)
 
     monkeypatch.setattr(
-        sigmf_module,
+        import_target_module,
         "SigMFZarrStore",
         lambda *args, **kwargs: store,
     )
@@ -1638,6 +1641,44 @@ def test_import_sigmf_archive_rejects_stale_metadata_hash(
     assert "does not match" in str(excinfo.value)
 
 
+@pytest.mark.parametrize("kind", INVALID_SIGMF_SOURCES)
+def test_import_reports_invalid_source_as_value_error(
+    tmp_path: Path, kind: str
+) -> None:
+    """Translate tar and sigmf-python failures before store creation.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        kind: Invalid source to import.
+    """
+    source = write_invalid_sigmf_source(tmp_path, kind)
+    destination = tmp_path / "store.zarr"
+    member_errors = {
+        "traversal-archive": "outside the archive root",
+        "absolute-link-archive": "not a regular file or directory",
+    }
+    if kind in member_errors:
+        with pytest.raises(ValueError, match=member_errors[kind]):
+            sigmf_module.import_sigmf_archive(destination, source)
+    elif source.suffix == ".sigmf":
+        with pytest.raises(ValueError, match="Invalid SigMF archive") as info:
+            sigmf_module.import_sigmf_archive(destination, source)
+        assert isinstance(info.value.__cause__, tarfile.TarError)
+    elif kind == "hash-mismatch":
+        with pytest.raises(ValueError, match="do not reproduce the source"):
+            sigmf_module.import_sigmf(destination, source)
+    elif kind == "unknown-datatype":
+        with pytest.raises(ValueError, match="SigMF schema"):
+            sigmf_module.import_sigmf(destination, source)
+    else:
+        with pytest.raises(
+            ValueError, match="Invalid SigMF recording"
+        ) as info:
+            sigmf_module.import_sigmf(destination, source)
+        assert isinstance(info.value.__cause__, SigMFError)
+    assert not destination.exists()
+
+
 def test_export_sigmf_archive_writes_collection_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1984,6 +2025,29 @@ def test_integer_sigmf_roundtrip_preserves_exact_bytes(
         == components.tobytes()
     )
     assert fromfile(str(exported)).sample_count == time_count
+
+
+@pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
+def test_integer_complex_export_rejects_unrepresentable_values(
+    tmp_path: Path, value: float
+) -> None:
+    """Integer encoders must reject fractional, non-finite, or overflowing I/Q.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        value: Component that cannot be represented as signed 16-bit integer.
+    """
+    recording = FakeRecording(
+        name="rec",
+        samples=np.array([[value], [1.0]]),
+        sample_axes=("iq", "time"),
+        global_metadata={"core:datatype": "ci16_le"},
+    )
+    store = FakeStore(recordings=FakeRecordings({"rec": recording}))
+    with pytest.raises(ValueError, match="cannot be represented"):
+        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "output")
+    assert not (tmp_path / "output.sigmf-data").exists()
+    assert not (tmp_path / "output.sigmf-meta").exists()
 
 
 @pytest.mark.parametrize("failure_step", [1, 2, 3, 4])
@@ -2562,24 +2626,135 @@ def test_archive_import_applies_sample_storage_to_each_recording(
         assert not (tmp_path / "rejected.zarr").exists()
 
 
-@pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
-def test_integer_complex_export_rejects_unrepresentable_values(
-    tmp_path: Path, value: float
-) -> None:
-    """Integer encoders must reject fractional, non-finite, or overflowing I/Q.
+def _write_source(
+    directory: Path,
+    name: str,
+    *,
+    global_fields: JSONObject | None = None,
+    captures: list[JSONObject] | None = None,
+    annotations: list[JSONObject] | None = None,
+    data: bytes = bytes(16),
+) -> Path:
+    """Write one `ci16_le` SigMF recording.
 
     Args:
-        tmp_path: Temporary directory fixture.
-        value: Component that cannot be represented as signed 16-bit integer.
+        directory: Existing output directory.
+        name: File name stem.
+        global_fields: Additional global fields.
+        captures: Capture entries. Defaults to one capture at sample 0.
+        annotations: Annotation entries.
+        data: Dataset bytes.
+
+    Returns:
+        Metadata path.
     """
-    recording = FakeRecording(
-        name="rec",
-        samples=np.array([[value], [1.0]]),
-        sample_axes=("iq", "time"),
-        global_metadata={"core:datatype": "ci16_le"},
+    meta = directory / f"{name}.sigmf-meta"
+    meta.write_text(
+        json.dumps(
+            {
+                "global": {
+                    "core:datatype": "ci16_le",
+                    "core:version": "1.2.0",
+                    **(global_fields or {}),
+                },
+                "captures": (
+                    [{"core:sample_start": 0}]
+                    if captures is None
+                    else captures
+                ),
+                "annotations": annotations or [],
+            }
+        ),
+        encoding="utf-8",
     )
-    store = FakeStore(recordings=FakeRecordings({"rec": recording}))
-    with pytest.raises(ValueError, match="cannot be represented"):
-        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "output")
-    assert not (tmp_path / "output.sigmf-data").exists()
-    assert not (tmp_path / "output.sigmf-meta").exists()
+    meta.with_suffix(".sigmf-data").write_bytes(data)
+    return meta
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (
+            {"captures": [{"core:sample_start": 2}, {"core:sample_start": 0}]},
+            "incorrect sample start ordering",
+        ),
+        ({"global_fields": {"core:sample_rate": 1e300}}, "greater than"),
+        (
+            {"captures": [{"core:sample_start": 0, "sigmf-zarr:x": 1}]},
+            "captures entry 0",
+        ),
+        (
+            {
+                "annotations": [
+                    {"core:sample_start": 0, "sigmf-zarr:valid": True}
+                ]
+            },
+            "annotations entry 0",
+        ),
+    ],
+)
+@pytest.mark.parametrize("archive", [False, True])
+def test_import_rejects_metadata_that_export_rejects(
+    tmp_path: Path, source: dict[str, Any], message: str, archive: bool
+) -> None:
+    """Every imported recording satisfies the schema that export applies.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        source: Invalid metadata for `_write_source`.
+        message: Expected error text.
+        archive: Whether the invalid recording is an archive member.
+    """
+    root = tmp_path / "source"
+    root.mkdir()
+    meta = _write_source(root, "bad", **source)
+    destination = tmp_path / "store.zarr"
+    if archive:
+        _write_source(root, "good")
+        path = tmp_path / "source.sigmf"
+        with tarfile.open(path, "w") as output:
+            output.add(root, arcname="source")
+        with pytest.raises(ValueError, match=message):
+            sigmf_module.import_sigmf_archive(destination, path)
+    else:
+        with pytest.raises(ValueError, match=message):
+            sigmf_module.import_sigmf(destination, meta)
+    assert not destination.exists()
+
+
+def test_import_names_recording_from_any_sigmf_file_name(
+    tmp_path: Path,
+) -> None:
+    """A dataset path names the recording by its SigMF base name.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    meta = _write_source(tmp_path, "rec.v2")
+    destination = tmp_path / "store.zarr"
+    by_data = sigmf_module.import_sigmf(
+        destination, meta.with_suffix(".sigmf-data")
+    )
+    assert by_data.name == "rec.v2"
+    with pytest.raises(ValueError, match="nonempty"):
+        sigmf_module.import_sigmf(
+            tmp_path / "other.zarr", meta, recording_name=""
+        )
+    assert not (tmp_path / "other.zarr").exists()
+
+
+@pytest.mark.parametrize("data", [b"", b"\0\0\0"])
+def test_import_rejects_dataset_without_a_sample(
+    tmp_path: Path, data: bytes
+) -> None:
+    """SigMF-Zarr recordings need at least one sample.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        data: Dataset shorter than one four-byte `ci16_le` sample.
+    """
+    meta = _write_source(tmp_path, "empty", data=data)
+    destination = tmp_path / "store.zarr"
+    with pytest.raises(ValueError, match="need at least one sample"):
+        sigmf_module.import_sigmf(destination, meta)
+    assert not destination.exists()
