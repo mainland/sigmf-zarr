@@ -35,6 +35,16 @@ These groups have distinct roles:
   recordings.
 - The `indexes/` group contains optional store-wide index arrays.
 
+The `recordings/` and `collections/` groups must contain only groups.
+Validation reports an array in either group.
+
+A key below `recordings/<name>/` or `collections/<name>/` belongs to a resource
+only when `<name>` has Zarr group metadata. An interrupted removal on a backend
+without a directory rename can delete that metadata and leave other keys. Zarr
+omits such a name from group listings. When the store can list its keys,
+validation reports each name under either group that has keys but no node
+metadata.
+
 A store in a local directory must contain only regular files and directories
 below its root. Zarr follows a symbolic link, so a write through the store
 could modify or delete files outside it, and a read of a FIFO or device could
@@ -49,10 +59,10 @@ of a group's descendants, and Zarr readers use the copy in place of the node
 metadata documents. A copy that differs from those documents would show other
 readers content that the integrity hashes do not cover, and writes made through
 the node documents would not be visible through it. SigMF-Zarr readers ignore
-consolidated metadata at every level of the hierarchy. SigMF-Zarr writers do
-not create or update consolidated metadata. When a writer rewrites the
-`zarr.json` of a Zarr format 3 group, the new document has no
-`consolidated_metadata` field.
+consolidated metadata at every level of the hierarchy, and validation reports
+each group that has it. SigMF-Zarr writers do not create or update consolidated
+metadata. When a writer rewrites the `zarr.json` of a Zarr format 3 group, the
+new document has no `consolidated_metadata` field.
 
 Recording and collection identifiers must be nonempty names of immediate child
 groups. Identifiers must not be `.` or `..`, contain `/` or `\`, or contain a
@@ -62,9 +72,9 @@ Recording and collection identifiers, and every `/`-separated segment of an
 index or extension-array name, must be Unicode text without control characters
 or lone surrogates. These are the code points in Unicode categories `Cc` and
 `Cs`. A lone surrogate has no UTF-8 encoding. Python uses one to represent a
-file-name byte that is not valid UTF-8. A control character, such as a line feed
-or an escape, can forge terminal output when a name is printed. Writers reject
-such names.
+file-name byte that is not valid UTF-8. A control character, such as a line
+feed or an escape, can forge terminal output when a name is printed. Writers
+reject such names. Validation reports such a name for any node below the root.
 
 Names compare by Unicode code point without normalization. Canonically
 equivalent names in different normalization forms identify distinct resources.
@@ -74,7 +84,8 @@ and `zarr.json` are reserved in both Zarr formats. A recording or collection
 identifier must not be a reserved name. No `/`-separated segment of an index or
 extension-array name may be a reserved name. In each Zarr format, a child with
 such a name either replaces its parent's metadata document or is omitted from
-group listings.
+group listings. Validation reports a recording or collection with a reserved
+name.
 
 ### Physical Zarr format
 
@@ -602,7 +613,7 @@ not on the NumPy release, host byte order, or stored byte order:
 No array in a store may have a structured or void dtype, which is NumPy kind
 `V`. The `dtype` descriptor does not describe field names, field dtypes, or
 field offsets, so a hash could not detect a change to them. Writers reject such
-arrays.
+arrays, and `validate_store()` reports them.
 
 A zero-dimensional array has one slab containing its value with the array's
 declared dtype. For example, a zero-dimensional `|S3` array holding `ab`

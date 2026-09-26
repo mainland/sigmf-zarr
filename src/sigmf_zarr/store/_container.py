@@ -247,8 +247,8 @@ class SigMFRecordings:
         recording directly after removing the store hash, because a backup
         would copy the whole recording. They delete the recording group's own
         metadata last, so if the deletion fails, the recording remains listed
-        with part of its content. Calling `remove()` again finishes the
-        removal.
+        with part of its content. `validate_store()` reports such a partial
+        recording, and calling `remove()` again finishes the removal.
 
         A failed write can also leave objects under `recordings/<name>/`
         without the recording group's metadata. Such orphan objects form no

@@ -502,7 +502,8 @@ components, or a NUL character.
 Recording, collection, index, and extension-array names must not contain
 control characters or lone surrogates, which are the Unicode categories `Cc`
 and `Cs`. Such a name could forge terminal output or fail to encode as UTF-8.
-The API raises `ValueError` for such a name.
+The API raises `ValueError` for such a name, and `validate_store()` reports one
+that another tool stored.
 
 Index and extension-array names must identify one array below their group. A
 name may contain nested groups separated by `/`. It must not start or end with
@@ -517,7 +518,8 @@ The Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`,
 and `zarr.json` are reserved in both Zarr formats. A recording or collection
 name must not be a reserved name, and no segment of an index or extension-array
 name may be one. The API raises `ValueError` for a reserved name before any
-write.
+write, and `validate_store()` reports a recording or collection that another
+tool stored under a reserved name.
 
 Collection creation and `set_recording_ids()` reject identifiers that do not
 name an existing recording or that appear more than once.
@@ -621,8 +623,9 @@ boundary. If the store hash update fails, the recording moves back and the
 store hash is restored. Other backends remove the store hash and then delete
 the recording directly, without a backup, so removal does not copy the
 recording. They delete the recording group's own metadata last. If the
-deletion fails, the recording remains listed with part of its content. Call
-`remove()` again to finish the removal.
+deletion fails, the recording remains listed with part of its content.
+`validate_store()` reports such a partial recording. Call `remove()` again to
+finish the removal.
 
 A failed write outside these boundaries, or another tool, can leave objects
 under `recordings/<name>/` or `collections/<name>/` without the group's
