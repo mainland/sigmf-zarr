@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
+import zarr
 
 from sigmf_zarr.store import SigMFZarrStore
+from sigmf_zarr.store._common import ZarrFormat
 from sigmf_zarr.validation import (
     ValidationIssue,
     ValidationReport,
@@ -86,6 +89,52 @@ def _validation_store(tmp_path: Path) -> tuple[object, SigMFZarrStore]:
     return store_path, store
 
 
+@pytest.mark.parametrize(
+    ("zarr_format", "name"),
+    [
+        (2, ".zarray"),
+        (2, ".zmetadata"),
+        (2, "zarr.json"),
+        (3, ".zarray"),
+        (3, ".zattrs"),
+        (3, ".zgroup"),
+        (3, ".zmetadata"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["recordings", "collections"])
+def test_validation_reports_reserved_child_names(
+    tmp_path: Path, zarr_format: int, name: str, kind: str
+) -> None:
+    """A child named like a Zarr metadata document is reported.
+
+    The API rejects these names, so another tool must write such a child. Zarr
+    format 2 omits it from group listings.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        name: Reserved name that the format can hold as a child group.
+        kind: Resource container holding the child.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        store_path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    for recording_name in ("other", "good"):
+        store.recordings.create(recording_name, sample_shape=(4,))
+    for collection_name in ("other", "good"):
+        store.collections.create(collection_name, recording_ids=["good"])
+    (store_path / kind / "other").rename(store_path / kind / name)
+
+    report = validate_store(store_path)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        (f"{kind}/{name}", "name is reserved for Zarr metadata documents")
+    ]
+    assert report.recordings_checked == 2
+    assert report.collections_checked == 2
+
+
 def test_report_format_escapes_control_characters() -> None:
     """Formatted issue paths and messages contain no control characters."""
     report = ValidationReport(
@@ -126,4 +175,28 @@ def test_validation_reports_symbolic_links(tmp_path: Path) -> None:
     assert [(issue.path, issue.message) for issue in report.issues] == [
         ("indexes/zarr.json", "symbolic link below the store root"),
         ("recordings/rec/samples/c", "symbolic link below the store root"),
+    ]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("kind", ["recordings", "collections"])
+def test_validation_reports_arrays_among_resources(
+    tmp_path: Path, zarr_format: ZarrFormat, kind: str
+) -> None:
+    """Recording and collection containers hold only groups.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        kind: Resource container holding the array.
+    """
+    store_path = tmp_path / "store.zarr"
+    SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    group = zarr.open_group(store_path, path=kind, mode="r+")
+    group.create_array("junk", shape=(3,), dtype="i4")
+
+    report = validate_store(store_path)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        (f"{kind}/junk", f"{kind} must contain only groups")
     ]
