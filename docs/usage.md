@@ -577,6 +577,10 @@ Complex floating-point precision is preserved: `cf32_le` and `cf32_be` use
 Export restores the endianness declared by `core:datatype` rather than using
 the host machine's native byte order.
 
+Sample starts use absolute indices. For a recording with `core:offset` equal to
+1000 and four samples, export validates metadata against the interval from 1000
+through 1004, with an exclusive end for nonempty spans.
+
 Import verifies that the reconstructed standard dataset bytes match the source
 `core:sha512` and stores that digest. If the declared digest is stale or
 conversion cannot preserve the source bytes exactly, import raises `ValueError`

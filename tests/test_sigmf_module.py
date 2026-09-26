@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from sigmf import DATATYPE_KEY, SHA512_KEY
+from sigmf import DATATYPE_KEY, SAMPLE_COUNT_KEY, SAMPLE_START_KEY, SHA512_KEY
 from sigmf.sigmffile import SigMFFile, fromfile
 
 import sigmf_zarr.sigmf as sigmf_module
@@ -832,6 +832,107 @@ def test_export_sigmf_rejects_stale_internal_sample_hash(
 
     with pytest.raises(ValueError, match="internal sample SHA-512"):
         sigmf_module.export_sigmf(store, "rec", tmp_path / "exported")
+
+
+def test_export_sigmf_rejects_stale_capture_count(tmp_path: Path) -> None:
+    """Export should reject captures that no longer cover the sample data.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=[
+                        {
+                            SAMPLE_START_KEY: 0,
+                            SAMPLE_COUNT_KEY: 8,
+                        }
+                    ],
+                    annotations=[],
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    with pytest.raises(
+        ValueError, match="Capture metadata describes 8 samples"
+    ) as excinfo:
+        sigmf_module.export_sigmf(
+            as_store(store), "rec", tmp_path / "exported"
+        )
+    assert "force=True" in str(excinfo.value)
+
+
+def test_export_sigmf_force_allows_stale_capture_count(tmp_path: Path) -> None:
+    """Forced export should bypass the stale capture guard.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=[
+                        {
+                            SAMPLE_START_KEY: 0,
+                            SAMPLE_COUNT_KEY: 8,
+                        }
+                    ],
+                    annotations=[],
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    meta_path = sigmf_module.export_sigmf(
+        as_store(store),
+        "rec",
+        tmp_path / "exported",
+        force=True,
+    )
+
+    assert meta_path.exists()
+    assert meta_path.with_suffix(".sigmf-data").exists()
+
+
+def test_export_sigmf_rejects_out_of_bounds_annotation(tmp_path: Path) -> None:
+    """Export should reject annotations beyond the sample data.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata=copy_test_global(),
+                    captures=copy_test_segments(SigMFFile.CAPTURE_KEY),
+                    annotations=[
+                        {
+                            SAMPLE_START_KEY: 12,
+                            SAMPLE_COUNT_KEY: 8,
+                        }
+                    ],
+                    samples=TEST_FLOAT32_DATA.copy(),
+                )
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="annotation 0 ends at sample 20"):
+        sigmf_module.export_sigmf(
+            as_store(store), "rec", tmp_path / "exported"
+        )
 
 
 def test_prepare_export_global_omits_implicit_single_channel() -> None:

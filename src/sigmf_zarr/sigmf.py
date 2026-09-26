@@ -427,6 +427,113 @@ def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
     return metadata
 
 
+def _validate_sample_span(
+    entry: JSONObject,
+    *,
+    sample_count: int,
+    label: str,
+    sample_offset: int = 0,
+) -> int | None:
+    """Validate one metadata entry against a sample count.
+
+    Args:
+        entry: Capture or annotation metadata entry.
+        sample_count: Number of samples.
+        label: Human-readable metadata entry label.
+        sample_offset: Absolute index of the first sample.
+
+    Returns:
+        End sample for entries with `core:sample_count`, otherwise `None`.
+
+    Raises:
+        ValueError: If the entry has an invalid or out-of-bounds sample span.
+    """
+    sample_start = entry.get("core:sample_start")
+    if sample_start is None:
+        return None
+
+    start = _metadata_integer(
+        sample_start,
+        field="core:sample_start",
+        label=label,
+    )
+    sample_end = sample_offset + sample_count
+    if start < sample_offset or start > sample_end:
+        raise ValueError(
+            f"{label} starts at sample {start}, outside sample range "
+            f"{sample_offset}..{sample_end}"
+        )
+
+    sample_length = entry.get("core:sample_count")
+    if sample_length is None:
+        return None
+
+    length = _metadata_integer(
+        sample_length,
+        field="core:sample_count",
+        label=label,
+    )
+    if length < 0:
+        raise ValueError(f"{label} has negative core:sample_count {length}")
+
+    end = start + length
+    if end > sample_end:
+        raise ValueError(
+            f"{label} ends at sample {end}, beyond sample end {sample_end}"
+        )
+    return end
+
+
+def _validate_export_metadata(recording: SigMFRecording) -> None:
+    """Validate sample-indexed metadata before standard SigMF export.
+
+    Args:
+        recording: Recording to validate.
+
+    Raises:
+        ValueError: If captures or annotations are inconsistent with the
+            exported sample count.
+    """
+    sample_count = recording.sample_count
+    sample_offset = _metadata_integer(
+        recording.global_metadata.get("core:offset", 0),
+        field="core:offset",
+        label="global metadata",
+    )
+    if sample_offset < 0:
+        raise ValueError("core:offset must be nonnegative")
+    sample_end = sample_offset + sample_count
+    captures = recording.captures
+    last_capture_end: int | None = None
+
+    for index, capture in enumerate(captures):
+        end = _validate_sample_span(
+            capture,
+            sample_count=sample_count,
+            label=f"capture {index}",
+            sample_offset=sample_offset,
+        )
+        if index == len(captures) - 1:
+            last_capture_end = end
+
+    for index, annotation in enumerate(recording.annotations):
+        _validate_sample_span(
+            annotation,
+            sample_count=sample_count,
+            label=f"annotation {index}",
+            sample_offset=sample_offset,
+        )
+
+    if last_capture_end is not None and last_capture_end != sample_end:
+        raise ValueError(
+            "Capture metadata describes "
+            f"{last_capture_end - sample_offset} samples, "
+            "but the recording contains "
+            f"{sample_count} samples. Update captures before export or pass "
+            "force=True to export anyway."
+        )
+
+
 def _sample_chunk_size(
     samples: object,
     *,
@@ -734,6 +841,7 @@ def export_sigmf(
     *,
     overwrite: bool = False,
     pretty: bool = True,
+    force: bool = False,
 ) -> Path:
     """Export one recording from a SigMF-Zarr store to standard SigMF files.
 
@@ -744,12 +852,15 @@ def export_sigmf(
             retained.
         overwrite: Whether to replace existing target files.
         pretty: Whether to pretty-print metadata JSON.
+        force: Whether to export even when sample-indexed metadata appears
+            stale.
 
     Returns:
         Written `.sigmf-meta` path.
 
     Raises:
-        ValueError: If the recording is batched, target files already exist, or
+        ValueError: If the recording is batched, target files already exist,
+            metadata is inconsistent with the exported sample count, or
             metadata violates the SigMF schema.
     """
     recording = store.recordings.open(recording_name)
@@ -777,6 +888,8 @@ def export_sigmf(
             "Recording internal metadata SHA-512 does not match current "
             "metadata"
         )
+    if not force:
+        _validate_export_metadata(recording)
     global_metadata = _prepare_export_global_metadata(recording)
     metadata: dict[str, object] = {
         SigMFFile.GLOBAL_KEY: global_metadata,
