@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import sigmf_zarr._hdf5 as hdf5
+from sigmf_zarr._import_limits import IMPORT_BATCH_BYTES, batch_items
 
 
 @pytest.mark.parametrize("size", [1, 2, 359, 360, 361, 721, 3_000_001])
@@ -33,3 +34,9 @@ def test_fletcher32_matches_hdf5(tmp_path: Path, size: int, fill: str) -> None:
         _mask, chunk = dataset.id.read_direct_chunk((0,))
 
     assert hdf5.fletcher32(chunk[:-4]) == int.from_bytes(chunk[-4:], "little")
+
+
+def test_batch_respects_byte_and_item_limits() -> None:
+    """Apply both bounds while allowing at least one item per read."""
+    assert batch_items(1, 3) == 3
+    assert batch_items(IMPORT_BATCH_BYTES, 3) == 1
