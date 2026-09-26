@@ -154,22 +154,29 @@ class SigMFRecordings:
         self,
         recording_name: str,
         *,
+        validation: Literal["full", "structural"] = "structural",
         recording_cls: type[SigMFRecording] = SigMFRecording,
     ) -> SigMFRecording:
         """Open one existing recording.
 
         This operation raises `KeyError` if the recording does not exist.
 
-        This operation raises `ValueError` if stored metadata is invalid.
+        This operation raises `ValueError` if the validation mode or stored
+        metadata is invalid.
 
         Args:
             recording_name: Recording name.
+            validation: Structural validation (default), which checks per-item
+                metadata entries when they are accessed, or full validation of
+                every entry on open.
             recording_cls: Recording wrapper class to instantiate.
 
         Returns:
             Recording wrapper.
         """
-        return recording_cls(self._store, recording_name)
+        return recording_cls(
+            self._store, recording_name, validation=validation
+        )
 
     def create(
         self,
