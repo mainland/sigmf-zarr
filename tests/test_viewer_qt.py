@@ -6,7 +6,7 @@ import os
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 
 import numpy as np
 import pytest
@@ -140,7 +140,7 @@ def viewer(
     widget.resize(1200, 850)
     widget.show()
     try:
-        wait_for(app, lambda: "Item 0" in widget.status.text())
+        wait_for(app, lambda: "Samples [0, 32)" in widget.status.text())
         yield widget
     finally:
         widget.close()
@@ -161,14 +161,65 @@ def test_item_slider_and_precise_navigation(
     assert not viewer.previous_item.isEnabled()
     viewer.item_slider.setValue(127)
     viewer.step_item(1)
-    wait_for(app, lambda: "Item 128" in viewer.status.text())
+    wait_for(app, lambda: "Item 128 |" in viewer.status.text())
     assert viewer.item_position.value() == 129
     viewer.item_position.setValue(130)
-    wait_for(app, lambda: "Item 129" in viewer.status.text())
+    wait_for(app, lambda: "Item 129 |" in viewer.status.text())
     assert viewer.item_slider.value() == 129
     assert not viewer.next_item.isEnabled()
     viewer.step_item(-1)
-    wait_for(app, lambda: "Item 128" in viewer.status.text())
+    wait_for(app, lambda: "Item 128 |" in viewer.status.text())
+    viewer.timeline.set_range(28, 32)
+    wait_for(app, lambda: "Samples [28, 32)" in viewer.status.text())
+
+
+def test_custom_panels_and_worker_metrics(
+    app: QApplication, viewer: DatasetViewer, tmp_path: Path
+) -> None:
+    """Consumers should register ordinary widgets and independent metrics.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+        tmp_path: Directory receiving the screenshot.
+    """
+    main_thread = get_ident()
+    threads = []
+    received = []
+    label = QLabel()
+
+    def update(window: SampleWindow | None) -> None:
+        """Observe access during the test.
+
+        Args:
+            window: Selected sample window, or None.
+        """
+        assert get_ident() == main_thread
+        if window is not None:
+            received.append(window.item)
+            label.setText(str(window.item))
+
+    def metric(window: SampleWindow) -> float:
+        """Observe access during the test.
+
+        Args:
+            window: Selected sample window, or None.
+
+        Returns:
+            Observed operation result.
+        """
+        threads.append(get_ident())
+        return float(len(window.samples))
+
+    viewer.add_panel("Custom", label, update)
+    viewer._metrics = {"Length": metric}
+    viewer.step_item(1)
+    wait_for(app, lambda: received == [1])
+    assert label.text() == "1"
+    assert threads
+    assert all(thread != main_thread for thread in threads)
+    assert "Length: 32" in viewer.metric_text.text()
+    assert viewer.grab().save(str(tmp_path / "viewer.png"))
 
 
 def test_superseded_work_and_close(app: QApplication) -> None:
