@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -15,7 +16,9 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
 
+from sigmf_zarr._import_limits import check_item_bytes
 from sigmf_zarr.json import JSONObject, JSONValue
+from sigmf_zarr.tim import _tim_file_size
 
 logger = logging.getLogger(__name__)
 
@@ -743,6 +746,50 @@ def _check_zip_member(info: ZipInfo) -> None:
             f"method {info.compress_type}. CSPB import reads only stored and "
             "deflate members"
         )
+
+
+def _read_zip_member(archive: ZipFile, member: str) -> bytes:
+    """Read one archived ``.tim`` file after checking its declared size.
+
+    A ZIP entry declares its uncompressed size independently of the ``.tim``
+    header, and a compressed stream may hold more data than either declares.
+    The member is read from one open handle, at most one byte past the size
+    that the header declares, so the header bounds the decompressed output.
+
+    Args:
+        archive: Open ZIP archive.
+        member: Member name within the archive.
+
+    Returns:
+        Member contents, with at most one byte beyond the declared size.
+
+    Raises:
+        ValueError: If the member is corrupt, encrypted, or uses a method other
+            than stored or deflate, the header is invalid, the member size
+            differs from the size that the header declares, or the declared
+            samples exceed the per-item byte limit.
+    """
+    info = archive.getinfo(member)
+    _check_zip_member(info)
+    try:
+        with archive.open(info) as handle:
+            header = handle.read(8)
+            expected = _tim_file_size(header)
+            if info.file_size != expected:
+                raise ValueError(
+                    f"CSPB archive member {member!r} has {info.file_size} "
+                    f"bytes, but its .tim header declares {expected}"
+                )
+            check_item_bytes(
+                expected - 8, source=f"CSPB archive member {member!r}"
+            )
+            # Read one byte past the declared size so that decode_tim rejects
+            # trailing data.
+            return header + handle.read(expected - 8 + 1)
+    except (BadZipFile, EOFError, zlib.error) as exc:
+        raise ValueError(
+            f"Corrupt CSPB archive member {member!r}: {exc}"
+        ) from exc
 
 
 __all__ = [

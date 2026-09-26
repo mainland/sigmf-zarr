@@ -2,9 +2,36 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
+from zipfile import ZipFile
 
-from sigmf_zarr.cspb import _directory_tim_entries, load_cspb_truth
+import numpy as np
+
+from sigmf_zarr.cspb import _read_zip_member, load_cspb_truth
+
+
+def _complex_tim_bytes(
+    samples: np.ndarray,
+    *,
+    byte_order: str = "<",
+) -> bytes:
+    """Encode complex test samples as ``.tim``.
+
+    Args:
+        samples: One-dimensional complex values.
+        byte_order: ``struct`` and NumPy byte-order prefix.
+
+    Returns:
+        Encoded ``.tim`` bytes.
+    """
+    values = np.asarray(samples, dtype=np.complex64)
+    components = np.empty((values.size * 2,), dtype=f"{byte_order}f4")
+    components[0::2] = values.real
+    components[1::2] = values.imag
+    return (
+        struct.pack(f"{byte_order}ii", 2, values.size) + components.tobytes()
+    )
 
 
 def test_load_cspb_ml_truth_file(tmp_path: Path) -> None:
@@ -64,13 +91,16 @@ def test_load_psk_mixtures_single_and_two_signal_truth(tmp_path: Path) -> None:
     ) == (1, 2)
 
 
-def test_tim_names_retain_their_signal_index(tmp_path: Path) -> None:
-    """Read the numeric identity independently of directory enumeration.
+def test_read_selected_tim_member(tmp_path: Path) -> None:
+    """Return the bytes of the selected archive member.
 
     Args:
-        tmp_path: Temporary source directory.
+        tmp_path: Temporary archive directory.
     """
-    for name in ("signal_10.tim", "signal_2.tim"):
-        (tmp_path / name).touch()
-    entries, _ = _directory_tim_entries(tmp_path)
-    assert sorted(entry.signal_index for entry in entries) == [2, 10]
+    path = tmp_path / "batch.zip"
+    payload = _complex_tim_bytes(np.array([1 + 2j], dtype=np.complex64))
+    with ZipFile(path, "w") as archive:
+        archive.writestr("signal.tim", payload)
+        archive.writestr("other.tim", b"second")
+    with ZipFile(path) as archive:
+        assert _read_zip_member(archive, "signal.tim") == payload
