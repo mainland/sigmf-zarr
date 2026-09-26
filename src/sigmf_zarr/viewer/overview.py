@@ -150,6 +150,41 @@ def _validate_settings(
         raise ValueError("Overlap must be between zero and 0.875")
 
 
+def _validate_boundaries(boundaries: tuple[int, ...], count: int) -> None:
+    """Validate acquisition boundaries.
+
+    Args:
+        boundaries: Interior sample coordinates.
+        count: Interval length.
+
+    Raises:
+        ValueError: If boundaries are invalid, repeated, or unsorted.
+    """
+    if (
+        any(type(b) is not int or not 0 < b < count for b in boundaries)
+        or tuple(sorted(set(boundaries))) != boundaries
+    ):
+        raise ValueError("Boundaries must be sorted unique interior samples")
+
+
+def _mask_boundary_bins(
+    power: npt.NDArray[np.float64],
+    frame_edges: npt.NDArray[np.float64],
+    boundaries: tuple[int, ...],
+) -> None:
+    """Omit waterfall bins that combine different acquisition segments.
+
+    Args:
+        power: Averaged spectral bins, modified in place.
+        frame_edges: Source coordinates of spectral bin edges.
+        boundaries: Acquisition boundary coordinates.
+    """
+    for boundary in boundaries:
+        power[(frame_edges[:-1] < boundary) & (boundary < frame_edges[1:])] = (
+            np.nan
+        )
+
+
 def summarize_signal(
     blocks: Iterable[npt.NDArray[Any]],
     count: int,
@@ -158,6 +193,7 @@ def summarize_signal(
     fft_size: int = 256,
     overlap: float = 0.5,
     iq_points: int = 4096,
+    boundaries: tuple[int, ...] = (),
     window_function: WindowFunction = "hann",
 ) -> SignalOverview:
     """Reduce consecutive blocks without loading the entire signal at once.
@@ -180,6 +216,9 @@ def summarize_signal(
         fft_size: FFT length from 2 through 8192, clipped to count.
         overlap: Fraction of overlap, from zero through 0.875.
         iq_points: Maximum number of I/Q points, from 1 through 65536.
+        boundaries: Sorted acquisition boundaries relative to the interval. FFT
+            frames crossing a boundary are excluded. Spectral time bins
+            spanning boundaries are omitted from the waterfall.
         window_function: Periodic FFT window, defaulting to Hann.
 
     Returns:
@@ -189,6 +228,7 @@ def summarize_signal(
         ValueError: If settings, blocks, or the total sample count are invalid.
     """
     _validate_settings(count, bins, fft_size, overlap, iq_points)
+    _validate_boundaries(boundaries, count)
     bins, fft_size = min(bins, count), min(fft_size, count)
     # All coordinates are relative to the supplied interval. Integer division
     # keeps sample-bin boundaries exact even for very large sample counts.
@@ -286,6 +326,14 @@ def summarize_signal(
                 )
                 powers = np.abs(transformed) ** 2
             valid = np.isfinite(powers).all(axis=1)
+            starts = frame_start + np.arange(len(frames)) * hop
+            # Reject frames that cross an acquisition boundary. Keep the global
+            # hop grid instead of restarting it at each capture. Frames
+            # starting at a boundary belong to the new capture.
+            ends = np.asarray((*boundaries, count))[
+                np.searchsorted(boundaries, starts, side="right")
+            ]
+            valid &= starts + fft_size <= ends
             ordinals = frame_start // hop + np.arange(len(frames))
             rows = np.searchsorted(frame_bins, ordinals, side="right") - 1
             # Several frames can map to the same row. add.at accumulates all
@@ -312,8 +360,11 @@ def summarize_signal(
     if not frames_per_bin.any():
         spectrum[:] = np.nan
     power /= np.maximum(1, frames_per_bin[:, None])
-    # Empty bins have no power observations.
+    # Empty bins are missing data, not zero-power observations. Mask coarse
+    # bins spanning captures only after computing the full-interval spectrum,
+    # which must still include their individually valid FFT frames.
     power[frames_per_bin == 0] = np.nan
+    _mask_boundary_bins(power, frame_edges, boundaries)
     if is_complex:
         lower = _complex_from_iq(minimum[:, 0], minimum[:, 1])
         upper = _complex_from_iq(maximum[:, 0], maximum[:, 1])

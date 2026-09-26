@@ -168,3 +168,15 @@ def test_reduction_handles_invalid_frames_and_input() -> None:
     ):
         with pytest.raises(ValueError, match=message):
             summarize_signal([samples], 128, **settings)
+
+
+def test_capture_boundaries_exclude_fft_transients() -> None:
+    """A phase jump between captures must not appear inside an FFT frame."""
+    samples = np.repeat(np.array([1.0, -1.0]), 100)
+    signal = summarize_signal(
+        np.split(samples, [73, 129]), 200, fft_size=64, boundaries=(100,)
+    )
+    taper = np.hanning(65)[:-1]
+    expected = np.abs(np.fft.fftshift(np.fft.fft(taper)) / taper.sum()) ** 2
+    np.testing.assert_allclose(signal.spectrum, expected, atol=1e-20)
+    assert signal.mean_power == 1
