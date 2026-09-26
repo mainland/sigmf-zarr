@@ -9,18 +9,23 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from html import escape
 from threading import Event
 from typing import cast
 
 import numpy as np
 from PySide6.QtCore import QPoint, Signal
+from PySide6.QtGui import (
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -33,14 +38,17 @@ from matplotlib.backends.backend_qtagg import (  # isort: skip
 from matplotlib.backends.backend_qt import (  # isort: skip
     NavigationToolbar2QT,
 )
-from dataclasses import dataclass
-
 from matplotlib.backend_bases import Event as MatplotlibEvent
 from matplotlib.backend_bases import MouseButton, MouseEvent, PickEvent
 from matplotlib.figure import Figure
-from PySide6.QtGui import QShowEvent
-from PySide6.QtWidgets import QPlainTextEdit
 
+from sigmf_zarr._text import escape_text
+from sigmf_zarr.viewer._display import (
+    MAX_METADATA_TEXT,
+    MAX_TOOLTIP_TEXT,
+    bounded_json,
+)
+from sigmf_zarr.viewer.captures import capture_segments, sample_rate
 from sigmf_zarr.viewer.data import (
     OverviewWindow,
     SampleWindow,
@@ -53,12 +61,15 @@ from sigmf_zarr.viewer.plots import (
 from sigmf_zarr.viewer.presentation import (
     PlotOptions,
     PreparedLayouts,
+    ordered_regions,
+    prepare_layouts,
+    shared_layouts,
+    window_regions,
 )
 from sigmf_zarr.viewer.regions import Region
 from sigmf_zarr.viewer.windows import WINDOW_LABELS, WindowFunction
 
 Metric = Callable[[SampleWindow], float | str]
-"""Worker-thread function calculating a metric for the selected window."""
 
 Draw = Callable[[Figure, SampleWindow], None]
 """GUI-thread function drawing a selected window into a cleared figure."""
@@ -131,6 +142,80 @@ class _LoadedWindow:
 
     texts: dict[str, str]
     """Bounded metadata text by viewer attribute name."""
+
+
+def _prepare_window(
+    view: SampleWindow | OverviewWindow, metrics: dict[str, float | str]
+) -> _LoadedWindow:
+    """Derive regions and display text for a window in a worker.
+
+    Large metadata would otherwise stall the GUI thread on every delivery. Each
+    metadata document is truncated to `MAX_METADATA_TEXT` characters.
+
+    Args:
+        view: Raw samples or reduced data.
+        metrics: Metric values for the window.
+
+    Returns:
+        Window data ready for the GUI thread.
+    """
+    window = view.context if isinstance(view, OverviewWindow) else view
+    count = (
+        view.signal.count
+        if isinstance(view, OverviewWindow)
+        else len(window.samples)
+    )
+    layouts = prepare_layouts(window, count)
+    with shared_layouts(layouts):
+        regions = window_regions(window, count)
+        ordered = ordered_regions(window, count)
+    rate = sample_rate(window.metadata)
+    segments = capture_segments(
+        window.signal_metadata, window.total_samples or window.start + count
+    )
+    axis_modes = (
+        True,
+        rate is not None,
+        rate is not None and any(s.timestamp is not None for s in segments),
+    )
+    index_text = "    ".join(
+        escape_text(name)
+        + f": {json.dumps(entry['value'], ensure_ascii=True)}"
+        + (
+            f" : {json.dumps(entry['label'], ensure_ascii=True)}"
+            if "label" in entry
+            else ""
+        )
+        for name, entry in window.indexes.items()
+    )
+    texts = {
+        "recording_metadata": bounded_json(
+            window.recording_metadata, MAX_METADATA_TEXT
+        ),
+        "item_metadata": (
+            "No stored item metadata."
+            if window.item_metadata is None
+            else bounded_json(window.item_metadata, MAX_METADATA_TEXT)
+        ),
+        "channel_metadata": (
+            bounded_json(window.channel_metadata, MAX_METADATA_TEXT)
+            if window.channel_metadata is not None
+            else ""
+        ),
+        "indexes": bounded_json(window.indexes, MAX_METADATA_TEXT),
+        "metadata": bounded_json(window.metadata, MAX_METADATA_TEXT),
+    }
+    return _LoadedWindow(
+        view,
+        metrics,
+        count,
+        layouts,
+        regions,
+        ordered,
+        axis_modes,
+        index_text,
+        texts,
+    )
 
 
 class MetadataText(QPlainTextEdit):
@@ -446,8 +531,9 @@ class MatplotlibPanel(QWidget):
         ):
             for patch in reversed(event.inaxes.patches):
                 if isinstance(patch, RegionPatch) and patch.contains(event)[0]:
-                    metadata = json.dumps(
-                        patch.region.metadata, indent=2, ensure_ascii=True
+                    # Hovering must stay fast for very large metadata.
+                    metadata = bounded_json(
+                        patch.region.metadata, MAX_TOOLTIP_TEXT
                     )
                     # Matplotlib events use physical pixels from the bottom
                     # left; Qt uses logical pixels from the top left.
