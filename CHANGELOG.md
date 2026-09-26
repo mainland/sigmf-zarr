@@ -191,7 +191,12 @@ complete.
   archive cannot make `tarfile` loop (CVE-2025-8194). Count implied parent
   directories against the archive size. Report invalid member names and
   layouts as `ValueError`.
+- Require `overwrite_collection=True` (`--overwrite-collection`) before
+  archive import replaces a collection with the same name.
 - Reject export targets that are empty or end in `.` or `..`.
+- Check collections against the SigMF collection schema at archive import
+  and export, and reject a collection that names a recording more than
+  once.
 - Reject a complex dtype on an `iq` axis in export and export plans.
 - Reject export targets that end in `/` or `/.`. Roll back export
   publication after an interrupt, and never delete a directory that appears

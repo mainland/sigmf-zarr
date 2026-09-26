@@ -91,10 +91,12 @@ sigmf-zarr import sigmf input.sigmf store.zarr
 All import commands share `SOURCE`, `STORE`, `--recording-name`,
 `--overwrite-store`, `--overwrite-recording`, and `--zarr-format`. Archive
 import rejects `--recording-name` because each recording keeps its archive
-name. When the target store already exists, its Zarr format is detected
-automatically. New stores use Zarr format 3 by default. Pass `--zarr-format 2`
-when creating a new store for a downstream tool that requires the Zarr format 2
-layout:
+name. Archive import also accepts `--overwrite-collection`, which replaces an
+existing collection with the same name as the archive collection. Without it,
+an existing collection is an error. When the target store already exists, its
+Zarr format is detected automatically. New stores use Zarr format 3 by default.
+Pass `--zarr-format 2` when creating a new store for a downstream tool that
+requires the Zarr format 2 layout:
 
 ```bash
 sigmf-zarr import sigmf input.sigmf-meta store.zarr --zarr-format 2
@@ -850,11 +852,15 @@ rejects `sigmf-zarr:*` fields in global metadata and a `sigmf-zarr` extension
 declaration that differs from the one that SigMF-Zarr writes, because the store
 derives these fields from its sample array. Archive import also rejects
 auxiliary files, multiple collections, top-level `.sigmf-collection` objects
-other than `collection`, extra fields in `core:streams` entries, and stream
-names with path components. These checks run before destination creation.
-Export rejects header/footer metadata because it writes sample-only datasets.
-These limits mean conversion supports a subset of SigMF rather than every valid
-SigMF representation.
+other than `collection`, extra fields in `core:streams` entries, stream names
+with path components, and two streams that name the same recording. The
+collection object must satisfy the SigMF collection schema, except for
+`core:streams`. The schema bundled with sigmf-python describes stream entries
+as arrays, while the SigMF specification uses objects with `name` and `hash`
+fields. Archive export applies the same collection checks. These checks run
+before destination creation. Export rejects header/footer metadata because it
+writes sample-only datasets. These limits mean conversion supports a subset of
+SigMF rather than every valid SigMF representation.
 
 Sample starts use absolute indices. For a recording with `core:offset` equal to
 1000 and four samples, export validates metadata against the interval from 1000
@@ -983,11 +989,13 @@ that directory when it creates it, and removes the directory only while the
 path still names the same directory. Import never removes a store or directory
 that existed before the import or that another process created.
 
-Archive import retains backups until every recording, collection, and hash
-update succeeds. Import moves each replaced recording or collection to a backup
-directory beside the store, on the same filesystem, rather than copying it.
-Archive import first extracts the complete archive into the system temporary
-directory, which must have space for the extracted files.
+Archive import rejects an existing collection with the same name as the archive
+collection unless `overwrite_collection=True` is given. Archive import retains
+backups until every recording, collection, and hash update succeeds. Import
+moves each replaced recording or collection to a backup directory beside the
+store, on the same filesystem, rather than copying it. Archive import first
+extracts the complete archive into the system temporary directory, which must
+have space for the extracted files.
 
 An explicit `overwrite_store=True` replaces an existing SigMF-Zarr store at the
 destination and does not preserve its previous contents. The destination must

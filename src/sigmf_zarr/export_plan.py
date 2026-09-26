@@ -9,8 +9,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import jsonschema
 import numpy as np
 from jsonschema import ValidationError
+from sigmf import schema as sigmf_schema
 from sigmf.error import SigMFFileError
 from sigmf.sigmffile import SigMFFile
 
@@ -151,6 +153,40 @@ def validate_sigmf_schema(metadata: JSONObject) -> None:
     except ValidationError as exc:
         raise ValueError(
             f"Metadata does not satisfy the SigMF schema: {exc.message}"
+        ) from exc
+
+
+def validate_sigmf_collection_schema(collection: JSONObject) -> None:
+    """Check a collection object against the SigMF collection schema.
+
+    Archive import and export apply this check. The schema that sigmf-python
+    bundles describes each `core:streams` entry as an array, but the SigMF
+    specification and sigmf-python itself write objects with `name` and `hash`
+    fields. The check therefore omits `core:streams`, which callers validate
+    separately.
+
+    Args:
+        collection: Contents of the `collection` object. It is not modified.
+
+    Raises:
+        ValueError: If the collection violates the SigMF collection schema.
+    """
+    schema = sigmf_schema.get_schema(
+        schema_file=sigmf_schema.SCHEMA_COLLECTION
+    )
+    document = {
+        "collection": {
+            key: value
+            for key, value in collection.items()
+            if key != "core:streams"
+        }
+    }
+    try:
+        jsonschema.validate(document, schema)
+    except ValidationError as exc:
+        raise ValueError(
+            "Collection metadata does not satisfy the SigMF collection "
+            f"schema: {exc.message}"
         ) from exc
 
 

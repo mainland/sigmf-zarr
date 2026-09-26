@@ -15,7 +15,6 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 from sigmf import DATATYPE_KEY, SAMPLE_COUNT_KEY, SAMPLE_START_KEY, SHA512_KEY
-from sigmf.error import SigMFFileError
 from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import SigMFFile, fromfile
 
@@ -1675,7 +1674,7 @@ def test_import_sigmf_archive_rejects_stale_metadata_hash(
     with tarfile.open(archive_path, mode="w") as archive:
         archive.add(archive_root, arcname="bundle")
 
-    with pytest.raises(SigMFFileError) as excinfo:
+    with pytest.raises(ValueError, match="does not match") as excinfo:
         sigmf_module.import_sigmf_archive(
             tmp_path / "store.zarr",
             archive_path,
@@ -2455,7 +2454,10 @@ def test_archive_failure_restores_replaced_recordings_and_collection(
         )
     with pytest.raises(OSError, match="injected late archive"):
         sigmf_module.import_sigmf_archive(
-            original_path, archive, overwrite_recordings=True
+            original_path,
+            archive,
+            overwrite_recordings=True,
+            overwrite_collection=True,
         )
 
     reopened = SigMFZarrStore.open(original_path)

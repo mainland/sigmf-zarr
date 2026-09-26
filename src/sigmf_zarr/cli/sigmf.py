@@ -113,6 +113,14 @@ class ImportSigMFCommand(ImportCommand):
                 "are used instead."
             ),
         )
+        parser.add_argument(
+            "--overwrite-collection",
+            action="store_true",
+            help=(
+                "Replace an existing collection with the same name as the "
+                "archive collection."
+            ),
+        )
 
     def validate_arguments(
         self,
@@ -142,6 +150,10 @@ class ImportSigMFCommand(ImportCommand):
                 "--recording-name does not apply to archive import. "
                 "Recordings keep their archive names"
             )
+        if import_format != "sigmf-archive" and args.overwrite_collection:
+            parser.error(
+                "--overwrite-collection applies only to archive import"
+            )
 
     def handle(self, args: argparse.Namespace) -> int:
         """Run the import command.
@@ -167,6 +179,7 @@ class ImportSigMFCommand(ImportCommand):
                 args.source,
                 overwrite_store=args.overwrite_store,
                 overwrite_recordings=args.overwrite_recording,
+                overwrite_collection=args.overwrite_collection,
                 automatic_sharding=not args.no_sample_sharding,
                 zarr_format=args.zarr_format,
             )

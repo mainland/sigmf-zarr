@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tarfile
@@ -12,7 +13,8 @@ from typing import Any
 import numpy as np
 import pytest
 
-from sigmf_zarr import import_sigmf_archive
+import sigmf_zarr.cli.sigmf as sigmf_cli
+from sigmf_zarr import SigMFZarrStore, import_sigmf_archive
 from sigmf_zarr.sigmf import _check_archive_members, _read_archive_members
 
 SAMPLES = np.arange(8, dtype="<f4")
@@ -37,6 +39,22 @@ def _metadata(**global_fields: Any) -> dict[str, Any]:
         "captures": [{"core:sample_start": 0}],
         "annotations": [],
     }
+
+
+def _write_pair(directory: Path, metadata: dict[str, Any]) -> Path:
+    """Write a recording pair named `rec`.
+
+    Args:
+        directory: Existing directory.
+        metadata: Standard SigMF metadata.
+
+    Returns:
+        Metadata file path.
+    """
+    meta = directory / "rec.sigmf-meta"
+    meta.write_text(json.dumps(metadata))
+    (directory / "rec.sigmf-data").write_bytes(SAMPLES.tobytes())
+    return meta
 
 
 def _member(
@@ -96,6 +114,24 @@ def _recording_archive(
         for name, data in extra:
             _member(output, name, data or b"", directory=data is None)
     return path
+
+
+def _collection(**fields: Any) -> dict[str, Any]:
+    """Return a collection document that references recording `rec`.
+
+    Args:
+        **fields: Collection fields that replace the defaults.
+
+    Returns:
+        Collection document.
+    """
+    digest = hashlib.sha512(json.dumps(_metadata()).encode()).hexdigest()
+    collection = {
+        "core:version": "1.2.0",
+        "core:streams": [{"name": "rec", "hash": digest}],
+        **fields,
+    }
+    return {"collection": collection}
 
 
 class _LoopingArchive:
@@ -182,4 +218,120 @@ def test_archive_member_names_raise_value_error(
     with pytest.raises(ValueError, match=message) as error:
         import_sigmf_archive(tmp_path / "out.zarr", archive)
     assert not isinstance(error.value, OSError)
+    assert not (tmp_path / "out.zarr").exists()
+
+
+@pytest.mark.parametrize(
+    ("collection", "message"),
+    [
+        ({"collection": []}, "to be a JSON object"),
+        (_collection(**{"core:version": 7}), "collection schema"),
+        (
+            {
+                "collection": {
+                    "core:streams": _collection()["collection"]["core:streams"]
+                }
+            },
+            "'core:version' is a required property",
+        ),
+        (
+            _collection(
+                **{
+                    "core:streams": 2
+                    * _collection()["collection"]["core:streams"]
+                }
+            ),
+            "more than once",
+        ),
+    ],
+)
+def test_archive_collection_is_checked(
+    tmp_path: Path, collection: object, message: str
+) -> None:
+    """The collection must satisfy the schema and name each recording once.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        collection: Collection document or raw text.
+        message: Expected error text.
+    """
+    archive = _recording_archive(tmp_path / "in.sigmf", collection=collection)
+    with pytest.raises(ValueError, match=message):
+        import_sigmf_archive(tmp_path / "out.zarr", archive)
+    assert not (tmp_path / "out.zarr").exists()
+
+
+def test_archive_import_keeps_an_existing_collection(tmp_path: Path) -> None:
+    """Replacing a collection requires overwrite_collection.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    archive = _recording_archive(
+        tmp_path / "in.sigmf", collection=_collection()
+    )
+    store_path = tmp_path / "out.zarr"
+    store = SigMFZarrStore.create(store_path)
+    store.recordings.create("old", sample_shape=(2,))
+    store.collections.create(
+        "c", recording_ids=("old",), metadata={"x:note": "curated by hand"}
+    )
+    with pytest.raises(ValueError, match="overwrite_collection"):
+        import_sigmf_archive(store_path, archive)
+    reopened = SigMFZarrStore.open(store_path)
+    assert reopened.list_recordings() == ("old",)
+    kept = reopened.collections.open("c")
+    assert kept.recording_ids == ("old",)
+    assert kept.metadata == {"x:note": "curated by hand"}
+
+    replaced = import_sigmf_archive(
+        store_path, archive, overwrite_collection=True
+    )
+    assert replaced.collections.open("c").recording_ids == ("rec",)
+
+
+def test_cli_passes_overwrite_collection(tmp_path: Path) -> None:
+    """The command line exposes collection replacement for archives.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    archive = _recording_archive(
+        tmp_path / "in.sigmf", collection=_collection()
+    )
+    store_path = tmp_path / "out.zarr"
+    store = SigMFZarrStore.create(store_path)
+    store.collections.create("c", metadata={"x:note": "old"})
+    arguments = ["import", "sigmf", str(archive), str(store_path)]
+    with pytest.raises(SystemExit) as exit_info:
+        sigmf_cli.SigMFCommand().run(arguments)
+    assert exit_info.value.code == 2
+    assert SigMFZarrStore.open(store_path).list_recordings() == ()
+    command = sigmf_cli.SigMFCommand()
+    assert command.run([*arguments, "--overwrite-collection"]) == 0
+    assert SigMFZarrStore.open(store_path).collections.open(
+        "c"
+    ).recording_ids == ("rec",)
+
+
+def test_cli_rejects_overwrite_collection_for_one_recording(
+    tmp_path: Path,
+) -> None:
+    """Collection replacement does not apply to a single recording.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    meta = _write_pair(tmp_path, _metadata())
+    with pytest.raises(SystemExit) as exit_info:
+        sigmf_cli.SigMFCommand().run(
+            [
+                "import",
+                "sigmf",
+                str(meta),
+                str(tmp_path / "out.zarr"),
+                "--overwrite-collection",
+            ]
+        )
+    assert exit_info.value.code == 2
     assert not (tmp_path / "out.zarr").exists()

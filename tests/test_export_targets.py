@@ -348,6 +348,51 @@ def test_export_rejects_targets_without_a_file_name(
     assert list((work / "out").iterdir()) == []
 
 
+def test_archive_export_rejects_a_collection_with_repeated_recordings(
+    store: SigMFZarrStore, tmp_path: Path
+) -> None:
+    """Collection recording identifiers must be unique.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+    """
+    collection = store.collections.create("pair", recording_ids=["b", "a"])
+    # The API rejects repeated identifiers, so write them as another tool
+    # could.
+    collection._raw_group.attrs["recording_ids"] = ["b", "a", "b"]
+    with pytest.raises(ValueError, match="more than once"):
+        export_sigmf_archive(store, tmp_path / "pair", collection_name="pair")
+    assert not (tmp_path / "pair.sigmf").exists()
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        ({"core:version": 7}, "7 is not of type 'string'"),
+        ({"core:author": ["a"]}, "is not of type 'string'"),
+    ],
+)
+def test_archive_export_checks_the_collection_schema(
+    store: SigMFZarrStore,
+    tmp_path: Path,
+    metadata: dict[str, Any],
+    message: str,
+) -> None:
+    """A collection that violates the SigMF schema is not exported.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        metadata: Collection metadata.
+        message: Expected error text.
+    """
+    store.collections.create("pair", recording_ids=["a"], metadata=metadata)
+    with pytest.raises(ValueError, match=message):
+        export_sigmf_archive(store, tmp_path / "pair", collection_name="pair")
+    assert not (tmp_path / "pair.sigmf").exists()
+
+
 def test_replacement_keeps_a_directory_created_during_export(
     store: SigMFZarrStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

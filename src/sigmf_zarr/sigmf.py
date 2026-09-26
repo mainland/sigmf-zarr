@@ -22,7 +22,7 @@ import jsonschema
 import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
-from sigmf.error import SigMFFileError
+from sigmf import __specification__ as SIGMF_SPECIFICATION
 from sigmf.sigmffile import SigMFCollection as StandardSigMFCollection
 from sigmf.sigmffile import (
     SigMFFile,
@@ -44,6 +44,7 @@ from sigmf_zarr._import_target import (
 from sigmf_zarr.export_plan import (
     _check_reserved_signal_fields,
     project_item_indexes,
+    validate_sigmf_collection_schema,
 )
 from sigmf_zarr.integrity import integrity_is_supported
 from sigmf_zarr.json import (
@@ -1726,45 +1727,106 @@ def export_sigmf(  # noqa: C901
 
 
 def _archive_collection_recording_ids(
-    collection: StandardSigMFCollection,
+    collection: JSONObject,
     meta_files: list[Path],
 ) -> tuple[str, ...]:
     """Resolve collection identifiers and verify their exact metadata files.
 
     Args:
-        collection: Parsed standard collection metadata.
+        collection: Standard collection object.
         meta_files: Metadata files extracted from the source archive.
 
     Returns:
-        Recording identifiers in collection order.
+        Distinct recording identifiers in collection order.
 
     Raises:
-        SigMFFileError: If a stream is missing or its metadata hash differs.
-        ValueError: If a stream contains unsupported metadata.
+        ValueError: If `core:streams` is not a list of objects, a stream has
+            unsupported fields, a name with path components, a missing metadata
+            file, or a differing metadata hash, or two streams name the same
+            recording.
     """
     by_name = {
         path.name.removesuffix(".sigmf-meta"): path for path in meta_files
     }
     recording_ids: list[str] = []
-    for stream in collection.get_collection_field("core:streams", []):
+    streams = json_object_list(
+        collection.get("core:streams", []),
+        name="collection core:streams",
+    )
+    for stream in streams:
         if set(stream) - {"name", "hash"}:
             raise ValueError("Unsupported metadata in collection core:streams")
-        name = Path(stream["name"]).name
+        name = stream.get("name")
+        if (
+            not isinstance(name, str)
+            or not name
+            or Path(name).name != name
+            or "\\" in name
+            or name in {".", ".."}
+        ):
+            raise ValueError(
+                "Collection stream names must be single path components, "
+                f"not {name!r}"
+            )
         if name not in by_name:
             name = name.removesuffix(".sigmf-meta")
         if name not in by_name:
-            raise SigMFFileError(f"Collection stream {name!r} is missing")
+            raise ValueError(f"Collection stream {name!r} is missing")
+        if name in recording_ids:
+            raise ValueError(
+                f"Collection streams name recording {name!r} more than once"
+            )
         with by_name[name].open("rb") as handle:
             digest = hashlib.file_digest(handle, "sha512").hexdigest()
         declared = stream.get("hash")
         if not isinstance(declared, str) or not hmac.compare_digest(
             declared.lower(), digest
         ):
-            raise SigMFFileError(
+            raise ValueError(
                 f"Collection stream {name!r} metadata hash does not match"
             )
         recording_ids.append(name)
     return tuple(recording_ids)
+
+
+def _read_archive_collection(
+    collection_file: Path, meta_files: list[Path]
+) -> tuple[str, JSONObject, tuple[str, ...]]:
+    """Read and check the collection of a SigMF archive.
+
+    Args:
+        collection_file: Extracted `.sigmf-collection` file.
+        meta_files: Metadata files extracted from the source archive.
+
+    Returns:
+        Collection name, collection metadata without `core:streams`, and
+        recording identifiers in collection order.
+
+    Raises:
+        ValueError: If the document is not a JSON object with only a
+            `collection` object, the collection violates the SigMF collection
+            schema, or `_archive_collection_recording_ids` rejects its streams.
+    """
+    with collection_file.open(encoding="utf-8") as handle:
+        metadata = json_object(
+            json.load(handle), name="SigMF collection metadata"
+        )
+    extra = sorted(set(metadata) - {"collection"})
+    if extra:
+        raise ValueError(
+            f"Unsupported SigMF collection top-level metadata: {extra}"
+        )
+    collection_info = json_object(
+        metadata.get("collection"), name="SigMF collection"
+    )
+    validate_sigmf_collection_schema(collection_info)
+    recording_ids = _archive_collection_recording_ids(
+        collection_info, meta_files
+    )
+    collection_metadata = dict(collection_info)
+    collection_metadata.pop("core:streams", None)
+    name = collection_file.name.removesuffix(".sigmf-collection")
+    return name, collection_metadata, recording_ids
 
 
 # Leading bytes of compressed streams that tarfile would otherwise expand.
@@ -2046,6 +2108,7 @@ def import_sigmf_archive(
     *,
     overwrite_store: bool = False,
     overwrite_recordings: bool = False,
+    overwrite_collection: bool = False,
     automatic_sharding: bool = True,
     zarr_format: ZarrFormat | None = None,
 ) -> SigMFZarrStore:
@@ -2056,6 +2119,8 @@ def import_sigmf_archive(
         archive_source: Source `.sigmf` archive path.
         overwrite_store: Whether to recreate the target store root.
         overwrite_recordings: Whether to replace existing recordings.
+        overwrite_collection: Whether to replace an existing collection that
+            has the same name as the archived collection.
         automatic_sharding: Whether to derive format-3 shards for imported
             recordings.
         zarr_format: Optional physical Zarr format requirement. Existing stores
@@ -2071,8 +2136,9 @@ def import_sigmf_archive(
             directory, a member outside the archive root, conflicting or
             duplicate member names, or members that declare more bytes or
             entries than the archive holds, or has invalid, unsupported, or
-            inconsistent SigMF content.
-    """  # pydoclint noqa: DOC502
+            inconsistent SigMF content, or a recording or the collection exists
+            without overwrite permission.
+    """
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         _extract_sigmf_archive(archive_source, tmp_path)
@@ -2084,35 +2150,26 @@ def import_sigmf_archive(
         _validate_archive_names(target_names)
         collection_files = sorted(tmp_path.rglob("*.sigmf-collection"))
         _validate_archive_contents(tmp_path, meta_files, collection_files)
-        collection_name: str | None = None
-        collection_metadata: JSONObject | None = None
-        recording_ids: tuple[str, ...] = ()
-        if collection_files:
-            collection_file = collection_files[0]
-            with collection_file.open("r", encoding="utf-8") as handle:
-                metadata = cast(dict[str, object], json.load(handle))
-            collection_obj = StandardSigMFCollection(
-                metadata=deepcopy(metadata),
-                base_path=collection_file.parent,
-                skip_checksums=True,
-            )
-            collection_info = json_object(
-                metadata.get("collection"), name="collection"
-            )
-            recording_ids = _archive_collection_recording_ids(
-                collection_obj, meta_files
-            )
-            collection_metadata = dict(collection_info)
-            collection_metadata.pop("core:streams", None)
-            collection_name = collection_file.name.removesuffix(
-                ".sigmf-collection"
-            )
+        collection = (
+            _read_archive_collection(collection_files[0], meta_files)
+            if collection_files
+            else None
+        )
 
         store = SigMFZarrStore(
             store_path,
             overwrite=overwrite_store,
             zarr_format=zarr_format,
         )
+        if (
+            collection is not None
+            and not overwrite_collection
+            and collection[0] in store.collections
+        ):
+            raise ValueError(
+                f"Collection {collection[0]!r} already exists. Pass "
+                "overwrite_collection=True to replace it"
+            )
         with ExitStack() as rollback:
             for name in target_names:
                 rollback.enter_context(
@@ -2120,9 +2177,9 @@ def import_sigmf_archive(
                         store, name, overwrite=overwrite_recordings
                     )
                 )
-            if collection_name is not None:
+            if collection is not None:
                 rollback.enter_context(
-                    collection_import_transaction(store, collection_name)
+                    collection_import_transaction(store, collection[0])
                 )
             for meta_file in meta_files:
                 import_sigmf(
@@ -2134,14 +2191,17 @@ def import_sigmf_archive(
                     zarr_format=zarr_format,
                 )
 
-            if collection_name is not None:
-                collection = store.collections.create(
+            if collection is not None:
+                collection_name, collection_metadata, recording_ids = (
+                    collection
+                )
+                imported = store.collections.create(
                     collection_name,
                     metadata=collection_metadata,
                     recording_ids=recording_ids,
                     overwrite=True,
                 )
-                collection.update_integrity()
+                imported.update_integrity()
             store._update_metadata_integrity_when_complete()
 
     return store
@@ -2183,19 +2243,30 @@ def _archive_selection(
 
     Raises:
         ValueError: If no recordings are selected, names are not valid archive
-            members, the collection hash is stale or unsupported, or the
-            collection references recordings outside the selection.
+            members, the collection hash is stale or unsupported, the
+            collection metadata violates the SigMF collection schema, the
+            collection lists a recording more than once, or the collection
+            references recordings outside the selection.
     """
     collection: SigMFCollection | None = None
     if collection_name is not None:
         _validate_archive_names((collection_name,))
         collection = store.collections.open(collection_name)
+        if len(set(collection.recording_ids)) != len(collection.recording_ids):
+            raise ValueError(
+                f"Collection {collection_name!r} lists a recording more "
+                "than once"
+            )
+        # Export writes the sigmf-python specification version when the
+        # collection declares none.
+        validate_sigmf_collection_schema(
+            {"core:version": SIGMF_SPECIFICATION, **collection.metadata}
+        )
 
     if recording_names is not None:
         selected_recordings = tuple(recording_names)
     elif collection is not None:
-        # A collection may list a recording more than once. Export it once.
-        selected_recordings = tuple(dict.fromkeys(collection.recording_ids))
+        selected_recordings = collection.recording_ids
     else:
         selected_recordings = store.list_recordings()
     if not selected_recordings:

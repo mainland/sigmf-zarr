@@ -108,7 +108,10 @@ def test_collection_preserves_version_and_extension_metadata(
     assert collection.metadata == before
 
 
-@pytest.mark.parametrize("extra", ["attachment", "collection", "stream"])
+@pytest.mark.parametrize(
+    "extra",
+    ["attachment", "collection", "stream", "stream-path", "top-level"],
+)
 def test_archive_rejects_unrepresented_content(
     tmp_path: Path, extra: str
 ) -> None:
@@ -120,7 +123,10 @@ def test_archive_rejects_unrepresented_content(
     """
     archive = _archive(tmp_path, extra=extra)
     destination = tmp_path / "store.zarr"
-    with pytest.raises(ValueError, match=r"auxiliary|Multiple|core:streams"):
+    with pytest.raises(
+        ValueError,
+        match=r"auxiliary|Multiple|core:streams|path components|top-level",
+    ):
         import_sigmf_archive(destination, archive)
     assert not destination.exists()
 
