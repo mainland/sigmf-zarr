@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pytest
 import zarr
 
+from sigmf_zarr.integrity import INTEGRITY_ATTR
+from sigmf_zarr.json import json_object
 from sigmf_zarr.store import SigMFZarrStore
 from sigmf_zarr.store._common import ZarrFormat
 from sigmf_zarr.validation import (
@@ -175,6 +177,183 @@ def test_validation_reports_symbolic_links(tmp_path: Path) -> None:
     assert [(issue.path, issue.message) for issue in report.issues] == [
         ("indexes/zarr.json", "symbolic link below the store root"),
         ("recordings/rec/samples/c", "symbolic link below the store root"),
+    ]
+
+
+def _set_attribute(
+    group: zarr.Group, key: str, field: str | None, value: object
+) -> None:
+    """Replace one attribute, or one field of a global metadata attribute.
+
+    Args:
+        group: Group to edit.
+        key: Attribute name.
+        field: Field of a `global` attribute to replace, or None to replace the
+            whole attribute.
+        value: New value.
+    """
+    if field is None:
+        group.attrs[key] = cast(Any, value)
+        return
+    metadata = json_object(group.attrs[key], name=key)
+    metadata[field] = cast(Any, value)
+    group.attrs[key] = metadata
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    ("key", "field", "value", "message"),
+    [
+        (
+            "global",
+            "core:sample_rate",
+            "1e6",
+            "$.global['core:sample_rate']: '1e6' is not of type 'number'",
+        ),
+        ("global", "core:datatype", "cf33_le", "$.global['core:datatype']"),
+        ("global", "core:version", "1.2", "$.global['core:version']"),
+        (
+            "global",
+            "core:sha512",
+            12345,
+            "$.global['core:sha512']: 12345 is not of type 'string'",
+        ),
+        (
+            "captures",
+            None,
+            [{"core:sample_start": "0"}],
+            "$.captures[0]['core:sample_start']",
+        ),
+        (
+            "annotations",
+            None,
+            [{"core:sample_start": 0, "core:sample_count": "2"}],
+            "$.annotations[0]['core:sample_count']",
+        ),
+        (
+            "captures",
+            None,
+            [{"core:sample_start": 2}, {"core:sample_start": 0}],
+            "captures has incorrect sample start ordering",
+        ),
+    ],
+)
+def test_validation_applies_sigmf_core_schema(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    key: str,
+    field: str | None,
+    value: object,
+    message: str,
+) -> None:
+    """Core metadata that export would reject is reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        key: Recording attribute to edit.
+        field: Global metadata field to edit, or None.
+        value: Value written by another tool.
+        message: Expected part of the issue message.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create(
+        "rec",
+        sample_shape=(4,),
+        global_metadata={"core:datatype": "rf32_le", "core:version": "1.2.0"},
+    )
+    assert validate_store(store_path).valid
+    group = zarr.open_group(store_path, path="recordings/rec", mode="r+")
+    _set_attribute(group, key, field, value)
+
+    report = validate_store(store_path)
+
+    assert [issue.path for issue in report.issues] == ["recordings/rec"]
+    assert report.issues[0].message.startswith(
+        "metadata does not satisfy the SigMF schema: "
+    )
+    assert message in report.issues[0].message
+
+
+def test_validation_schema_permits_absent_datatype_and_namespaces(
+    tmp_path: Path,
+) -> None:
+    """Fields that SigMF-Zarr leaves optional are not schema issues.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path)
+    store.recordings.create(
+        "rec",
+        sample_shape=(4,),
+        global_metadata={"undeclared:field": 1},
+        captures=[{"core:sample_start": 0}, {"core:sample_start": 0}],
+    )
+
+    assert validate_store(store_path).issues == ()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "checksum",
+        "extensions",
+        "indexes",
+        "integrity",
+        "unit",
+        "checksum-list",
+        "checksum-object",
+    ],
+)
+def test_validation_reports_documented_requirements(
+    tmp_path: Path, zarr_format: ZarrFormat, damage: str
+) -> None:
+    """States that the format calls invalid are reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        damage: Requirement that another tool violates.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    recording = store.recordings.create(
+        "rec", sample_shape=(4,), sample_checksum=None
+    )
+    recording.add_index("snr", np.zeros(4), axis="time", field="x:snr")
+    group = zarr.open_group(store_path, path="recordings/rec", mode="r+")
+    path = "recordings/rec"
+    if damage == "checksum":
+        metadata = json_object(group.attrs["global"], name="global")
+        del metadata["sigmf-zarr:checksum"]
+        group.attrs["global"] = metadata
+        expected = "global metadata requires 'sigmf-zarr:checksum'"
+    elif damage in {"extensions", "indexes"}:
+        del group[damage]
+        expected = f"recording requires the {damage!r} group"
+    elif damage == "integrity":
+        group.attrs[INTEGRITY_ATTR] = ["sha512"]
+        expected = "'integrity' attribute must be a JSON object"
+    elif damage == "unit":
+        cast(zarr.Array[Any], group["indexes/snr"]).attrs["unit"] = 5
+        path = "recordings/rec/indexes/snr"
+        expected = "index 'unit' attribute must be a string"
+    else:
+        value = ["crc32c"] if damage == "checksum-list" else {"a": 1}
+        _set_attribute(group, "global", "sigmf-zarr:checksum", value)
+        expected = (
+            "Recording 'rec' has unsupported 'sigmf-zarr:checksum' "
+            f"metadata: {value!r}"
+        )
+
+    report = validate_store(store_path)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        (path, expected)
     ]
 
 

@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from collections.abc import (
     AsyncIterator,
     Callable,
+    Iterable,
     Mapping,
 )
+from copy import deepcopy
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from typing import Any, cast
 
+import jsonschema
 import numpy as np
+from jsonschema import ValidationError
+from sigmf.sigmffile import SigMFFile
 from zarr.core.array import Array
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.group import Group
@@ -25,9 +31,9 @@ from sigmf_zarr._text import escape_text
 from sigmf_zarr.integrity import (
     INTEGRITY_ATTR,
 )
-from sigmf_zarr.json import json_value
+from sigmf_zarr.json import JSONObject, JSONValue, json_value
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
-from sigmf_zarr.store import SigMFZarrStore
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._common import (
     ZARR_METADATA_KEYS,
@@ -136,6 +142,21 @@ deeply nested metadata document or listing deeply nested groups raises
 unreadable file and a failed remote read raise `OSError`, because the store
 boundary translates remote backend errors.
 """
+
+_RECORDING_GROUPS = ("channels", "extensions", "indexes")
+"""Child groups that every recording must contain."""
+
+_RECORDING_FIELDS = tuple(
+    f"{SigMFRecording.ZARR_EXTENSION_NAMESPACE}:{name}"
+    for name in (
+        "dtype",
+        "sample-shape",
+        "sample-axes",
+        "num-channels",
+        "checksum",
+    )
+)
+"""Global fields that every recording must declare."""
 
 
 def _issue_message(exc: BaseException) -> str:
@@ -582,6 +603,125 @@ def _integrity_type_issue(
     return None
 
 
+def _recording_layout_issues(
+    path: str, recording: SigMFRecording
+) -> list[ValidationIssue]:
+    """Check recording requirements that opening a recording does not.
+
+    Args:
+        path: Logical recording path.
+        recording: Opened recording.
+
+    Returns:
+        Issues for missing groups and fields, malformed descriptors, and core
+        metadata that violates the SigMF schema.
+    """
+    issues = []
+    group = recording.group
+    for name in _RECORDING_GROUPS:
+        if name not in group:
+            issues.append(
+                ValidationIssue(path, f"recording requires the {name!r} group")
+            )
+        elif not isinstance(group[name], ReadOnlyGroup):
+            issues.append(ValidationIssue(path, f"{name!r} must be a group"))
+    global_metadata = recording.global_metadata
+    issues.extend(
+        ValidationIssue(path, f"global metadata requires {field!r}")
+        for field in _RECORDING_FIELDS
+        if field not in global_metadata
+    )
+    integrity_issue = _integrity_type_issue(path, group.attrs)
+    if integrity_issue is not None:
+        issues.append(integrity_issue)
+    if isinstance(group.get("indexes"), ReadOnlyGroup):
+        for index_name, member in sorted(
+            recording.indexes.members(max_depth=None)
+        ):
+            if not isinstance(member, ReadOnlyArray):
+                continue
+            unit = member.attrs.get("unit")
+            if unit is not None and not isinstance(unit, str):
+                issues.append(
+                    ValidationIssue(
+                        f"{path}/indexes/{index_name}",
+                        "index 'unit' attribute must be a string",
+                    )
+                )
+    schema_issue = _sigmf_schema_issue(path, recording)
+    if schema_issue is not None:
+        issues.append(schema_issue)
+    return issues
+
+
+def _json_path(parts: Iterable[str | int]) -> str:
+    """Format a JSON location in the bracket notation of JSONPath.
+
+    jsonschema formats `json_path` differently across releases, so issue
+    messages build the path themselves.
+
+    Args:
+        parts: Object keys and array positions from the document root.
+
+    Returns:
+        Path such as `$.global['core:sample_rate']` or `$.captures[0]`.
+    """
+    path = "$"
+    for part in parts:
+        if isinstance(part, int):
+            path += f"[{part}]"
+        elif part.isidentifier():
+            path += f".{part}"
+        else:
+            path += "[" + repr(part) + "]"
+    return path
+
+
+def _sigmf_schema_issue(
+    path: str, recording: SigMFRecording
+) -> ValidationIssue | None:
+    """Check shared recording metadata against the SigMF core schema.
+
+    Per-item metadata is not checked, because that requires reading every item.
+
+    Args:
+        path: Logical recording path.
+        recording: Opened recording.
+
+    Returns:
+        Issue for the first schema violation, or None.
+    """
+    global_metadata = deepcopy(recording.global_metadata)
+    # SigMF-Zarr does not require `core:datatype` until export. A placeholder
+    # satisfies the schema requirement, so only the fields that are present are
+    # checked.
+    global_metadata.setdefault("core:datatype", "rf32_le")
+    with warnings.catch_warnings():
+        # sigmf warns about undeclared namespaces, which SigMF-Zarr permits.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        captures: list[JSONValue] = [*recording.captures]
+        annotations: list[JSONValue] = [*recording.annotations]
+        try:
+            validate_sigmf_schema(
+                {
+                    "global": global_metadata,
+                    "captures": captures,
+                    "annotations": annotations,
+                }
+            )
+        except ValueError as exc:
+            cause = exc.__cause__
+            detail = (
+                f"{_json_path(cause.absolute_path)}: {cause.message}"
+                if isinstance(cause, jsonschema.ValidationError)
+                else str(exc)
+            )
+            return ValidationIssue(
+                path, f"metadata does not satisfy the SigMF schema: {detail}"
+            )
+    return None
+
+
 _EMPTY_NAMES: tuple[str, ...] = ()
 """Child names used after a listing failure."""
 
@@ -666,6 +806,42 @@ def _reported[T](
         return default
 
 
+def _recording_issues(
+    store: SigMFZarrStore,
+    recording_name: str,
+) -> tuple[list[ValidationIssue], int]:
+    """Validate one recording and its indexes.
+
+    Args:
+        store: Store containing the recording.
+        recording_name: Recording name to validate.
+
+
+    Returns:
+        Validation issues and number of indexes checked.
+    """
+    path = f"recordings/{recording_name}"
+    issues: list[ValidationIssue] = []
+    indexes_checked = 0
+    # Treat each resource as an independent validation boundary so one broken
+    # recording does not prevent a complete store report.
+    try:
+        recording = store.recordings.open(recording_name)
+        issues.extend(_attribute_issues(path, recording.group))
+        issues.extend(_recording_layout_issues(path, recording))
+        if isinstance(recording.group.get("indexes"), ReadOnlyGroup):
+            for index_name, member in sorted(
+                recording.indexes.members(max_depth=None)
+            ):
+                if not isinstance(member, ReadOnlyArray):
+                    continue
+                indexes_checked += 1
+                recording.index(index_name)
+    except _READ_ERRORS as exc:
+        issues.append(ValidationIssue(path, _issue_message(exc)))
+    return issues, indexes_checked
+
+
 def _store_index_issues(
     store: SigMFZarrStore,
 ) -> tuple[list[ValidationIssue], int]:
@@ -699,6 +875,33 @@ def _store_index_issues(
                 ValidationIssue(f"indexes/{index_name}", _issue_message(exc))
             )
     return issues, len(index_names)
+
+
+def validate_sigmf_schema(metadata: JSONObject) -> None:
+    """Check standard SigMF metadata against the SigMF core schema.
+
+    Validation applies this check. It uses the schema that sigmf-python selects
+    and also requires captures and annotations to be ordered by
+    `core:sample_start`. A declared `core:version` is checked as written.
+
+    Args:
+        metadata: SigMF metadata document with a `global` object. It is not
+            modified.
+
+    Raises:
+        ValueError: If the metadata violates the SigMF schema.
+    """
+    checker = SigMFFile(metadata=deepcopy(dict(metadata)))
+    global_info = metadata.get("global")
+    # sigmf-python replaces core:version with its own version.
+    if isinstance(global_info, dict) and "core:version" in global_info:
+        checker.set_global_field("core:version", global_info["core:version"])
+    try:
+        checker.validate()
+    except ValidationError as exc:
+        raise ValueError(
+            f"Metadata does not satisfy the SigMF schema: {exc.message}"
+        ) from exc
 
 
 def validate_store(
@@ -806,6 +1009,14 @@ def validate_store(
         for name in _child_array_names(group)
     )
     indexes_checked = 0
+
+    for recording_name in recording_names:
+        recording_issues, recording_indexes = _recording_issues(
+            store,
+            recording_name,
+        )
+        issues.extend(recording_issues)
+        indexes_checked += recording_indexes
 
     try:
         json_value(store.metadata(), name="attributes")
