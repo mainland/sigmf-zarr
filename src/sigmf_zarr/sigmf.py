@@ -388,6 +388,152 @@ def _sigmf_num_channels(global_metadata: JSONObject) -> int:
     return num_channels
 
 
+def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
+    """Return SigMF global metadata prepared for standard export.
+
+    Args:
+        recording: Recording being exported.
+
+    Returns:
+        Stripped global metadata with `core:num_channels` validated against the
+        declared channel axis and filled for multi-channel recordings.
+
+    Raises:
+        ValueError: If `core:num_channels` is not a positive integer or does
+            not match the derived channel count.
+    """
+    metadata = strip_zarr_metadata(recording.global_metadata)
+    channel_count = recording.num_channels
+    field = "core:num_channels"
+    declared_value = metadata.get(field)
+
+    if declared_value is None:
+        if channel_count > 1:
+            metadata[field] = channel_count
+        return metadata
+
+    declared_count = _metadata_integer(
+        declared_value,
+        field=field,
+        label="global metadata",
+    )
+    if declared_count <= 0:
+        raise ValueError(f"global metadata field {field!r} must be positive")
+    if declared_count != channel_count:
+        raise ValueError(
+            f"global metadata field {field!r} is {declared_count}, but "
+            f"the recording channel axis has length {channel_count}"
+        )
+    return metadata
+
+
+def _validate_sample_span(
+    entry: JSONObject,
+    *,
+    sample_count: int,
+    label: str,
+    sample_offset: int = 0,
+) -> int | None:
+    """Validate one metadata entry against a sample count.
+
+    Args:
+        entry: Capture or annotation metadata entry.
+        sample_count: Number of samples.
+        label: Human-readable metadata entry label.
+        sample_offset: Absolute index of the first sample.
+
+    Returns:
+        End sample for entries with `core:sample_count`, otherwise `None`.
+
+    Raises:
+        ValueError: If the entry has an invalid or out-of-bounds sample span.
+    """
+    sample_start = entry.get("core:sample_start")
+    if sample_start is None:
+        return None
+
+    start = _metadata_integer(
+        sample_start,
+        field="core:sample_start",
+        label=label,
+    )
+    sample_end = sample_offset + sample_count
+    if start < sample_offset or start > sample_end:
+        raise ValueError(
+            f"{label} starts at sample {start}, outside sample range "
+            f"{sample_offset}..{sample_end}"
+        )
+
+    sample_length = entry.get("core:sample_count")
+    if sample_length is None:
+        return None
+
+    length = _metadata_integer(
+        sample_length,
+        field="core:sample_count",
+        label=label,
+    )
+    if length < 0:
+        raise ValueError(f"{label} has negative core:sample_count {length}")
+
+    end = start + length
+    if end > sample_end:
+        raise ValueError(
+            f"{label} ends at sample {end}, beyond sample end {sample_end}"
+        )
+    return end
+
+
+def _validate_export_metadata(recording: SigMFRecording) -> None:
+    """Validate sample-indexed metadata before standard SigMF export.
+
+    Args:
+        recording: Recording to validate.
+
+    Raises:
+        ValueError: If captures or annotations are inconsistent with the
+            exported sample count.
+    """
+    sample_count = recording.sample_count
+    sample_offset = _metadata_integer(
+        recording.global_metadata.get("core:offset", 0),
+        field="core:offset",
+        label="global metadata",
+    )
+    if sample_offset < 0:
+        raise ValueError("core:offset must be nonnegative")
+    sample_end = sample_offset + sample_count
+    captures = recording.captures
+    last_capture_end: int | None = None
+
+    for index, capture in enumerate(captures):
+        end = _validate_sample_span(
+            capture,
+            sample_count=sample_count,
+            label=f"capture {index}",
+            sample_offset=sample_offset,
+        )
+        if index == len(captures) - 1:
+            last_capture_end = end
+
+    for index, annotation in enumerate(recording.annotations):
+        _validate_sample_span(
+            annotation,
+            sample_count=sample_count,
+            label=f"annotation {index}",
+            sample_offset=sample_offset,
+        )
+
+    if last_capture_end is not None and last_capture_end != sample_end:
+        raise ValueError(
+            "Capture metadata describes "
+            f"{last_capture_end - sample_offset} samples, "
+            "but the recording contains "
+            f"{sample_count} samples. Update captures before export or pass "
+            "force=True to export anyway."
+        )
+
+
 def _sample_chunk_size(
     samples: object,
     *,

@@ -608,6 +608,13 @@ def test_import_sigmf_stores_real_multichannel_samples(
     np.testing.assert_allclose(recording.samples[1], samples[:, 1])
 
 
+def test_sigmf_num_channels_rejects_invalid_metadata() -> None:
+    """Import metadata parsing should reject invalid num_channels."""
+    with pytest.raises(ValueError, match="core:num_channels") as excinfo:
+        sigmf_module._sigmf_num_channels({"core:num_channels": True})
+    assert "must be an integer" in str(excinfo.value)
+
+
 def test_coerce_sigmf_samples_rejects_channel_remainder() -> None:
     """Import sample coercion should require whole channel frames."""
     with pytest.raises(
@@ -644,6 +651,25 @@ def test_calculate_and_verify_sha512_stream_sample_chunks() -> None:
         slice(10, 15),
         slice(15, 16),
     ]
+
+
+def test_prepare_export_global_omits_implicit_single_channel() -> None:
+    """Metadata preparation should not add implicit single-channel metadata."""
+    global_metadata: JSONObject = {
+        "core:datatype": "rf32_le",
+        "core:version": "1.2.0",
+    }
+    recording = FakeRecording(
+        name="rec",
+        global_metadata=global_metadata,
+        samples=TEST_FLOAT32_DATA.copy(),
+    )
+
+    metadata = sigmf_module._prepare_export_global_metadata(
+        as_recording(recording)
+    )
+
+    assert "core:num_channels" not in metadata
 
 
 def test_strip_zarr_metadata_preserves_unrelated_extensions() -> None:
