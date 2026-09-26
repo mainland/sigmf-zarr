@@ -262,6 +262,9 @@ With `--format json`, each `store` command prints one JSON object:
   `indexes`. `sample_count` is the length of the `time` axis, which is the
   item length in a batched recording. `item_count` is the number of batch
   items, or `1` for an unbatched recording.
+- `store STORE recording NAME validate-rfml` prints `valid`, `profile`,
+  `version`, `indexes_checked`, `unvalidated_fields`,
+  `source_truth_verified`, and `issues`.
 - `store STORE recording NAME export` prints `recording` and `output`. With
   `--dry-run`, it prints the `SigMFExportPlan.as_dict()` report in both
   output formats.
@@ -275,8 +278,8 @@ Every command exits with one of these statuses:
 
 - `0`: The command succeeded.
 - `1`: A check failed. Validation or integrity verification found issues,
-  or an export dry run found rejections or omissions that `--allow-lossy`
-  does not permit.
+  RFML profile validation found violations, or an export dry run found
+  rejections or omissions that `--allow-lossy` does not permit.
 - `2`: A usage or input error occurred. Examples are an invalid option, a
   missing or unreadable store, a missing recording, a failed remote read, and
   an invalid import source. The command prints the usage line of the selected
@@ -578,6 +581,12 @@ raw_ids = recording.index("mod_class_id")[[2, 0, 2]]
 labels = recording.decode_index("mod_class_id", selection=[2, 0, 2])
 print(raw_ids, labels)
 ```
+
+New RadioML imports declare the RFML profile and use
+`field="rfml-dataset:modulation"`. Earlier imports and the source-specific
+example above use `radioml:mod_class`. Panoradio imports use
+`rfml-dataset:class` instead of the earlier `panoradio:mode`. Discovery matches
+these names exactly. Explicit index names remain unchanged.
 
 `find_indexes()` returns sorted names, including nested names, without reading
 array values. It includes invalid indexes so they remain discoverable. Opening

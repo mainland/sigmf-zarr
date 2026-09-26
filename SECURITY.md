@@ -56,14 +56,14 @@ any of these rules raises `ValueError`. Pickle files are therefore subject to
 the same guidance as the other untrusted inputs below.
 
 SigMF archives, HDF5 files, ZIP files, `.tim` files, JSON metadata, and Zarr
-stores should be treated as untrusted data. Run imports with operating system
-permissions appropriate for the output location and apply external resource
-limits when processing unknown or unusually large datasets.
+stores should be treated as untrusted data. Run imports with operating
+system permissions appropriate for the output location and apply external
+resource limits when processing unknown or unusually large datasets.
 
 The RadioML 2018 importer reads only the named HDF5 file and rejects external
-raw storage, virtual datasets, and external links. The RadioML 2018 and CSPB
-importers reject an item larger than 64 MiB before reading it and read batches
-of at most 64 MiB of samples.
+raw storage, virtual datasets, and external links. The RadioML 2018, CSPB, and
+Panoradio importers reject an item larger than 64 MiB before reading it and
+read batches of at most 64 MiB of samples.
 
 RadioML 2018 HDF5 inputs may use only the gzip, shuffle, and fletcher32
 filters. The importer rejects any other filter before reading data, and
@@ -86,8 +86,8 @@ or not a regular file.
 
 With `overwrite_store`, an importer replaces only an absent target, an empty
 directory, or a SigMF-Zarr store, and refuses a local target that equals or
-contains an input file. A RadioML 2016 import receives a loaded mapping, so
-only the first rule protects its pickle file.
+contains an input file. A RadioML 2016 or RML22 import receives a loaded
+mapping, so only the first rule protects its pickle file.
 
 Untrusted stores must not be opened for writing. Zarr follows symbolic links
 inside a local store, so a write could modify or delete files outside the
@@ -129,10 +129,11 @@ backend supports them.
 
 Some imports hold or extract a whole input before writing it:
 
-- The CSPB importer decompresses each `.tim` ZIP member in memory. It accepts
-  only stored and deflate members. It requires the member's declared size to
-  equal the size that its `.tim` header declares, and inflates a member at most
-  one byte past that size.
+- The CSPB importer decompresses each `.tim` ZIP member in memory. It
+  accepts only stored and deflate members that are not encrypted. It first
+  requires the member's declared size to equal the size its `.tim` header
+  declares, and rejects a header that declares more than 64 MiB of samples.
+  It inflates a member at most one byte past that size.
 - SigMF archive import extracts the complete archive into the system temporary
   directory, which must have space for the extracted files. Import accepts
   only an uncompressed tar file and rejects sparse members, so the extracted
