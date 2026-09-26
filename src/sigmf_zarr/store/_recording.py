@@ -7,6 +7,7 @@ import math
 import warnings
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -47,6 +48,10 @@ from sigmf_zarr._dtype import (
     logical_sample_dtype,
 )
 from sigmf_zarr.export_plan import validate_sigmf_schema
+from sigmf_zarr.indexes import (
+    _read_index_selection,
+    validate_categorical_values,
+)
 from sigmf_zarr.integrity import (
     INTEGRITY_ALGORITHM,
     INTEGRITY_ATTR,
@@ -1956,6 +1961,12 @@ class SigMFRecording:
                 f"Index {index_name!r} must be one-dimensional, got "
                 f"shape {index.shape}"
             )
+        for key in ("field", "kind"):
+            value = index.attrs.get(key)
+            if not isinstance(value, str) or not value:
+                return (
+                    f"Index {index_name!r} requires a nonempty string {key!r}"
+                )
         axis = index.attrs.get("axis")
         if not isinstance(axis, str) or axis not in self.runtime_axes:
             return f"Index {index_name!r} has invalid axis {axis!r}"
@@ -3787,3 +3798,44 @@ class SigMFRecording:
                 and (axis is None or member.attrs.get("axis") == axis)
             )
         )
+
+    def decode_index(
+        self,
+        index_name: str,
+        *,
+        selection: int | slice | Sequence[int],
+    ) -> npt.NDArray[np.object_]:
+        """Decode selected category IDs through an index's labels table.
+
+        Ordinary index access continues to return raw values. JSON metadata is
+        neither read nor modified by this explicit decoding operation.
+
+        This operation raises `KeyError` if the index does not exist.
+
+        This operation raises `ValueError` if index data or labels are invalid,
+        or a slice step is zero.
+
+        This operation raises `TypeError` if selection positions are not
+        integers or are Boolean.
+
+        This operation raises `IndexError` if a selected position is outside
+        the index.
+
+        Args:
+            index_name: Index name relative to `indexes/`.
+            selection: Integer position, slice, or integer positions to read.
+
+        Returns:
+            One-dimensional object array of JSON lookup values. Order and
+            duplicates are preserved, and mutable values are independent. An
+            integer selection returns an array of length one.
+        """
+        array = self.index(index_name)
+        values = _read_index_selection(array, selection)
+        labels = validate_categorical_values(
+            values, labels=array.attrs.get("labels")
+        )
+        result = np.empty(len(values), dtype=object)
+        for position, category in enumerate(values):
+            result[position] = deepcopy(labels[int(category)])
+        return result

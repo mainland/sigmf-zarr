@@ -106,6 +106,82 @@ def test_discovery_reads_only_descriptors(
 
 
 @pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        (1, ["QPSK"]),
+        (-1, ["BPSK"]),
+        ([2, 1, 2, 0], ["BPSK", "QPSK", "BPSK", "BPSK"]),
+        ((-1, 1), ["BPSK", "QPSK"]),
+        ([], []),
+        (slice(None, None, -1), ["BPSK", "QPSK", "BPSK"]),
+        (slice(0, 3, 2), ["BPSK", "BPSK"]),
+        (slice(2, 1), []),
+    ],
+)
+def test_decode_selection(
+    recording: SigMFRecording, selection: Any, expected: list[str]
+) -> None:
+    """Decode bounded selections while preserving order and shape.
+
+    Args:
+        recording: Example recording.
+        selection: Requested positions.
+        expected: Corresponding labels.
+    """
+    result = recording.decode_index("class_id", selection=selection)
+    assert result.ndim == 1
+    assert result.tolist() == expected
+    assert recording.index("class_id").dtype == np.dtype("int16")
+
+
+@pytest.mark.parametrize("selection", [3, -4, [0, 2**100]])
+def test_decode_rejects_out_of_range_positions(
+    recording: SigMFRecording, selection: Any
+) -> None:
+    """Reject invalid positions before narrowing their integer dtype.
+
+    Args:
+        recording: Example recording.
+        selection: Invalid position selection.
+    """
+    with pytest.raises(IndexError):
+        recording.decode_index("class_id", selection=selection)
+
+
+@pytest.mark.parametrize("selection", [True, [0, True], [1.0], "1"])
+def test_decode_rejects_noninteger_positions(
+    recording: SigMFRecording, selection: Any
+) -> None:
+    """Do not interpret Boolean masks or floats as positional selections.
+
+    Args:
+        recording: Example recording.
+        selection: Invalid selection type.
+    """
+    with pytest.raises(TypeError):
+        recording.decode_index("class_id", selection=selection)
+
+
+def test_decoding_checks_selected_values_only(
+    recording: SigMFRecording,
+) -> None:
+    """An invalid category outside the selection does not trigger a full scan.
+
+    Args:
+        recording: Example recording.
+    """
+    with recording.mutate_index("class_id") as index:
+        index[1] = 99
+    assert recording.decode_index("class_id", selection=[2, 0]).tolist() == [
+        "BPSK",
+        "BPSK",
+    ]
+    with pytest.raises(ValueError, match="outside"):
+        recording.decode_index("class_id", selection=1)
+    assert recording.index("class_id")[1] == 99
+
+
+@pytest.mark.parametrize(
     ("values", "labels"),
     [
         ([True], ["a"]),
