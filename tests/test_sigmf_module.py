@@ -6,6 +6,9 @@ import numpy as np
 import pytest
 
 import sigmf_zarr.sigmf as sigmf_module
+from sigmf_zarr.json import (
+    JSONObject,
+)
 
 
 def test_coerce_sigmf_samples_rejects_channel_remainder() -> None:
@@ -17,6 +20,44 @@ def test_coerce_sigmf_samples_rejects_channel_remainder() -> None:
             np.arange(15, dtype=np.float32),
             num_channels=2,
         )
+
+
+def test_strip_zarr_metadata_preserves_unrelated_extensions() -> None:
+    """Stripping should remove only SigMF-Zarr export-internal metadata."""
+    global_metadata: JSONObject = {
+        "core:datatype": "rf32_le",
+        "core:extensions": [
+            {
+                "name": "sigmf-zarr",
+                "version": "0.1.0",
+                "optional": False,
+            },
+            {
+                "name": "other-extension",
+                "version": "1.0.0",
+                "optional": False,
+            },
+        ],
+        "sigmf-zarr:dtype": "<f4",
+        "sigmf-zarr:sample-shape": [16],
+        "sigmf-zarr:sample-axes": ["time"],
+        "other-extension:field": "kept",
+    }
+
+    stripped = sigmf_module.strip_zarr_metadata(global_metadata)
+
+    assert stripped == {
+        "core:datatype": "rf32_le",
+        "core:extensions": [
+            {
+                "name": "other-extension",
+                "version": "1.0.0",
+                "optional": False,
+            }
+        ],
+        "other-extension:field": "kept",
+    }
+    assert "sigmf-zarr:dtype" in global_metadata
 
 
 def test_sigmf_dtype_to_zarr_for_real_samples() -> None:
