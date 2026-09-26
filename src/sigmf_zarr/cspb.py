@@ -30,7 +30,7 @@ from sigmf_zarr.provenance import (
     file_manifest_identity,
     import_metadata,
 )
-from sigmf_zarr.sample_storage import _resolve_import_layout
+from sigmf_zarr.sample_storage import resolve_import_sample_storage
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
 from sigmf_zarr.store._transaction import recording_import_transaction
 from sigmf_zarr.tim import TimSamples, _tim_file_size, decode_tim
@@ -1429,6 +1429,7 @@ def import_cspb_dataset(
     global_metadata: JSONObject | None = None,
     sample_chunks: tuple[int, ...] | None = None,
     sample_shards: ShardsLike | None = None,
+    automatic_sharding: bool = True,
     sample_compressor: CompressorLike = "auto",
     zarr_format: ZarrFormat | None = None,
 ) -> SigMFZarrStore:
@@ -1460,6 +1461,8 @@ def import_cspb_dataset(
         global_metadata: Optional SigMF global metadata to merge.
         sample_chunks: Optional sample-array chunk shape.
         sample_shards: Optional sample-array shard shape.
+        automatic_sharding: Whether to derive format-3 shards when explicit
+            shards are not supplied.
         sample_compressor: Optional sample-array compressor.
         zarr_format: Optional physical Zarr format requirement. Existing stores
             are auto-detected when omitted. New stores default to Zarr format
@@ -1478,12 +1481,6 @@ def import_cspb_dataset(
     """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
-    if zarr_format == 2 and sample_shards is not None:
-        raise ValueError(
-            "Sample sharding requires Zarr format 3. Omit sample_shards or "
-            "create a Zarr format 3 store"
-        )
-
     source = Path(source_path)
     entries, inputs = _discover_tim_entries(source)
     truth, truth_formats = _merge_truth_files(truth_paths)
@@ -1533,28 +1530,25 @@ def import_cspb_dataset(
             },
         )
 
-        requested_chunks = sample_chunks
-        if requested_chunks is None:
-            requested_chunks = SigMFZarrStore.default_sample_chunks(
-                np.float32,
-                sample_spec.sample_shape,
-                1 if sample_shards is not None else len(entries),
-                batched=True,
-                target_chunk_bytes=4 * 1024 * 1024,
+        store, (resolved_sample_chunks, resolved_sample_shards) = (
+            open_import_store(
+                store_path,
+                overwrite_store=overwrite_store,
+                zarr_format=zarr_format,
+                sources=(*inputs, *truth_paths),
+                resolve_storage=lambda target_format: (
+                    resolve_import_sample_storage(
+                        np.float32,
+                        sample_spec.sample_shape,
+                        len(entries),
+                        batched=True,
+                        zarr_format=target_format,
+                        sample_chunks=sample_chunks,
+                        sample_shards=sample_shards,
+                        automatic_sharding=automatic_sharding,
+                    )
+                ),
             )
-        store, (resolved_chunks, resolved_shards) = open_import_store(
-            store_path,
-            overwrite_store=overwrite_store,
-            zarr_format=zarr_format,
-            sources=(*inputs, *truth_paths),
-            resolve_storage=lambda fmt: _resolve_import_layout(
-                np.float32,
-                sample_spec.sample_shape,
-                sample_spec.sample_axes,
-                requested_chunks,
-                sample_shards,
-                fmt,
-            ),
         )
         if recording_name in store.recordings and not overwrite_recording:
             raise ValueError(
@@ -1573,8 +1567,8 @@ def import_cspb_dataset(
             sample_shape=sample_spec.sample_shape,
             sample_axes=sample_spec.sample_axes,
             global_metadata=metadata,
-            sample_chunks=resolved_chunks,
-            sample_shards=resolved_shards,
+            sample_chunks=resolved_sample_chunks,
+            sample_shards=resolved_sample_shards,
             sample_compressor=sample_compressor,
             overwrite=overwrite_recording,
         )

@@ -101,9 +101,13 @@ sigmf-zarr import sigmf input.sigmf-meta store.zarr --zarr-format 2
 ```
 
 Supplying `--zarr-format` for an existing store verifies that the store has the
-requested format. The same behavior applies to both RadioML import commands.
-Zarr format 2 does not support sample sharding, so it cannot be combined with
-`--sample-shard-batch`.
+requested format. Zarr format 3 imports automatically place logical chunks in
+physical shards targeting approximately 4 MiB. RadioML and CSPB chunks target
+approximately 256 KiB, while standard SigMF chunks target approximately 1 MiB.
+Pass `--no-sample-sharding` to disable this behavior. Format-2 imports use
+logical chunks targeting approximately 4 MiB because format 2 does not support
+sharding. The RadioML and CSPB commands also accept `--sample-shard-batch` to
+override the automatic item count for each format-3 shard.
 
 Import a RadioML 2016 pickle mapping:
 
@@ -866,3 +870,21 @@ started.
 already have replaced sample values. It therefore leaves the sample hashes and
 `core:sha512` absent. `mutate_samples()` restores the original sample array
 shape if the caller resizes it, then raises `ValueError`.
+
+If nothing existed at a local target path before a failed import, the importer
+removes the directory that it created there. It records the device and inode
+numbers of that directory when it creates it, and removes the directory only
+while the path still names the same directory. Import never removes a store or
+directory that existed before the import or that another process created.
+
+An explicit `overwrite_store=True` replaces an existing SigMF-Zarr store at the
+destination and does not preserve its previous contents. The destination must
+be absent, an empty directory, or a directory whose root group is a SigMF-Zarr
+store. Any other directory, a regular file, and a symbolic link are errors. A
+local destination that equals or contains an input file is also an error,
+because replacement would delete the input. Importers validate sample chunk and
+shard options before they replace a store, so an invalid option leaves the
+store unchanged. A chunk or shard extent must be a positive integer, and a
+chunk or shard shape must have one extent per sample-array dimension. Import
+rollback and export replacement handle operation failures. They do not provide
+a transaction across process termination, power loss, or concurrent access.
