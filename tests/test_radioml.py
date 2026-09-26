@@ -2,13 +2,107 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
 import pytest
 
-from sigmf_zarr.sample_storage import _validate_storage_shape
+import sigmf_zarr.radioml2016 as radioml2016
 
 
-def test_explicit_chunk_shape_has_positive_dimensions() -> None:
-    """Require a positive extent for each chunk dimension."""
-    assert _validate_storage_shape("chunks", [2, 4], 2) == (2, 4)
-    with pytest.raises(ValueError, match="positive"):
-        _validate_storage_shape("chunks", [0, 4], 2)
+def test_flatten_radioml_dataset_returns_aligned_arrays() -> None:
+    """Flattening should preserve sorted key order and aligned labels."""
+    dataset = {
+        ("BPSK", 0): np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32),
+        ("AM-DSB", 10): np.array(
+            [
+                [[5.0, 6.0], [7.0, 8.0]],
+                [[9.0, 10.0], [11.0, 12.0]],
+            ],
+            dtype=np.float32,
+        ),
+    }
+
+    iq, mod_class_id, snr_db, mod_classes = (
+        radioml2016.flatten_radioml2016_dataset(dataset)
+    )
+
+    assert iq.shape == (3, 2, 2)
+    np.testing.assert_array_equal(
+        mod_class_id,
+        np.array([0, 0, 1], dtype=np.int16),
+    )
+    assert mod_classes == ["AM-DSB", "BPSK"]
+    np.testing.assert_array_equal(
+        snr_db,
+        np.array([10, 10, 0], dtype=np.int16),
+    )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.empty((1, 2, 4), dtype=object),
+        np.ones((1, 2, 4), dtype=np.complex64),
+        np.zeros((1, 2, 4), dtype=[("i", "f4")]),
+    ],
+)
+def test_radioml2016_mapping_requires_real_numeric_arrays(
+    values: npt.NDArray[Any],
+) -> None:
+    """Object, complex, and structured arrays must be rejected.
+
+    Args:
+        values: Array with an unsupported dtype.
+    """
+    with pytest.raises(TypeError, match="real numeric"):
+        radioml2016.as_radioml2016_dict({("BPSK", 0): values})
+
+
+class _CraftedDTypeArray(np.ndarray[Any, Any]):
+    """Array that reports a substitute dtype, as an unpickled dtype could."""
+
+    crafted: SimpleNamespace
+    """Dtype state supplied by the test."""
+
+    @property
+    def dtype(self) -> Any:
+        """Return the substitute dtype.
+
+        Returns:
+            Object with dtype attributes.
+        """
+        return self.crafted
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"subdtype": (np.dtype("O"), (1,))},
+        {"hasobject": True},
+        {"flags": 1},
+    ],
+)
+def test_radioml2016_mapping_rejects_hidden_object_dtypes(
+    attributes: dict[str, object],
+) -> None:
+    """A numeric kind must not hide subarrays, objects, or flags.
+
+    Args:
+        attributes: Dtype attributes that differ from plain `float32`.
+    """
+    values = np.zeros((1, 2, 4), dtype=np.float32).view(_CraftedDTypeArray)
+    plain = {
+        "kind": "f",
+        "fields": None,
+        "subdtype": None,
+        "hasobject": False,
+        "flags": 0,
+    }
+    values.crafted = SimpleNamespace(**(plain | attributes))
+    with pytest.raises(TypeError, match="real numeric"):
+        radioml2016.as_radioml2016_dict({("BPSK", 0): values})
+    values.crafted = SimpleNamespace(**plain)
+    assert radioml2016.as_radioml2016_dict({("BPSK", 0): values})
