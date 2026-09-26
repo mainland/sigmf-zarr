@@ -831,10 +831,13 @@ Import rejects metadata-only inputs, datasets with nonzero `core:header_bytes`
 or `core:trailing_bytes`, and extension-defined top-level objects. Import also
 rejects `sigmf-zarr:*` fields in global metadata and a `sigmf-zarr` extension
 declaration that differs from the one that SigMF-Zarr writes, because the store
-derives these fields from its sample array. These checks run before destination
-creation. Export rejects header/footer metadata because it writes sample-only
-datasets. These limits mean conversion supports a subset of SigMF rather than
-every valid SigMF representation.
+derives these fields from its sample array. Archive import also rejects
+auxiliary files, multiple collections, top-level `.sigmf-collection` objects
+other than `collection`, extra fields in `core:streams` entries, and stream
+names with path components. These checks run before destination creation.
+Export rejects header/footer metadata because it writes sample-only datasets.
+These limits mean conversion supports a subset of SigMF rather than every valid
+SigMF representation.
 
 Sample starts use absolute indices. For a recording with `core:offset` equal to
 1000 and four samples, export validates metadata against the interval from 1000
@@ -943,6 +946,12 @@ directory that it created there. It records the device and inode numbers of
 that directory when it creates it, and removes the directory only while the
 path still names the same directory. Import never removes a store or directory
 that existed before the import or that another process created.
+
+Archive import retains backups until every recording, collection, and hash
+update succeeds. Import moves each replaced recording or collection to a backup
+directory beside the store, on the same filesystem, rather than copying it.
+Archive import first extracts the complete archive into the system temporary
+directory, which must have space for the extracted files.
 
 An explicit `overwrite_store=True` replaces an existing SigMF-Zarr store at the
 destination and does not preserve its previous contents. The destination must

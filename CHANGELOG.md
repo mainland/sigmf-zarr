@@ -176,6 +176,8 @@ complete.
 - Require explicit permission, and warn, before omitting native indexes,
   extension arrays, or channel metadata during standard export.
 - Check exported metadata against the SigMF schema before writing output.
+- Move replaced recordings and collections to a backup during archive import
+  instead of copying them.
 - Reject export targets that are empty or end in `.` or `..`.
 - Reject a complex dtype on an `iq` axis in export.
 - Reject export targets that end in `/` or `/.`. Roll back export

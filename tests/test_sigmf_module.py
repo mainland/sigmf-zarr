@@ -28,7 +28,12 @@ from sigmf_zarr.json import (
     json_value,
 )
 from sigmf_zarr.sigmf import coerce_samples_for_sigmf
-from sigmf_zarr.store import SigMFRecording, SigMFZarrStore, ZarrFormat
+from sigmf_zarr.store import (
+    SigMFCollection,
+    SigMFRecording,
+    SigMFZarrStore,
+    ZarrFormat,
+)
 from tests.testdata import (
     TEST_FLOAT32_DATA,
     TEST_METADATA,
@@ -1548,8 +1553,10 @@ def test_import_sigmf_archive_normalizes_collection_stream_names(
     """
     archive_root = tmp_path / "bundle"
     archive_root.mkdir()
-    (archive_root / "rec-a.sigmf-meta").write_text("{}", encoding="utf-8")
-    (archive_root / "rec-b.sigmf-meta").write_text("{}", encoding="utf-8")
+    for name in ("rec-a", "rec-b"):
+        (archive_root / f"{name}.sigmf-meta").write_text(
+            json.dumps(metadata_without_hash()), encoding="utf-8"
+        )
 
     collection = StandardSigMFCollection(
         metafiles=["rec-a.sigmf-meta", "rec-b.sigmf-meta"],
@@ -2238,6 +2245,160 @@ def test_export_retains_backup_when_rollback_fails(
     assert (
         backups[0] / ".previous.sigmf-data"
     ).read_bytes() == b"original data"
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("failure_phase", ["recording", "collection"])
+def test_archive_failure_restores_replaced_recordings_and_collection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zarr_format: ZarrFormat,
+    failure_phase: str,
+) -> None:
+    """A late archive failure must restore originals and remove new resources.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+        zarr_format: Physical storage format.
+        failure_phase: Resource finalization at which to inject failure.
+    """
+    original_path = tmp_path / "original.zarr"
+    original = SigMFZarrStore.create(original_path, zarr_format=zarr_format)
+    recording = original.recordings.create(
+        "a",
+        sample_dtype=np.float32,
+        sample_shape=(3,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    recording.set_samples(np.array([1, 2, 3], dtype=np.float32))
+    original.collections.create(
+        "paired",
+        recording_ids=("a",),
+        metadata={"description": "original collection"},
+    )
+    original.update_integrity()
+    original_metadata = recording.global_metadata
+    incoming = SigMFZarrStore.create(
+        tmp_path / "incoming.zarr", zarr_format=zarr_format
+    )
+    for name in ("a", "b"):
+        imported = incoming.recordings.create(
+            name,
+            sample_dtype=np.float32,
+            sample_shape=(3,),
+            sample_axes=("time",),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        imported.set_samples(np.array([7, 8, 9], dtype=np.float32))
+    incoming.collections.create("paired", recording_ids=("b", "a"))
+    archive = sigmf_module.export_sigmf_archive(
+        incoming, tmp_path / "incoming.sigmf", collection_name="paired"
+    )
+    update_recording = SigMFRecording.update_integrity
+
+    def fail_late_recording(
+        resource: SigMFRecording,
+    ) -> dict[str, Any]:
+        """Reject finalizing the second recording after replacing the first.
+
+        Args:
+            resource: Imported recording.
+
+        Returns:
+            Integrity metadata for other recordings.
+
+        Raises:
+            OSError: For the second imported recording.
+        """
+        if resource.name == "b":
+            raise OSError("injected late archive failure")
+        return update_recording(resource)
+
+    def fail_collection(resource: SigMFCollection) -> None:
+        """Reject collection finalization after all recordings were written.
+
+        Args:
+            resource: Imported collection.
+
+        Raises:
+            OSError: To roll back the entire archive import.
+        """
+        raise OSError("injected late archive failure")
+
+    if failure_phase == "recording":
+        monkeypatch.setattr(
+            SigMFRecording,
+            "update_integrity",
+            fail_late_recording,
+        )
+    else:
+        monkeypatch.setattr(
+            SigMFCollection, "update_integrity", fail_collection
+        )
+    with pytest.raises(OSError, match="injected late archive"):
+        sigmf_module.import_sigmf_archive(
+            original_path, archive, overwrite_recordings=True
+        )
+
+    reopened = SigMFZarrStore.open(original_path)
+    assert reopened.list_recordings() == ("a",)
+    restored = reopened.recordings.open("a")
+    np.testing.assert_array_equal(restored.samples[:], [1, 2, 3])
+    assert restored.global_metadata == original_metadata
+    collection = reopened.collections.open("paired")
+    assert collection.recording_ids == ("a",)
+    assert collection.metadata == {"description": "original collection"}
+    assert reopened.verify_integrity()
+    assert list(tmp_path.glob(".sigmf-zarr-backup-*")) == []
+
+
+def test_archive_replacement_moves_rather_than_copies_recordings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing recordings must not copy their previous sample data.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+    """
+    incoming = SigMFZarrStore.create(tmp_path / "incoming.zarr")
+    imported = incoming.recordings.create(
+        "a",
+        sample_shape=(3,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    imported.set_samples(np.array([7, 8, 9], dtype=np.float32))
+    archive = sigmf_module.export_sigmf_archive(
+        incoming, tmp_path / "incoming.sigmf"
+    )
+    destination = tmp_path / "destination.zarr"
+    sigmf_module.import_sigmf_archive(destination, archive)
+
+    def forbid_copy(*args: Any, **kwargs: Any) -> None:
+        """Reject a full copy of an existing resource.
+
+        Args:
+            *args: Copy arguments.
+            **kwargs: Copy options.
+
+        Raises:
+            AssertionError: Always.
+        """
+        raise AssertionError("existing recording was copied")
+
+    monkeypatch.setattr(
+        "sigmf_zarr.store._transaction.shutil.copytree", forbid_copy
+    )
+    store = sigmf_module.import_sigmf_archive(
+        destination, archive, overwrite_recordings=True
+    )
+
+    np.testing.assert_array_equal(store.recordings["a"].samples[:], [7, 8, 9])
+    assert store.verify_integrity()
+    assert list(tmp_path.glob(".sigmf-zarr-backup-*")) == []
 
 
 @pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
