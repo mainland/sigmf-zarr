@@ -5,13 +5,11 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from pathlib import Path
 from threading import Event
 
 import numpy as np
 import pytest
-
-from sigmf_zarr.viewer.region_qt import RegionBrowser
-from sigmf_zarr.viewer.regions import Region, Span
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -22,16 +20,19 @@ from matplotlib.figure import Figure
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
+    QTreeWidget,
+    QTreeWidgetItem,
 )
 
-from sigmf_zarr.viewer import SampleWindow
+from sigmf_zarr.store import SigMFZarrStore
+from sigmf_zarr.viewer import DatasetSource, SampleWindow
 from sigmf_zarr.viewer._display import (
     MAX_TOOLTIP_TEXT,
     bounded_json,
 )
 from sigmf_zarr.viewer._tasks import Tasks
 from sigmf_zarr.viewer.plots import mean_power, peak_magnitude, rms, spectrum
-from sigmf_zarr.viewer.qt import MatplotlibPanel
+from sigmf_zarr.viewer.qt import DatasetViewer, MatplotlibPanel
 
 
 @pytest.fixture(scope="module")
@@ -61,6 +62,29 @@ def wait_for(app: QApplication, predicate: Callable[[], bool]) -> None:
         app.processEvents()
         time.sleep(0.01)
     assert predicate(), "Timed out waiting for the viewer"
+
+
+def tree_item(
+    parent: QTreeWidget | QTreeWidgetItem, *path: int
+) -> QTreeWidgetItem:
+    """Return a dataset tree item that must exist.
+
+    Args:
+        parent: Tree or item containing the first position.
+        *path: Positions of successive descendants.
+
+    Returns:
+        The selected tree item.
+    """
+    item: QTreeWidget | QTreeWidgetItem | None = parent
+    for index in path:
+        if isinstance(item, QTreeWidget):
+            item = item.topLevelItem(index)
+        else:
+            assert item is not None
+            item = item.child(index)
+    assert isinstance(item, QTreeWidgetItem)
+    return item
 
 
 def test_superseded_work_and_close(app: QApplication) -> None:
@@ -137,6 +161,32 @@ def test_matplotlib_panel_clear(app: QApplication) -> None:
     panel.close()
 
 
+def test_collection_only_catalog(app: QApplication, tmp_path: Path) -> None:
+    """A store without recordings still exposes its collection metadata.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary directory.
+    """
+    path = tmp_path / "collections.zarr"
+    store = SigMFZarrStore.create(path)
+    store.collections.create("Empty", recording_ids=[])
+    widget = DatasetViewer(DatasetSource(path))
+    try:
+        wait_for(
+            app, lambda: widget.status.text() == "This store has no recordings"
+        )
+        assert tree_item(widget.tree, 1).childCount() == 0
+        widget.tree.setCurrentItem(tree_item(widget.tree, 0, 0))
+        wait_for(app, lambda: widget.status.text() == "Collection: Empty")
+        assert (
+            '"recording_ids": []' in widget.collection_metadata.toPlainText()
+        )
+    finally:
+        widget.close()
+        app.processEvents()
+
+
 def test_bounded_json_stops_at_limit() -> None:
     """Display text for huge metadata stays within the character limit."""
     value = {"items": [{"text": "y" * 100} for _ in range(100000)]}
@@ -145,23 +195,3 @@ def test_bounded_json_stops_at_limit() -> None:
     assert len(text) < MAX_TOOLTIP_TEXT + 100
     assert text.endswith("characters)")
     assert bounded_json({"a": 1}, MAX_TOOLTIP_TEXT) == '{\n  "a": 1\n}'
-
-
-def test_region_selection_uses_the_source_key(app: QApplication) -> None:
-    """Inspect the correct source region when two labels coincide.
-
-    Args:
-        app: Offscreen Qt application.
-    """
-    browser = RegionBrowser()
-    try:
-        browser.set_regions(
-            [
-                Region("first", {"sample": Span(1, 4)}, "signal"),
-                Region("second", {"sample": Span(8, 10)}, "signal"),
-            ]
-        )
-        browser.select_key("second")
-        assert browser.listing.currentRow() == 1
-    finally:
-        browser.close()

@@ -15,8 +15,9 @@ from threading import Event
 from typing import cast
 
 import numpy as np
-from PySide6.QtCore import QPoint, Signal
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import (
+    QCloseEvent,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
@@ -27,6 +28,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QToolTip,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -48,8 +51,11 @@ from sigmf_zarr.viewer._display import (
     MAX_TOOLTIP_TEXT,
     bounded_json,
 )
+from sigmf_zarr.viewer._tasks import Progress, Tasks
 from sigmf_zarr.viewer.captures import capture_segments, sample_rate
 from sigmf_zarr.viewer.data import (
+    DatasetCatalog,
+    DatasetSource,
     OverviewWindow,
     SampleWindow,
 )
@@ -863,7 +869,149 @@ class SpectrogramPanel(MatplotlibPanel):
             self.maximum_db.blockSignals(False)
 
 
+class DatasetViewer(QWidget):
+    """Browse collection membership and inspect collection metadata."""
+
+    def __init__(
+        self, source: DatasetSource, parent: QWidget | None = None
+    ) -> None:
+        """Load the store catalog in the background.
+
+        Args:
+            source: Dataset location and read-only access methods.
+            parent: Optional Qt parent.
+        """
+        super().__init__(parent)
+        self.source = source
+        layout = QVBoxLayout(self)
+        self.status = QLabel("Opening dataset...")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabel("Dataset")
+        self.tree.currentItemChanged.connect(self._tree_changed)
+        self.collection_metadata = MetadataText()
+        for widget in (self.status, self.tree, self.collection_metadata):
+            layout.addWidget(widget)
+        self._tasks = Tasks(self, self._error, lambda *_: None)
+        self._tasks.submit(
+            "catalog",
+            lambda stop, report: source.catalog(),
+            self._catalog_ready,
+        )
+
+    def _catalog_ready(self, result: object) -> None:
+        """Populate collection membership and the complete recording branch.
+
+        Args:
+            result: Dataset catalog returned by the worker.
+        """
+        catalog = cast(DatasetCatalog, result)
+        self.tree.clear()
+        collections = QTreeWidgetItem(self.tree, ["Collections"])
+        recordings = QTreeWidgetItem(self.tree, ["Recordings"])
+        existing = set(catalog.recordings)
+        for name, references in catalog.collections.items():
+            node = QTreeWidgetItem(collections, [escape_text(name)])
+            node.setData(0, Qt.ItemDataRole.UserRole, ("collection", name))
+            for recording in references:
+                self._recording_node(node, recording, recording in existing)
+        for name in catalog.recordings:
+            self._recording_node(recordings, name, True)
+        collections.setExpanded(True)
+        recordings.setExpanded(True)
+        first = recordings.child(0)
+        if first is not None:
+            self.tree.setCurrentItem(first)
+        else:
+            self.status.setText("This store has no recordings")
+
+    @staticmethod
+    def _recording_node(
+        parent: QTreeWidgetItem,
+        name: str,
+        exists: bool,
+    ) -> None:
+        """Add a recording reference as a leaf in the dataset tree.
+
+        Args:
+            parent: Collection or recording branch.
+            name: Exact recording name, independent of the displayed path.
+            exists: Whether this collection reference resolves to a recording.
+        """
+        node = QTreeWidgetItem(parent, [escape_text(name)])
+        if not exists:
+            node.setText(0, escape_text(name) + " (missing)")
+            node.setToolTip(0, "Collection references a missing recording")
+            node.setDisabled(True)
+            return
+        node.setData(0, Qt.ItemDataRole.UserRole, ("recording", name))
+
+    def _tree_changed(self) -> None:
+        """Open the selected collection or recording, keeping its identity."""
+        node = self.tree.currentItem()
+        if node is None or node.isDisabled():
+            return
+        target = node.data(0, Qt.ItemDataRole.UserRole)
+        self._tasks.cancel("collection")
+        self.collection_metadata.clear()
+        self.status.setText(node.text(0))
+        if target is None:
+            return
+        kind, name = target
+        source = self.source
+        # Format metadata text in the worker. It can be large.
+        if kind == "collection":
+
+            def collection(stop: Event, report: Progress) -> str:
+                """Read collection metadata and format it for display.
+
+                Args:
+                    stop: Cooperative cancellation flag.
+                    report: Progress callback supplied by the worker runner.
+
+                Returns:
+                    Bounded JSON text.
+                """
+                return bounded_json(
+                    source.collection_metadata(name), MAX_METADATA_TEXT
+                )
+
+            self._tasks.submit(
+                "collection",
+                collection,
+                lambda result: self._collection_ready(name, result),
+            )
+
+    def _collection_ready(self, name: str, result: object) -> None:
+        """Show collection metadata without opening its referenced recordings.
+
+        Args:
+            name: Selected collection name.
+            result: Formatted collection metadata and recording references.
+        """
+        self.collection_metadata.set_text(cast(str, result))
+        self.status.setText(f"Collection: {escape_text(name)}")
+
+    def _error(self, message: str) -> None:
+        """Display an operation error without terminating the browser.
+
+        Args:
+            message: Error description.
+        """
+        self.status.setText("Error: " + escape_text(message))
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Cancel background operations when the viewer closes.
+
+        Args:
+            event: Qt close event.
+        """
+        self._tasks.close()
+        super().closeEvent(event)
+
+
 __all__ = [
+    "DatasetViewer",
     "Draw",
     "MatplotlibPanel",
     "MetadataText",
