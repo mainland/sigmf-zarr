@@ -366,6 +366,10 @@ def test_reserved_signal_fields_rejected_by_validation(
     recording._raw_group.attrs[section] = [value]
     report = validate_store(path, verify_integrity=False)
     assert any("reserved" in issue.message for issue in report.issues)
+    from sigmf_zarr.sigmf import export_sigmf
+
+    with pytest.raises(ValueError, match="reserved"):
+        export_sigmf(store, "rec", tmp_path / "export.sigmf-meta", force=True)
 
 
 @pytest.mark.parametrize("section", ["captures", "annotations"])
@@ -386,6 +390,41 @@ def test_reserved_per_item_signal_fields_rejected(
     value: JSONObject = {"core:sample_start": 0, "sigmf-zarr:unknown": "bad"}
     with pytest.raises(ValueError, match="reserved"):
         recording.set_item_metadata_entry(0, {section: [value]})
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_item_export_rejects_hidden_reserved_shared_capture(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Check raw shared captures before item export removes duplicate starts.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical storage format.
+    """
+    path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(path, zarr_format=zarr_format)
+    recording = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    recording.append_samples(np.zeros((1, 2), dtype=np.float32))
+    recording._raw_group.attrs["captures"] = [
+        {"core:sample_start": 0, "sigmf-zarr:forbidden": "bad"},
+        {"core:sample_start": 0},
+    ]
+    report = validate_store(path, verify_integrity=False)
+    assert any("reserved" in issue.message for issue in report.issues)
+
+    from sigmf_zarr.sigmf import export_sigmf
+
+    with pytest.raises(ValueError, match="reserved"):
+        export_sigmf(
+            store, "rec", tmp_path / "export.sigmf-meta", item_index=0
+        )
 
 
 def test_validation_reports_missing_collection_recordings(

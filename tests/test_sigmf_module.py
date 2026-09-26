@@ -21,13 +21,14 @@ from sigmf.sigmffile import SigMFFile, fromfile
 
 import sigmf_zarr._import_target as import_target_module
 import sigmf_zarr.sigmf as sigmf_module
+from sigmf_zarr._dtype import _complex_from_iq
+from sigmf_zarr.export_plan import plan_sigmf_export
 from sigmf_zarr.json import (
     JSONObject,
     json_object,
     json_object_list,
     json_value,
 )
-from sigmf_zarr.sigmf import coerce_samples_for_sigmf
 from sigmf_zarr.store import (
     SigMFCollection,
     SigMFRecording,
@@ -188,6 +189,14 @@ class FakeMetadataGroup:
         """
         return 0
 
+    def members(self) -> tuple[tuple[str, object], ...]:
+        """Return the empty child listing.
+
+        Returns:
+            No children.
+        """
+        return ()
+
 
 @dataclass
 class FakeRecording:
@@ -199,6 +208,8 @@ class FakeRecording:
     """Index names requested with the samples."""
     extensions: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
     """Group containing extension metadata."""
+    group: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
+    """Root group for the recording."""
     channels: FakeMetadataGroup = field(default_factory=FakeMetadataGroup)
     """Group containing channel metadata."""
     batched: bool = False
@@ -221,6 +232,15 @@ class FakeRecording:
     """Stored metadata digest, when available."""
     integrity: dict[str, object] = field(default_factory=dict)
     """Stored integrity attributes."""
+
+    @property
+    def sample_dtype(self) -> str:
+        """Return the fake sample-array dtype.
+
+        Returns:
+            Sample array dtype string.
+        """
+        return str(self.samples.dtype)
 
     def channel_metadata(self, channel_index: int) -> dict[str, object]:
         """Return empty metadata for a fake channel.
@@ -2497,6 +2517,45 @@ def test_archive_replacement_moves_rather_than_copies_recordings(
     assert list(tmp_path.glob(".sigmf-zarr-backup-*")) == []
 
 
+def test_export_rejects_complex_values_on_an_iq_axis(tmp_path: Path) -> None:
+    """Complex I/Q planes have no SigMF encoding and must not be combined.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    samples = np.array([[1 + 2j, 5 + 6j], [3 + 4j, 7 + 8j]], np.complex64)
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata={"core:datatype": "cf32_le"},
+                    captures=[{"core:sample_start": 0}],
+                    samples=samples,
+                    sample_axes=("iq", "time"),
+                )
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "out")
+    plan = plan_sigmf_export(as_store(store), "rec")
+    assert any("real dtype" in reason for reason in plan.rejected)
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module.coerce_samples_for_sigmf(
+            samples, sample_axes=("iq", "time")
+        )
+    with pytest.raises(ValueError, match="must be real"):
+        _complex_from_iq(samples[0], samples[1])
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module._encode_sigmf_samples(
+            samples,
+            sample_axes=("iq", "time"),
+            global_metadata={"core:datatype": "cf32_le"},
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
 def test_integer_complex_export_rejects_unrepresentable_values(
     tmp_path: Path, value: float
@@ -2518,11 +2577,3 @@ def test_integer_complex_export_rejects_unrepresentable_values(
         sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "output")
     assert not (tmp_path / "output.sigmf-data").exists()
     assert not (tmp_path / "output.sigmf-meta").exists()
-
-
-def test_sigmf_axes_cannot_name_an_unrepresented_dimension() -> None:
-    """Reject a feature dimension that standard SigMF cannot encode."""
-    with pytest.raises(ValueError, match="cannot represent sample axes"):
-        coerce_samples_for_sigmf(
-            np.ones((2, 8)), sample_axes=("feature", "time")
-        )

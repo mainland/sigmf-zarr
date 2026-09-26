@@ -208,41 +208,6 @@ def test_collection_export_contains_only_its_recordings(
     assert {"a.sigmf-meta", "b.sigmf-meta", "pair.sigmf-collection"} <= names
 
 
-def test_recording_json_counts_samples_and_items(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Recording JSON reports time samples and items separately.
-
-    Args:
-        tmp_path: Pytest temporary path fixture.
-        capsys: Pytest capture fixture.
-    """
-    path = tmp_path / "store.zarr"
-    with SigMFZarrStore.create(path) as store:
-        single = store.recordings.create(
-            "single",
-            sample_shape=(400,),
-            global_metadata={"core:datatype": "rf32_le"},
-        )
-        single.set_samples(np.zeros(400, dtype=np.float32))
-        batch = store.recordings.create(
-            "batch",
-            batched=True,
-            sample_shape=(5,),
-            global_metadata={"core:datatype": "rf32_le"},
-        )
-        batch.append_samples(np.zeros((3, 5), dtype=np.float32))
-
-    counts = {}
-    for name in ("single", "batch"):
-        arguments = ["store", str(path), "recording", name, "info"]
-        assert run([*arguments, "--format", "json"]) == 0
-        result = json.loads(capsys.readouterr().out)
-        assert "num_samples" not in result
-        counts[name] = (result["sample_count"], result["item_count"])
-    assert counts == {"single": (400, 1), "batch": (5, 3)}
-
-
 def test_integrity_commands_update_and_verify(
     store_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -379,3 +344,38 @@ def test_undecodable_recording_name_prints_escaped(
     assert capsys.readouterr().out.split() == ["bad\\udcff"]
     assert run(["store", str(path), "integrity", "verify"]) == 1
     assert "recordings/bad\\udcff: " in capsys.readouterr().out
+
+
+def test_recording_json_counts_samples_and_items(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Recording JSON reports time samples and items separately.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        capsys: Pytest capture fixture.
+    """
+    path = tmp_path / "store.zarr"
+    with SigMFZarrStore.create(path) as store:
+        single = store.recordings.create(
+            "single",
+            sample_shape=(400,),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        single.set_samples(np.zeros(400, dtype=np.float32))
+        batch = store.recordings.create(
+            "batch",
+            batched=True,
+            sample_shape=(5,),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        batch.append_samples(np.zeros((3, 5), dtype=np.float32))
+
+    counts = {}
+    for name in ("single", "batch"):
+        arguments = ["store", str(path), "recording", name, "info"]
+        assert run([*arguments, "--format", "json"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert "num_samples" not in result
+        counts[name] = (result["sample_count"], result["item_count"])
+    assert counts == {"single": (400, 1), "batch": (5, 3)}

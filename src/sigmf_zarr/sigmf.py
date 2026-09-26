@@ -38,7 +38,13 @@ from sigmf_zarr._dtype import (
     has_complex_iq_planes,
     logical_sample_dtype,
 )
-from sigmf_zarr._import_target import open_import_store
+from sigmf_zarr._import_target import (
+    open_import_store,
+)
+from sigmf_zarr.export_plan import (
+    _check_reserved_signal_fields,
+    project_item_indexes,
+)
 from sigmf_zarr.integrity import integrity_is_supported
 from sigmf_zarr.json import (
     JSONObject,
@@ -1423,6 +1429,125 @@ def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
         ) from exc
 
 
+def _validate_export_integrity(
+    recording: SigMFRecording, *, samples: bool = True
+) -> None:
+    """Check declared internal hashes before planning or publishing samples.
+
+    Args:
+        recording: Source recording.
+        samples: Whether to verify the whole-recording sample hash. Exports of
+            one batch item skip it, because the hash covers every item. Chunk
+            CRC32C checks the selected item's reads, and export computes
+            `core:sha512` from the emitted bytes.
+
+    Raises:
+        ValueError: If integrity metadata is unsupported or does not match.
+    """
+    if recording.integrity and not integrity_is_supported(recording.integrity):
+        raise ValueError(
+            "Recording uses an unsupported internal integrity algorithm or "
+            "version"
+        )
+    if (
+        samples
+        and recording.sample_sha512 is not None
+        and recording.sample_sha512 != recording.calculate_sample_sha512()
+    ):
+        raise ValueError(
+            "Recording internal sample SHA-512 does not match current data"
+        )
+    if (
+        recording.metadata_sha512 is not None
+        and recording.metadata_sha512 != recording.calculate_metadata_sha512()
+    ):
+        raise ValueError(
+            "Recording internal metadata SHA-512 does not match current "
+            "metadata"
+        )
+
+
+def _export_metadata(
+    recording: SigMFRecording,
+    *,
+    item_index: int | None,
+    force: bool,
+    project_indexes: Sequence[str],
+) -> JSONObject:
+    """Prepare the same metadata for preflight and actual export.
+
+    Args:
+        recording: Source recording.
+        item_index: Optional selected batch item.
+        force: Whether stale sample spans are permitted.
+        project_indexes: Explicit indexes projected to extension JSON.
+
+    Returns:
+        Detached metadata ready for serialization.
+
+    Raises:
+        ValueError: If selection, layout, or metadata is incompatible.
+    """
+    _validate_sigmf_sample_axes(recording.sample_axes)
+    _require_real_iq(recording.sample_dtype, recording.sample_axes)
+    if recording.batched and item_index is None:
+        raise ValueError("Batched export requires item_index")
+    if item_index is not None and (
+        not recording.batched
+        or type(item_index) is not int
+        or not 0 <= item_index < len(recording)
+    ):
+        raise ValueError("item_index must select an existing batch item")
+    _check_reserved_signal_fields(
+        {
+            "captures": recording.captures,
+            "annotations": recording.annotations,
+        },
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
+    projected = (
+        None
+        if item_index is None
+        else _project_item_metadata(recording, item_index)
+    )
+    if not force:
+        _validate_export_metadata(recording, metadata=projected)
+    global_metadata = _prepare_export_global_metadata(
+        recording,
+        metadata=(
+            None
+            if projected is None
+            else json_object(projected["global"], name="global")
+        ),
+    )
+    metadata: dict[str, object] = {
+        "global": global_metadata,
+        "captures": recording.captures
+        if projected is None
+        else projected["captures"],
+        "annotations": recording.annotations
+        if projected is None
+        else projected["annotations"],
+    }
+
+    export_metadata = json_object(metadata, name="export metadata")
+    _check_reserved_signal_fields(
+        export_metadata,
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
+    _validate_import_metadata(export_metadata)
+    if not isinstance(global_metadata.get("core:datatype"), str):
+        raise ValueError("Export requires a declared core:datatype")
+    return project_item_indexes(
+        recording,
+        json_object(metadata, name="export metadata"),
+        project_indexes,
+        item_index,
+    )
+
+
 def export_sigmf(  # noqa: C901
     store: SigMFZarrStore,
     recording_name: str,
@@ -1491,6 +1616,14 @@ def export_sigmf(  # noqa: C901
             "Recording internal metadata SHA-512 does not match current "
             "metadata"
         )
+    _check_reserved_signal_fields(
+        {
+            "captures": recording.captures,
+            "annotations": recording.annotations,
+        },
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
     projected = (
         None
         if item_index is None
@@ -1516,7 +1649,13 @@ def export_sigmf(  # noqa: C901
         else projected["annotations"],
     }
 
-    _validate_import_metadata(json_object(metadata, name="export metadata"))
+    export_metadata = json_object(metadata, name="export metadata")
+    _check_reserved_signal_fields(
+        export_metadata,
+        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
+        name="SigMF export",
+    )
+    _validate_import_metadata(export_metadata)
     sigmf_file = SigMFFile(metadata=deepcopy(metadata))
     if "core:version" in global_metadata:
         sigmf_file.set_global_field(

@@ -54,6 +54,9 @@ complete.
 - Require index and extension-array names to identify one array below their
   group. Reject empty, `.`, and `..` segments, and never treat or replace a
   group as an index.
+- Define the reserved index attribute `validity`, which declares missing
+  values, and reject indexes that declare it wherever dense values are
+  required.
 - Reject object index values that are not strings instead of storing their
   `str()` text.
 - Treat a store location string as a URL only when it starts with an explicit
@@ -181,7 +184,7 @@ complete.
 - Rename the public Python API parameter `archive_target` of
   `export_sigmf_archive()` to `output_path`. The old name is not accepted.
 - Reject export targets that are empty or end in `.` or `..`.
-- Reject a complex dtype on an `iq` axis in export.
+- Reject a complex dtype on an `iq` axis in export and export plans.
 - Reject export targets that end in `/` or `/.`. Roll back export
   publication after an interrupt, and never delete a directory that appears
   at a target during export.

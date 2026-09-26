@@ -511,6 +511,13 @@ Each recording-level index has these attributes:
 : Optional string explanation accompanying `sigmf-zarr:valid=false`. Readers
   must reject an index whose `sigmf-zarr:invalid-reason` value is not a string.
 
+`validity`
+: Reserved. Its presence declares that some index values are missing and that
+  a validity mask identifies the present values. Schema version 1 does not
+  define the mask representation. A reader that requires one value for every
+  position, such as index projection during export, must reject an index that
+  declares `validity`.
+
 An index array is a materialized metadata vector, not an automatically
 maintained secondary index. If a writer appends samples after creating an
 axis-aligned index, the index becomes invalid and the writer must update or
