@@ -1810,6 +1810,243 @@ def test_sigmf_dtype_to_zarr_for_complex_float64_samples() -> None:
     assert big_shape == (2,)
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("replacement_is_complex", [False, True])
+def test_import_collision_preserves_existing_recording(
+    tmp_path: Path, zarr_format: ZarrFormat, replacement_is_complex: bool
+) -> None:
+    """A rejected duplicate import must preserve samples and metadata.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        zarr_format: Physical storage format.
+        replacement_is_complex: Whether the incoming sample rank differs.
+    """
+    source = tmp_path / "source.sigmf-meta"
+    store_path = tmp_path / "store.zarr"
+    write_standard_sigmf(source, TEST_FLOAT32_DATA, TEST_METADATA)
+    original = sigmf_module.import_sigmf(
+        store_path, source, zarr_format=zarr_format
+    )
+    metadata = original.global_metadata
+    replacement: npt.NDArray[np.generic] = np.arange(3, dtype=np.float32)
+    source_metadata = multichannel_metadata(
+        datatype="cf32_le" if replacement_is_complex else "rf32_le",
+        num_channels=1,
+        sample_count=3,
+    )
+    if replacement_is_complex:
+        replacement = replacement.astype(np.complex64) * (1 + 2j)
+    write_standard_sigmf(source, replacement, source_metadata)
+
+    with pytest.raises(ValueError, match="already exists"):
+        sigmf_module.import_sigmf(store_path, source)
+
+    reopened = SigMFZarrStore.open(store_path)
+    recording = reopened.recordings.open("source")
+    np.testing.assert_array_equal(recording.samples[:], TEST_FLOAT32_DATA)
+    assert recording.global_metadata == metadata
+    assert reopened.verify_integrity()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_failed_overwrite_import_restores_existing_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zarr_format: ZarrFormat
+) -> None:
+    """An I/O failure during overwrite must restore the original recording.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+        zarr_format: Physical storage format.
+    """
+    source = tmp_path / "source.sigmf-meta"
+    store_path = tmp_path / "store.zarr"
+    write_standard_sigmf(source, TEST_FLOAT32_DATA, TEST_METADATA)
+    original = sigmf_module.import_sigmf(
+        store_path, source, zarr_format=zarr_format
+    )
+    metadata = original.global_metadata
+    write_standard_sigmf(
+        source,
+        np.arange(3, dtype=np.float32),
+        multichannel_metadata(
+            datatype="rf32_le", num_channels=1, sample_count=3
+        ),
+    )
+    original_mutate = SigMFRecording.mutate_samples
+
+    @contextmanager
+    def fail_after_write(
+        recording: SigMFRecording,
+    ) -> Iterator[object]:
+        """Inject a write failure after replacing all sample bytes.
+
+        Args:
+            recording: Imported recording.
+
+        Yields:
+            Writable sample array.
+
+        Raises:
+            OSError: After the importer writes its samples.
+        """
+        with original_mutate(recording) as samples:
+            yield samples
+            raise OSError("injected sample write failure")
+
+    monkeypatch.setattr(SigMFRecording, "mutate_samples", fail_after_write)
+    with pytest.raises(OSError, match="injected sample write"):
+        sigmf_module.import_sigmf(store_path, source, overwrite_recording=True)
+
+    reopened = SigMFZarrStore.open(store_path)
+    recording = reopened.recordings.open("source")
+    np.testing.assert_array_equal(recording.samples[:], TEST_FLOAT32_DATA)
+    assert recording.global_metadata == metadata
+    assert reopened.verify_integrity()
+    assert sorted(tmp_path.glob(".sigmf-zarr-backup-*")) == []
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_failed_import_construction_removes_only_new_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zarr_format: ZarrFormat
+) -> None:
+    """Construction failure must remove its partial recording and allow retry.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+        zarr_format: Physical storage format.
+    """
+    source = tmp_path / "source.sigmf-meta"
+    store_path = tmp_path / "store.zarr"
+    write_standard_sigmf(source, TEST_FLOAT32_DATA, TEST_METADATA)
+    sigmf_module.import_sigmf(
+        store_path, source, recording_name="existing", zarr_format=zarr_format
+    )
+
+    def fail_validation(recording: SigMFRecording) -> None:
+        """Fail validation after recording construction creates its arrays.
+
+        Args:
+            recording: Recording being constructed.
+
+        Raises:
+            ValueError: For the newly created recording.
+        """
+        raise ValueError("injected construction failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            SigMFRecording,
+            "_validate_sample_array_shape",
+            fail_validation,
+        )
+        with pytest.raises(ValueError, match="injected construction"):
+            sigmf_module.import_sigmf(store_path, source)
+
+    store = SigMFZarrStore.open(store_path)
+    assert store.list_recordings() == ("existing",)
+    np.testing.assert_array_equal(
+        store.recordings.open("existing").samples[:], TEST_FLOAT32_DATA
+    )
+    imported = sigmf_module.import_sigmf(store_path, source)
+    np.testing.assert_array_equal(imported.samples[:], TEST_FLOAT32_DATA)
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    ("datatype", "dtype", "is_complex"),
+    [
+        ("ci8", "i1", True),
+        ("ci16_le", "<i2", True),
+        ("ci16_be", ">i2", True),
+        ("cu16_be", ">u2", True),
+        ("ci32_le", "<i4", True),
+        ("ci32_be", ">i4", True),
+        ("cu32_le", "<u4", True),
+        ("ri16_le", "<i2", False),
+        ("ri32_be", ">i4", False),
+    ],
+)
+def test_integer_sigmf_roundtrip_preserves_exact_bytes(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    datatype: str,
+    dtype: str,
+    is_complex: bool,
+) -> None:
+    """Integer samples must retain raw values, component order, and byte order.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        zarr_format: Physical storage format.
+        datatype: Standard SigMF datatype.
+        dtype: Raw NumPy component dtype.
+        is_complex: Whether samples have separate I/Q components.
+    """
+    limits = np.iinfo(dtype)
+    components = np.array(
+        [limits.min, limits.max, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=dtype
+    )
+    time_count = 3 if is_complex else 6
+    source = tmp_path / "source.sigmf-meta"
+    write_standard_sigmf(
+        source,
+        components,
+        multichannel_metadata(
+            datatype=datatype, num_channels=2, sample_count=time_count
+        ),
+    )
+    store_path = tmp_path / "store.zarr"
+    recording = sigmf_module.import_sigmf(
+        store_path, source, zarr_format=zarr_format
+    )
+    assert recording.sample_count == time_count
+    assert np.dtype(recording.samples.dtype).kind == np.dtype(dtype).kind
+    assert recording.verify_sha512()
+    assert recording.verify_integrity()
+    expected = (
+        components.reshape(time_count, 2, 2).transpose(1, 2, 0)
+        if is_complex
+        else components.reshape(time_count, 2).T
+    )
+    np.testing.assert_array_equal(recording.samples[:], expected)
+    exported = sigmf_module.export_sigmf(
+        SigMFZarrStore.open(store_path),
+        "source",
+        tmp_path / "exported.sigmf-meta",
+    )
+    assert (
+        exported.with_suffix(".sigmf-data").read_bytes()
+        == components.tobytes()
+    )
+    assert fromfile(str(exported)).sample_count == time_count
+
+
+@pytest.mark.parametrize("value", [0.5, 32768.0, np.nan, np.inf])
+def test_integer_complex_export_rejects_unrepresentable_values(
+    tmp_path: Path, value: float
+) -> None:
+    """Integer encoders must reject fractional, non-finite, or overflowing I/Q.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        value: Component that cannot be represented as signed 16-bit integer.
+    """
+    recording = FakeRecording(
+        name="rec",
+        samples=np.array([[value], [1.0]]),
+        sample_axes=("iq", "time"),
+        global_metadata={"core:datatype": "ci16_le"},
+    )
+    store = FakeStore(recordings=FakeRecordings({"rec": recording}))
+    with pytest.raises(ValueError, match="cannot be represented"):
+        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "output")
+    assert not (tmp_path / "output.sigmf-data").exists()
+    assert not (tmp_path / "output.sigmf-meta").exists()
+
+
 @pytest.mark.parametrize("failure_step", [1, 2, 3, 4])
 def test_sigmf_pair_replacement_restores_originals_at_every_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_step: int
@@ -1865,6 +2102,31 @@ def test_sigmf_pair_replacement_restores_originals_at_every_step(
     assert data.read_bytes() == b"original data"
 
 
+def test_export_regenerates_external_dataset_reference(tmp_path: Path) -> None:
+    """Export must regenerate a dataset reference after import from raw.bin.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    source = tmp_path / "source.sigmf-meta"
+    write_standard_sigmf(source, TEST_FLOAT32_DATA, TEST_METADATA)
+    source.with_suffix(".sigmf-data").rename(tmp_path / "raw.bin")
+    metadata = json.loads(source.read_text())
+    metadata["global"]["core:dataset"] = "raw.bin"
+    source.write_text(json.dumps(metadata))
+    store_path = tmp_path / "store.zarr"
+    sigmf_module.import_sigmf(store_path, source)
+    exported = sigmf_module.export_sigmf(
+        SigMFZarrStore.open(store_path),
+        "source",
+        tmp_path / "export" / "output.sigmf-meta",
+    )
+    assert "core:dataset" not in json.loads(exported.read_text())["global"]
+    np.testing.assert_array_equal(
+        fromfile(str(exported)).read_samples(), TEST_FLOAT32_DATA
+    )
+
+
 def test_sigmf_import_reads_bounded_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1901,3 +2163,122 @@ def test_sigmf_import_reads_bounded_chunks(
     assert len(read_counts) == 4
     assert all(0 < count <= 2_097_152 for count in read_counts)
     np.testing.assert_array_equal(recording.samples[:], samples)
+
+
+def test_import_retains_backup_when_rollback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second I/O error must preserve original recording recovery files.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+    """
+    source = tmp_path / "source.sigmf-meta"
+    store_path = tmp_path / "store.zarr"
+    write_standard_sigmf(source, TEST_FLOAT32_DATA, TEST_METADATA)
+    sigmf_module.import_sigmf(store_path, source)
+    recording_path = store_path / "recordings" / "source"
+    original_files = {
+        path.relative_to(recording_path): path.read_bytes()
+        for path in recording_path.rglob("*")
+        if path.is_file()
+    }
+    rename = Path.rename
+
+    def fail_restore(path: Path, target: str | Path) -> Path:
+        """Reject restoring the saved recording while allowing its backup.
+
+        Args:
+            path: Path being renamed.
+            target: Destination path.
+
+        Returns:
+            Destination path after a successful rename.
+
+        Raises:
+            OSError: When restoring the backup recording.
+        """
+        if path.name == "recording" and path.parent.name.startswith(
+            ".sigmf-zarr-backup-"
+        ):
+            raise OSError("injected restore failure")
+        return rename(path, target)
+
+    def fail_integrity(recording: SigMFRecording) -> None:
+        """Fail the imported recording after sample writes complete.
+
+        Args:
+            recording: Recording whose final hash would be updated.
+
+        Raises:
+            OSError: To trigger rollback.
+        """
+        raise OSError("injected import failure")
+
+    monkeypatch.setattr(Path, "rename", fail_restore)
+    monkeypatch.setattr(SigMFRecording, "update_integrity", fail_integrity)
+    with pytest.raises(OSError, match="Recovery files are preserved") as error:
+        sigmf_module.import_sigmf(store_path, source, overwrite_recording=True)
+    backups = list(tmp_path.glob(".sigmf-zarr-backup-*"))
+    assert len(backups) == 1
+    assert str(backups[0]) in str(error.value)
+    assert (backups[0] / "root-attributes.json").is_file()
+    recovered = {
+        path.relative_to(backups[0] / "recording"): path.read_bytes()
+        for path in (backups[0] / "recording").rglob("*")
+        if path.is_file()
+    }
+    assert recovered == original_files
+
+
+def test_export_retains_backup_when_rollback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Export cleanup must retain recoverable originals after rollback fails.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        monkeypatch: Monkeypatch fixture.
+    """
+    recording = FakeRecording(
+        name="rec",
+        samples=TEST_FLOAT32_DATA,
+        global_metadata=global_metadata_of(metadata_without_hash()),
+    )
+    store = FakeStore(recordings=FakeRecordings({"rec": recording}))
+    meta = tmp_path / "output.sigmf-meta"
+    data = tmp_path / "output.sigmf-data"
+    meta.write_bytes(b"original metadata")
+    data.write_bytes(b"original data")
+    replace = Path.replace
+
+    def fail_publication_and_restore(source: Path, target: str | Path) -> Path:
+        """Reject installing new data and restoring the previous data.
+
+        Args:
+            source: File being moved.
+            target: Destination filename.
+
+        Returns:
+            Destination path after a successful move.
+
+        Raises:
+            OSError: For selected publication and rollback operations.
+        """
+        if Path(target) == data:
+            raise OSError("injected publication or restore failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_publication_and_restore)
+    with pytest.raises(OSError, match="Recovery files are preserved") as error:
+        sigmf_module.export_sigmf(as_store(store), "rec", meta, overwrite=True)
+    backups = list(tmp_path.glob(".sigmf-zarr-backup-*"))
+    assert len(backups) == 1
+    assert str(backups[0]) in str(error.value)
+    assert (
+        backups[0] / ".previous.sigmf-meta"
+    ).read_bytes() == b"original metadata"
+    assert (
+        backups[0] / ".previous.sigmf-data"
+    ).read_bytes() == b"original data"

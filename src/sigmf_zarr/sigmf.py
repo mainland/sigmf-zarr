@@ -10,7 +10,10 @@ import os
 import stat
 import tarfile
 import tempfile
+import warnings
 from collections.abc import Iterator, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from typing import Any, cast
@@ -528,11 +531,14 @@ def _sigmf_num_channels(global_metadata: JSONObject) -> int:
     return num_channels
 
 
-def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
+def _prepare_export_global_metadata(
+    recording: SigMFRecording, *, metadata: JSONObject | None = None
+) -> JSONObject:
     """Return SigMF global metadata prepared for standard export.
 
     Args:
         recording: Recording being exported.
+        metadata: Optional resolved global metadata for a selected item.
 
     Returns:
         Stripped global metadata with `core:num_channels` validated against the
@@ -542,7 +548,11 @@ def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
         ValueError: If `core:num_channels` is not a positive integer or does
             not match the derived channel count.
     """
-    metadata = strip_zarr_metadata(recording.global_metadata)
+    metadata = strip_zarr_metadata(
+        recording.global_metadata if metadata is None else metadata
+    )
+    # Every export writes a conforming pair with matching filename stems.
+    metadata.pop("core:dataset", None)
     channel_count = recording.num_channels
     field = "core:num_channels"
     declared_value = metadata.get(field)
@@ -624,26 +634,75 @@ def _validate_sample_span(
     return end
 
 
-def _validate_export_metadata(recording: SigMFRecording) -> None:
+def _validate_export_metadata(
+    recording: SigMFRecording, *, metadata: JSONObject | None = None
+) -> None:
     """Validate sample-indexed metadata before standard SigMF export.
+
+    This operation raises `ValueError` if captures or annotations are
+    inconsistent with the exported sample count.
 
     Args:
         recording: Recording to validate.
+        metadata: Optional projected metadata for a selected item.
+    """
+    _validate_sample_metadata(
+        (
+            recording.global_metadata
+            if metadata is None
+            else json_object(metadata["global"], name="global")
+        ),
+        (
+            recording.captures
+            if metadata is None
+            else json_object_list(metadata["captures"], name="captures")
+        ),
+        (
+            recording.annotations
+            if metadata is None
+            else json_object_list(metadata["annotations"], name="annotations")
+        ),
+        sample_count=recording.sample_count,
+        remedy=(
+            " Update captures before export or pass force=True to export "
+            "anyway."
+        ),
+    )
+
+
+def _validate_sample_metadata(
+    global_info: JSONObject,
+    captures: Sequence[JSONObject],
+    annotations: Sequence[JSONObject],
+    *,
+    sample_count: int,
+    remedy: str = "",
+) -> None:
+    """Validate sample-indexed metadata against a sample count.
+
+    Import and default export both apply this check, so that every imported
+    recording can be exported.
+
+    Args:
+        global_info: Global metadata with an optional `core:offset`.
+        captures: Capture entries.
+        annotations: Annotation entries.
+        sample_count: Number of samples that the metadata describes.
+        remedy: Text appended to the message for a stale capture count.
 
     Raises:
-        ValueError: If captures or annotations are inconsistent with the
-            exported sample count.
+        ValueError: If a sample index or count is not an integer, a span lies
+            outside the samples, or the last capture's `core:sample_count` does
+            not end at the last sample.
     """
-    sample_count = recording.sample_count
     sample_offset = _metadata_integer(
-        recording.global_metadata.get("core:offset", 0),
+        global_info.get("core:offset", 0),
         field="core:offset",
         label="global metadata",
     )
     if sample_offset < 0:
         raise ValueError("core:offset must be nonnegative")
     sample_end = sample_offset + sample_count
-    captures = recording.captures
     last_capture_end: int | None = None
 
     for index, capture in enumerate(captures):
@@ -656,7 +715,7 @@ def _validate_export_metadata(recording: SigMFRecording) -> None:
         if index == len(captures) - 1:
             last_capture_end = end
 
-    for index, annotation in enumerate(recording.annotations):
+    for index, annotation in enumerate(annotations):
         _validate_sample_span(
             annotation,
             sample_count=sample_count,
@@ -668,9 +727,7 @@ def _validate_export_metadata(recording: SigMFRecording) -> None:
         raise ValueError(
             "Capture metadata describes "
             f"{last_capture_end - sample_offset} samples, "
-            "but the recording contains "
-            f"{sample_count} samples. Update captures before export or pass "
-            "force=True to export anyway."
+            f"but the recording contains {sample_count} samples.{remedy}"
         )
 
 
@@ -797,6 +854,9 @@ def verify_sha512(recording: SigMFRecording) -> bool:
 def _write_sigmf_data_file(
     recording: SigMFRecording,
     data_path: Path,
+    *,
+    item_index: int | None = None,
+    global_metadata: JSONObject | None = None,
 ) -> str:
     """Write recording samples and calculate their SHA-512 by chunk.
 
@@ -806,13 +866,17 @@ def _write_sigmf_data_file(
     Args:
         recording: Recording whose samples should be exported.
         data_path: Target ``.sigmf-data`` path.
+        item_index: Optional selected batch item.
+        global_metadata: Optional resolved sample encoding metadata.
 
     Returns:
         Lowercase SHA-512 hexadecimal digest of the written file.
     """
     digest = hashlib.sha512()
     with data_path.open("wb") as handle:
-        for chunk in _iter_sigmf_data_chunks(recording):
+        for chunk in _iter_sigmf_data_chunks(
+            recording, item_index=item_index, global_metadata=global_metadata
+        ):
             encoded = chunk.tobytes()
             handle.write(encoded)
             digest.update(encoded)
@@ -1107,6 +1171,27 @@ def _validate_import_zarr_namespace(global_info: JSONObject) -> None:
         )
 
 
+def _load_json_object(path: Path, *, name: str) -> JSONObject:
+    """Read one JSON object from a metadata file.
+
+    Args:
+        path: Metadata file path.
+        name: Document name for error messages.
+
+    Returns:
+        Parsed JSON object.
+
+    Raises:
+        ValueError: If the file is not UTF-8 JSON text, nests too deeply to
+            parse, or does not hold a valid JSON object.
+    """
+    try:
+        with path.open(encoding="utf-8") as handle:
+            return json_object(json.load(handle), name=name)
+    except RecursionError as exc:
+        raise ValueError(f"{name} in {str(path)!r} nests too deeply") from exc
+
+
 def _import_data_path(meta_path: Path, global_metadata: JSONObject) -> Path:
     """Locate and check the dataset file of a standard SigMF recording.
 
@@ -1173,6 +1258,172 @@ def _import_sample_count(data_path: Path, sample_bytes: int) -> int | None:
             "SigMF-Zarr recordings need at least one sample"
         )
     return size // sample_bytes
+
+
+@dataclass(frozen=True)
+class _SigMFSource:
+    """Standard SigMF recording that import has checked but not stored."""
+
+    name: str
+    """Target recording name."""
+
+    meta_path: Path
+    """Source `.sigmf-meta` path."""
+
+    data_path: Path
+    """Source dataset path."""
+
+    sigmf_file: SigMFFile
+    """Open reader for the source samples."""
+
+    global_metadata: JSONObject
+    """Source global metadata as written."""
+
+    captures: list[JSONObject]
+    """Source captures as written."""
+
+    annotations: list[JSONObject]
+    """Source annotations as written."""
+
+    sample_dtype: np.dtype[Any]
+    """Stored sample dtype."""
+
+    sample_shape: tuple[int, ...]
+    """Stored sample-array shape."""
+
+    sample_axes: tuple[str, ...]
+    """Stored sample axes."""
+
+    chunk_size: int
+    """Time samples per conversion buffer."""
+
+    sha512: str
+    """SHA-512 of the standard dataset bytes that conversion reproduces."""
+
+    def sample_storage(
+        self,
+        zarr_format: ZarrFormat,
+        *,
+        sample_chunks: tuple[int, ...] | None,
+        sample_shards: ShardsLike | None,
+        automatic_sharding: bool,
+    ) -> tuple[tuple[int, ...], ShardsLike | None]:
+        """Resolve the sample-array storage layout of this recording.
+
+        This operation raises `ValueError` if an explicit shape is invalid or
+        sharding is requested for Zarr format 2.
+
+        Args:
+            zarr_format: Physical Zarr format of the target store.
+            sample_chunks: Optional sample-array chunk shape.
+            sample_shards: Optional sample-array shard shape.
+            automatic_sharding: Whether to derive format-3 shards when explicit
+                shards are not supplied.
+
+        Returns:
+            Chunk shape and optional shard shape.
+        """
+        return resolve_import_sample_storage(
+            self.sample_dtype,
+            self.sample_shape,
+            1,
+            batched=False,
+            zarr_format=zarr_format,
+            sample_chunks=sample_chunks,
+            sample_shards=sample_shards,
+            automatic_sharding=automatic_sharding,
+        )
+
+
+def _write_sigmf_recording(
+    store: SigMFZarrStore,
+    source: _SigMFSource,
+    *,
+    sample_storage: tuple[tuple[int, ...], ShardsLike | None],
+    sample_compressor: CompressorLike,
+    overwrite_recording: bool,
+) -> SigMFRecording:
+    """Store a checked SigMF recording inside an import transaction.
+
+    Args:
+        store: Target store.
+        source: Checked source recording.
+        sample_storage: Resolved chunk shape and optional shard shape.
+        sample_compressor: Optional sample-array compressor.
+        overwrite_recording: Whether to replace an existing recording.
+
+    Returns:
+        Imported recording with current hashes.
+
+    Raises:
+        ValueError: If the source samples changed after the check.
+    """
+    sample_chunks, sample_shards = sample_storage
+    recording = store.recordings.create(
+        source.name,
+        batched=False,
+        sample_dtype=source.sample_dtype,
+        sample_shape=source.sample_shape,
+        sample_axes=source.sample_axes,
+        global_metadata=source.global_metadata,
+        captures=source.captures,
+        annotations=source.annotations,
+        sample_chunks=sample_chunks,
+        sample_shards=sample_shards,
+        sample_compressor=sample_compressor,
+        overwrite=overwrite_recording,
+    )
+    written_digest = hashlib.sha512()
+    with recording.mutate_samples() as destination:
+        start = 0
+        for samples in _iter_import_sample_chunks(
+            source.sigmf_file, chunk_size=source.chunk_size
+        ):
+            stop = start + samples.shape[-1]
+            destination[..., start:stop] = samples
+            written_digest.update(
+                _encode_sigmf_samples(
+                    samples,
+                    sample_axes=source.sample_axes,
+                    global_metadata=source.global_metadata,
+                ).tobytes()
+            )
+            start = stop
+    if not hmac.compare_digest(source.sha512, written_digest.hexdigest()):
+        raise ValueError("SigMF source data changed during import")
+    recording.set_global_field(SHA512_KEY, source.sha512)
+    recording.update_integrity()
+    return recording
+
+
+def _check_export_loss(
+    recording: SigMFRecording, *, allow_lossy: bool
+) -> None:
+    """Require explicit permission to omit native metadata structures.
+
+    Args:
+        recording: Source recording.
+        allow_lossy: Whether omissions may be reported as warnings.
+
+    Raises:
+        ValueError: If export would discard metadata without permission.
+    """
+    omitted = []
+    if len(recording.indexes) or recording.indexes.attrs:
+        omitted.append("indexes")
+    if len(recording.extensions) or recording.extensions.attrs:
+        omitted.append("extension groups or arrays")
+    if "channel" in recording.sample_axes and any(
+        recording.channel_metadata(index)
+        for index in range(recording.num_channels)
+    ):
+        omitted.append("per-channel metadata")
+    if not omitted:
+        return
+    message = "Standard SigMF export omits " + ", ".join(omitted)
+    if not allow_lossy:
+        raise ValueError(message + ". Pass allow_lossy=True to omit them")
+    warnings.warn(message, UserWarning, stacklevel=3)
 
 
 def import_sigmf(
@@ -1334,6 +1585,26 @@ def import_sigmf(
     return recording
 
 
+def _project_item_metadata(
+    recording: SigMFRecording, item_index: int
+) -> JSONObject:
+    """Resolve one independent item's captures into absolute sample indices.
+
+    This operation raises `ValueError` if capture or annotation coordinates are
+    malformed.
+
+    Args:
+        recording: Batched source recording.
+        item_index: Nonnegative item position.
+
+    Returns:
+        Detached metadata with sorted captures and annotations. Local captures
+        win at duplicate starts. Shared acquisition fields supply defaults, but
+        timestamps never carry into local captures or subsequent items.
+    """
+    return recording.signal(item_index).metadata
+
+
 def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
     """Check exported metadata against the SigMF schema before writing data.
 
@@ -1361,6 +1632,8 @@ def export_sigmf(
     overwrite: bool = False,
     pretty: bool = True,
     force: bool = False,
+    allow_lossy: bool = False,
+    item_index: int | None = None,
 ) -> Path:
     """Export one recording from a SigMF-Zarr store to standard SigMF files.
 
@@ -1372,21 +1645,33 @@ def export_sigmf(
         overwrite: Whether to replace existing target files.
         pretty: Whether to pretty-print metadata JSON.
         force: Whether to export even when sample-indexed metadata appears
-            stale.
+            stale. This does not permit metadata loss.
+        allow_lossy: Whether to warn and omit native indexes, extension arrays,
+            and per-channel metadata. Defaults to rejection.
+        item_index: Nonnegative item position to export from a batch. Each
+            selected item becomes a separate standard SigMF recording.
 
     Returns:
         Written `.sigmf-meta` path.
 
     Raises:
-        ValueError: If the recording is batched, target files already exist,
-            metadata is inconsistent with the exported sample count, or
-            metadata violates the SigMF schema.
+        ValueError: If a batch has no valid selected item, target files exist,
+            metadata cannot be preserved or violates the SigMF schema, or
+            sample coordinates are invalid.
     """
     recording = store.recordings.open(recording_name)
-    if recording.batched:
+    if recording.batched and item_index is None:
         raise ValueError(
-            "Standard SigMF export only supports unbatched recordings"
+            "Standard SigMF export only supports unbatched recordings "
+            "unless item_index is selected"
         )
+    if item_index is not None and (
+        not recording.batched
+        or type(item_index) is not int
+        or not 0 <= item_index < len(recording)
+    ):
+        raise ValueError("item_index must select an existing batch item")
+    _check_export_loss(recording, allow_lossy=allow_lossy)
     if recording.integrity and not integrity_is_supported(recording.integrity):
         raise ValueError(
             "Recording uses an unsupported internal integrity algorithm or "
@@ -1407,16 +1692,37 @@ def export_sigmf(
             "Recording internal metadata SHA-512 does not match current "
             "metadata"
         )
+    projected = (
+        None
+        if item_index is None
+        else _project_item_metadata(recording, item_index)
+    )
     if not force:
-        _validate_export_metadata(recording)
-    global_metadata = _prepare_export_global_metadata(recording)
+        _validate_export_metadata(recording, metadata=projected)
+    global_metadata = _prepare_export_global_metadata(
+        recording,
+        metadata=(
+            None
+            if projected is None
+            else json_object(projected["global"], name="global")
+        ),
+    )
     metadata: dict[str, object] = {
-        SigMFFile.GLOBAL_KEY: global_metadata,
-        SigMFFile.CAPTURE_KEY: list(recording.captures),
-        SigMFFile.ANNOTATION_KEY: list(recording.annotations),
+        "global": global_metadata,
+        "captures": recording.captures
+        if projected is None
+        else projected["captures"],
+        "annotations": recording.annotations
+        if projected is None
+        else projected["annotations"],
     }
 
-    sigmf_file = SigMFFile(metadata=metadata)
+    _validate_import_metadata(json_object(metadata, name="export metadata"))
+    sigmf_file = SigMFFile(metadata=deepcopy(metadata))
+    if "core:version" in global_metadata:
+        sigmf_file.set_global_field(
+            "core:version", global_metadata["core:version"]
+        )
     _validate_sigmf_schema(sigmf_file)
     meta_path = _metadata_path(output_path)
     data_path = meta_path.with_suffix(".sigmf-data")
@@ -1435,7 +1741,16 @@ def export_sigmf(
         tmp_path = Path(tmpdir)
         tmp_meta = tmp_path / meta_path.name
         tmp_data = tmp_path / data_path.name
-        exported_sha512 = _write_sigmf_data_file(recording, tmp_data)
+        exported_sha512 = (
+            _write_sigmf_data_file(recording, tmp_data)
+            if item_index is None
+            else _write_sigmf_data_file(
+                recording,
+                tmp_data,
+                item_index=item_index,
+                global_metadata=global_metadata,
+            )
+        )
         declared_sha512 = global_metadata.get(SHA512_KEY)
         if isinstance(declared_sha512, str) and not hmac.compare_digest(
             declared_sha512.lower(), exported_sha512
@@ -1693,98 +2008,3 @@ __all__ = [
     "strip_zarr_metadata",
     "verify_sha512",
 ]
-
-
-def _read_sigmf_samples(sigmf_file: SigMFFile) -> npt.NDArray[Any]:
-    """Read SigMF samples without narrowing floating complex precision.
-
-    sigmf-python intentionally returns all floating complex data as
-    `complex64`. Read floating complex files directly so `cf64_*` values retain
-    their 64-bit components. Other datatypes continue to use sigmf-python's
-    conversion and autoscaling behavior.
-
-    Args:
-        sigmf_file: Open standard SigMF recording.
-
-    Returns:
-        Source samples in their supported logical dtype.
-    """
-    datatype = sigmf_file.get_global_field("core:datatype")
-    if not isinstance(datatype, str):
-        return np.asarray(sigmf_file.read_samples())
-    info = dtype_info(datatype)
-    if not info["is_complex"] or info["is_fixedpoint"]:
-        return np.asarray(sigmf_file.read_samples())
-    if sigmf_file.data_file is None:
-        return np.asarray(sigmf_file.read_samples())
-
-    num_channels = int(sigmf_file.num_channels)
-    count = int(sigmf_file.sample_count) * num_channels
-    storage_dtype = np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
-    samples = np.fromfile(
-        sigmf_file.data_file,
-        dtype=storage_dtype,
-        count=count,
-        offset=int(getattr(sigmf_file, "data_offset", 0)),
-    )
-    if num_channels > 1:
-        return samples.reshape((-1, num_channels))
-    return samples
-
-
-def _sigmf_storage_dtype(
-    recording: SigMFRecording,
-) -> np.dtype[Any] | None:
-    """Return the raw on-disk dtype declared for standard SigMF export.
-
-    Args:
-        recording: Recording being exported.
-
-    Returns:
-        Declared raw dataset dtype, or `None` when no safe direct mapping is
-        available.
-    """
-    return _sigmf_storage_dtype_from_metadata(recording.global_metadata)
-
-
-def _sigmf_storage_dtype_from_metadata(
-    global_metadata: JSONObject,
-) -> np.dtype[Any] | None:
-    """Return the standard on-disk dtype declared by global metadata.
-
-    Args:
-        global_metadata: Standard SigMF global metadata.
-
-    Returns:
-        Declared raw dataset dtype, or None when no direct mapping is safe.
-    """
-    datatype = global_metadata.get("core:datatype")
-    if not isinstance(datatype, str):
-        return None
-    info = dtype_info(datatype)
-    if info["is_complex"] and info["is_fixedpoint"]:
-        return None
-    return np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
-
-
-def _array_sigmf_sha512(
-    samples: npt.ArrayLike,
-    *,
-    sample_axes: tuple[str, ...],
-    global_metadata: JSONObject,
-) -> str:
-    """Hash an in-memory array in its declared standard SigMF encoding.
-
-    Args:
-        samples: SigMF-Zarr logical sample tensor.
-        sample_axes: Semantic axes for the sample tensor.
-        global_metadata: Standard SigMF global metadata.
-
-    Returns:
-        Lowercase SHA-512 digest of the encoded dataset bytes.
-    """
-    encoded = coerce_samples_for_sigmf(samples, sample_axes=sample_axes)
-    storage_dtype = _sigmf_storage_dtype_from_metadata(global_metadata)
-    if storage_dtype is not None:
-        encoded = np.asarray(encoded, dtype=storage_dtype)
-    return hashlib.sha512(np.ascontiguousarray(encoded).tobytes()).hexdigest()
