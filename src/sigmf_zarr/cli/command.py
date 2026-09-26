@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
+import traceback
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar
 
-from sigmf_zarr._text import escape_text
+from sigmf_zarr._text import escape_lines, escape_text
 from sigmf_zarr._version import __version__
 
 
@@ -21,6 +24,90 @@ def package_version() -> str:
         unavailable.
     """
     return __version__
+
+
+def error_message(exc: BaseException) -> str:
+    """Return a one-line, escaped command-line message for an exception.
+
+    The whole message is escaped as one line, because it can quote untrusted
+    names that contain line feeds.
+
+    Args:
+        exc: Exception to report.
+
+    Returns:
+        Printable message. An exception with an empty message, such as
+        `MemoryError`, is reported by its type name.
+    """
+    if isinstance(exc, KeyError) and exc.args:
+        # KeyError renders its key with quotes and no context.
+        message = f"not found: {exc.args[0]!r}"
+    else:
+        message = str(exc) or type(exc).__name__
+    return escape_text(message)
+
+
+class EscapingFormatter(logging.Formatter):
+    """Log formatter that escapes nonprintable characters.
+
+    Log messages can quote store names and metadata. Escaping keeps their
+    control characters, including line feeds, from reaching the terminal or log
+    file. Tracebacks keep their line structure.
+    """
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        """Format the message line and escape it as one line.
+
+        Args:
+            record: Log record to format.
+
+        Returns:
+            Formatted message containing only printable characters.
+        """
+        return escape_text(super().formatMessage(record))
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Format one record and escape the result line by line.
+
+        Args:
+            record: Log record to format.
+
+        Returns:
+            Formatted record containing only printable characters per line.
+        """
+        return escape_lines(super().format(record))
+
+
+_format_warning = warnings.formatwarning
+"""Standard warning formatter, saved before any replacement."""
+
+
+def format_escaped_warning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    line: str | None = None,
+) -> str:
+    """Format a warning like `warnings.formatwarning`, with text escaped.
+
+    Args:
+        message: Warning message or instance.
+        category: Warning category.
+        filename: File that issued the warning.
+        lineno: Line that issued the warning.
+        line: Optional source line to show.
+
+    Returns:
+        Formatted warning containing only printable characters per line.
+    """
+    # Escape the message as one line before formatting, so its line feeds
+    # cannot start lines that look like other output.
+    return escape_lines(
+        _format_warning(
+            escape_text(str(message)), category, filename, lineno, line
+        )
+    )
 
 
 class Command(ABC):
@@ -163,8 +250,10 @@ class Command(ABC):
     def run(self, argv: Sequence[str] | None = None) -> int | None:
         """Parse arguments, configure logging, and run the command.
 
-        This operation raises `SystemExit` if the parser exits after reporting
-        an input or usage error.
+        Usage errors and invalid input, including a missing or unreadable
+        store, exit through `parser.error` with status 2. Messages, log
+        records, warnings, and debug tracebacks have nonprintable characters
+        escaped, because they can quote untrusted store content.
 
         Args:
             argv: Optional argument sequence. Defaults to `sys.argv`.
@@ -173,31 +262,32 @@ class Command(ABC):
             Optional process exit status.
 
         Raises:
-            KeyError: If the command raises this error in debug mode.
-            OSError: If the command raises this error in debug mode.
-            RuntimeError: If the command raises this error in debug mode.
-            ValueError: If the command raises this error in debug mode.
+            SystemExit: With status 1 after printing the traceback of an input
+                error in debug mode.
         """
         parser = self.build_parser()
         args = parser.parse_args(argv)
         self.validate_arguments(parser, args)
         self.configure_logging(parser=parser, args=args)
+        # Replacing the formatter rather than `showwarning` leaves warnings
+        # recorded by `warnings.catch_warnings(record=True)` unchanged.
+        saved_format_warning = warnings.formatwarning
+        warnings.formatwarning = format_escaped_warning
         try:
             return self.handle(args)
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
-            # Debug mode preserves tracebacks. Normal command-line use reports
-            # concise argparse errors with the same exit behavior as parsing.
-            # numcodecs reports Zarr format 2 checksum mismatches as
-            # RuntimeError, so data corruption is reported the same way.
+            # Normal command-line use reports concise argparse errors with the
+            # same exit behavior as parsing. numcodecs reports Zarr format 2
+            # checksum mismatches as RuntimeError, so data corruption is
+            # reported the same way.
             if args.loglevel == logging.DEBUG:
-                raise
-            # KeyError renders its key with quotes and no context.
-            message = (
-                f"not found: {exc.args[0]!r}"
-                if isinstance(exc, KeyError) and exc.args
-                else str(exc)
-            )
-            parser.error(message)
+                # The traceback quotes untrusted text. Print it escaped instead
+                # of letting the interpreter print it raw.
+                sys.stderr.write(escape_lines(traceback.format_exc()))
+                raise SystemExit(1) from exc
+            parser.error(error_message(exc))
+        finally:
+            warnings.formatwarning = saved_format_warning
 
     def configure_logging(
         self,
@@ -211,7 +301,10 @@ class Command(ABC):
             parser: Configured argument parser.
             args: Parsed command-line arguments.
         """
-        logging.basicConfig(format=self.log_format, level=args.loglevel)
+        formatter = EscapingFormatter(self.log_format)
+        console = logging.StreamHandler()
+        console.setFormatter(formatter)
+        logging.basicConfig(level=args.loglevel, handlers=[console])
         if args.log is None:
             return
 
@@ -223,7 +316,7 @@ class Command(ABC):
             )
 
         handler.setLevel(args.loglevel)
-        handler.setFormatter(logging.Formatter(self.log_format))
+        handler.setFormatter(formatter)
         logging.getLogger().addHandler(handler)
 
 
@@ -310,6 +403,9 @@ class ImportCommand(Command):
 
 __all__ = [
     "Command",
+    "EscapingFormatter",
     "ImportCommand",
+    "error_message",
+    "format_escaped_warning",
     "package_version",
 ]

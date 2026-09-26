@@ -577,7 +577,7 @@ class CollectionExportCommand(StoreOutputCommand):
         )
         self.write_output(
             args,
-            text=f"exported collection: {path}",
+            text=f"exported collection: {escape_text(str(path))}",
             value={"collection": args.name, "output": str(path)},
         )
         return 0

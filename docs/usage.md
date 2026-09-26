@@ -122,14 +122,15 @@ The import command can infer standard SigMF input from the file suffix. Use
 
 ### Text and JSON output
 
-Text output escapes every nonprintable character in store names, metadata, and
-validation messages. Control characters, such as the escape character and
-carriage return, appear as Python-style backslash escapes, for example `\x1b`
-and `\r`. A line feed in a name or message appears as `\n`, so each name,
-issue, and message occupies one output line. A file name that is not valid
-UTF-8 appears with escapes such as `\udcff`. Backslashes in names are not
-escaped, so text output is for display only. JSON output escapes every
-non-ASCII character, and its strings decode to the stored names.
+Text output escapes every nonprintable character in store names, metadata,
+validation messages, warnings, log messages, error messages, and `--debug`
+tracebacks. Control characters, such as the escape character and carriage
+return, appear as Python-style backslash escapes, for example `\x1b` and `\r`.
+A line feed in a name or message appears as `\n`, so each name, issue, and
+message occupies one output line. A file name that is not valid UTF-8
+appears with escapes such as `\udcff`. Backslashes in names are not escaped,
+so text output is for display only. JSON output escapes every non-ASCII
+character, and its strings decode to the stored names.
 
 With `--format json`, each `store` command prints one JSON object:
 
