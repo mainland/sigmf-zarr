@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from itertools import pairwise
+from typing import TypedDict
 
 import numpy as np
 import pytest
 
 from sigmf_zarr.viewer.overview import summarize_peaks, summarize_signal
+from sigmf_zarr.viewer.windows import WindowFunction
 
 
 def test_peak_envelope_preserves_bursts_across_blocks() -> None:
@@ -41,13 +43,18 @@ def test_peak_envelope_preserves_bursts_across_blocks() -> None:
 
 
 @pytest.mark.parametrize("complex_signal", [False, True])
+@pytest.mark.parametrize(
+    "window_function",
+    ["hann", "hamming", "blackman", "blackmanharris", "rectangular"],
+)
 def test_streaming_reduction_matches_full_signal(
-    complex_signal: bool,
+    complex_signal: bool, window_function: WindowFunction
 ) -> None:
-    """Time bins and component extrema must be independent of block sizes.
+    """Arbitrary block boundaries must preserve all frames and source extrema.
 
     Args:
         complex_signal: Whether to include independent quadrature samples.
+        window_function: Periodic window used by every complete FFT frame.
     """
     rng = np.random.default_rng(12)
     samples = rng.normal(size=2003)
@@ -58,7 +65,10 @@ def test_streaming_reduction_matches_full_signal(
         np.split(samples, [17, 266, 1266]),
         len(samples),
         bins=13,
+        fft_size=64,
+        overlap=0.75,
         iq_points=57,
+        window_function=window_function,
     )
     for index, (start, stop) in enumerate(
         zip(summary.edges[:-1], summary.edges[1:], strict=True)
@@ -74,11 +84,87 @@ def test_streaming_reduction_matches_full_signal(
     np.testing.assert_array_equal(
         summary.iq, samples[np.array([i * 2002 // 56 for i in range(57)])]
     )
+    taper = {
+        "hann": np.hanning(65)[:-1],
+        "hamming": np.hamming(65)[:-1],
+        "blackman": np.blackman(65)[:-1],
+        # Expand cos(2*x) and cos(3*x) into a polynomial in cos(x), giving an
+        # equivalent reference without calling the production window helper.
+        "blackmanharris": np.polynomial.polynomial.polyval(
+            np.cos(2 * np.pi * np.arange(64) / 64),
+            [0.21747, -0.45325, 0.28256, -0.04672],
+        ),
+        "rectangular": np.ones(64),
+    }[window_function]
+    assert summary.window_function == window_function
+    frames = np.lib.stride_tricks.sliding_window_view(samples, 64)[::16]
+    power = (
+        np.abs(
+            np.fft.fftshift(np.fft.fft(frames * taper, axis=1), axes=1)
+            / taper.sum()
+        )
+        ** 2
+    )
+    np.testing.assert_allclose(summary.spectrum, power.mean(axis=0))
+    rows = (
+        np.searchsorted(
+            summary.frame_edges, np.arange(len(frames)) * 16 + 32, side="right"
+        )
+        - 1
+    )
+    for row in range(13):
+        np.testing.assert_allclose(
+            summary.power[row], power[rows == row].mean(axis=0)
+        )
     for array in (
         summary.minimum,
         summary.maximum,
         summary.peak,
         summary.edges,
+        summary.power,
+        summary.spectrum,
         summary.iq,
     ):
         assert not array.flags.writeable
+
+
+class SignalSettings(TypedDict, total=False):
+    """Optional reduction settings passed to `summarize_signal`."""
+
+    bins: int
+    """Number of time bins in the overview."""
+    fft_size: int
+    """Number of samples in each Fourier transform."""
+    overlap: float
+    """Fraction of each frame shared with the next."""
+    iq_points: int
+    """Maximum number of I/Q points in the overview."""
+
+
+def test_reduction_handles_invalid_frames_and_input() -> None:
+    """Invalid frames must not poison valid spectral averages."""
+    samples = np.ones(128)
+    samples[1] = np.nan
+    result = summarize_signal([samples], 128, bins=2, fft_size=64, overlap=0)
+    assert np.isnan(result.power[0]).all()
+    assert np.isfinite(result.power[1]).all()
+    np.testing.assert_allclose(result.spectrum, result.power[1])
+    assert np.isnan(result.mean_power)
+    for blocks, count, message in (
+        ([samples], 129, "Signal blocks do not match"),
+        ([samples], 127, "Invalid signal block"),
+        ([np.ones(65537)], 65537, "Invalid signal block"),
+        ([np.ones((2, 3))], 6, "Invalid signal block"),
+        ([np.ones(4), np.ones(4, dtype=complex)], 8, "must use consistent"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            summarize_signal(blocks, count)
+    for settings, message in (
+        (SignalSettings(bins=0), "Invalid bins"),
+        (SignalSettings(fft_size=1), "Invalid fft_size"),
+        (SignalSettings(fft_size=8193), "Invalid fft_size"),
+        (SignalSettings(overlap=1), "Overlap must be between zero"),
+        (SignalSettings(iq_points=0), "Invalid iq_points"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            summarize_signal([samples], 128, **settings)
