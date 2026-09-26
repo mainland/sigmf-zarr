@@ -8,10 +8,12 @@ from sigmf_zarr.viewer.data import (
     DatasetCatalog,
     DatasetSource,
     RecordingInfo,
+    SampleWindow,
 )
 
 __all__ = [
     "DatasetCatalog",
     "DatasetSource",
     "RecordingInfo",
+    "SampleWindow",
 ]

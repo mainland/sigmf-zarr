@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from os import PathLike
@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from sigmf_zarr._dtype import is_integer_scalar
+from sigmf_zarr._dtype import _complex_from_iq, is_integer_scalar
 from sigmf_zarr.filtering import IndexFilter, filter_items
 from sigmf_zarr.indexes import (
     _read_index_selection,
@@ -23,6 +23,7 @@ from sigmf_zarr.query import IndexQuery
 from sigmf_zarr.readonly import ReadOnlyArray
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._common import store_location
+from sigmf_zarr.viewer.captures import item_capture_metadata
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,65 @@ class RecordingInfo:
             Item count, or one for an unbatched recording.
         """
         return self.shape[0] if self.batched else 1
+
+
+@dataclass(frozen=True)
+class SampleWindow:
+    """Selected samples and independent metadata snapshots for consumers."""
+
+    recording: str
+    """Recording name."""
+
+    item: int | None
+    """Original item position, or None for an unbatched recording."""
+
+    start: int
+    """Start position on the item's or recording's time axis."""
+
+    coordinates: dict[str, int]
+    """Selected positions on axes other than item, time, and iq."""
+
+    samples: npt.NDArray[Any]
+    """Read-only real or complex vector.
+
+    An iq axis is decoded as I + jQ.
+    """
+
+    metadata: JSONObject
+    """Resolved item JSON, or shared metadata for an unbatched recording."""
+
+    indexes: dict[str, JSONObject]
+    """Explicitly selected indexes with raw values, attributes, and labels."""
+
+    recording_metadata: JSONObject = field(default_factory=dict)
+    """Stored recording attributes, without item overrides."""
+
+    item_metadata: JSONObject | None = None
+    """Stored item bundle, or None when the item metadata array is absent."""
+
+    channel_metadata: JSONObject | None = None
+    """Selected channel attributes, or None without a channel axis."""
+
+    total_samples: int | None = None
+    """Full stored signal length, independent of the selected interval."""
+
+    @property
+    def signal_metadata(self) -> Mapping[str, object]:
+        """Metadata with capture coordinates adapted to the selected signal.
+
+        Returns:
+            Derived time-axis captures for a batched item, or the original
+            metadata for an unbatched signal or a window without source scopes.
+            Stored and resolved JSON snapshots remain unchanged.
+        """
+        if self.item is None or not self.recording_metadata:
+            return self.metadata
+        return item_capture_metadata(
+            self.metadata,
+            self.recording_metadata,
+            self.item_metadata,
+            self.item,
+        )
 
 
 def _index_values(
@@ -308,6 +368,142 @@ class DatasetSource:
                 for row, item in enumerate(positions)
             ]
 
+    def read_window(
+        self,
+        recording_name: str,
+        *,
+        item: int | None = None,
+        start: int = 0,
+        count: int = 1024,
+        coordinates: Mapping[str, int] | None = None,
+        indexes: Sequence[str] = (),
+    ) -> SampleWindow:
+        """Read one bounded time window and its metadata snapshots.
+
+        This operation raises `IndexError` if a selected coordinate is outside
+        its axis.
+
+        Args:
+            recording_name: Recording name.
+            item: Original item position. Required for batched recordings.
+            start: Nonnegative time-axis start.
+            count: Requested samples, from 1 through 65536. Clipped at the end.
+            coordinates: Explicit positions for every additional sample axis.
+            indexes: Explicit item indexes to include independently of JSON.
+
+        Returns:
+            Selected real or complex samples and metadata. Coordinates remain
+            relative to the source item. Metadata is not clipped or projected.
+
+        Raises:
+            ValueError: If the selection or sample layout is unsupported.
+        """
+        if type(count) is not int or not 1 <= count <= 65536:
+            raise ValueError("Window count must be between 1 and 65536")
+        coordinates = dict(coordinates or {})
+        with self._recording(recording_name) as recording:
+            selection = _selection(recording, item, start, count, coordinates)
+            samples = _read_samples(recording, selection)
+            samples.setflags(write=False)
+            metadata = (
+                recording.resolved_item_metadata(item)
+                if item is not None
+                else recording.metadata()
+            )
+            values = _index_values(
+                recording, indexes, [item] if item is not None else []
+            )
+            selected = {
+                key: {
+                    **column[0],
+                    "attributes": dict(recording.index(key).attrs),
+                }
+                for key, column in values.items()
+            }
+            return SampleWindow(
+                recording_name,
+                item,
+                start,
+                coordinates,
+                samples,
+                json_object(metadata, name="metadata"),
+                selected,
+                recording_metadata=json_object(
+                    recording.metadata(), name="recording metadata"
+                ),
+                item_metadata=(
+                    recording.get_item_metadata(item)
+                    if item is not None and recording.has_item_metadata
+                    else None
+                ),
+                channel_metadata=(
+                    json_object(
+                        recording.channel_metadata(coordinates["channel"]),
+                        name="channel metadata",
+                    )
+                    if "channel" in coordinates
+                    else None
+                ),
+                total_samples=recording.samples.shape[
+                    recording.runtime_axes.index("time")
+                ],
+            )
+
+
+def _read_samples(
+    recording: SigMFRecording, selection: tuple[int | slice, ...]
+) -> npt.NDArray[Any]:
+    """Decode a named-axis selection into a detached real or complex vector.
+
+    This operation raises `ValueError` if the stored sample type is
+    unsupported.
+
+    Args:
+        recording: Structurally opened recording.
+        selection: Validated basic selection.
+
+    Returns:
+        Detached decoded samples.
+    """
+    return _decode_samples(recording, np.asarray(recording.samples[selection]))
+
+
+def _decode_samples(
+    recording: SigMFRecording, samples: npt.NDArray[Any]
+) -> npt.NDArray[Any]:
+    """Convert stored samples into a detached real or complex vector.
+
+    Args:
+        recording: Structurally opened recording.
+        samples: Stored values of a scalar selection, which keeps only the time
+            axis and an optional iq axis.
+
+    Returns:
+        Detached decoded samples.
+
+    Raises:
+        ValueError: If the stored sample type is unsupported.
+    """
+    # Scalar selections removed all other axes. Recover I/Q's position from
+    # stored axis order, which need not place it before time.
+    remaining = [a for a in recording.runtime_axes if a in {"iq", "time"}]
+    if "iq" in remaining:
+        if samples.dtype.kind not in {"i", "u", "f"}:
+            raise ValueError("An iq axis requires real numeric samples")
+        iq = np.moveaxis(samples, remaining.index("iq"), 0)
+        # Promote integer components before downstream magnitude and power
+        # calculations so their arithmetic cannot overflow the stored dtype.
+        iq = iq.astype(np.float64, copy=False)
+        samples = _complex_from_iq(iq[0], iq[1])
+    elif samples.dtype.kind in {"i", "u", "f", "c"}:
+        dtype = np.complex128 if np.iscomplexobj(samples) else np.float64
+        samples = samples.astype(dtype)
+    else:
+        raise ValueError(
+            "Viewer samples must be real or complex numeric values"
+        )
+    return samples
+
 
 def _position(value: int, length: int, axis: str) -> int:
     """Validate a nonnegative integer coordinate.
@@ -328,3 +524,54 @@ def _position(value: int, length: int, axis: str) -> int:
     if not 0 <= value < length:
         raise IndexError(f"{axis} position is out of range")
     return int(value)
+
+
+def _selection(
+    recording: SigMFRecording,
+    item: int | None,
+    start: int,
+    count: int,
+    coordinates: Mapping[str, int],
+) -> tuple[int | slice, ...]:
+    """Build a slice using named axes without assuming I/Q storage order.
+
+    This operation raises `IndexError` if a selected coordinate is outside its
+    axis.
+
+    Args:
+        recording: Selected recording.
+        item: Optional item position.
+        start: Window start.
+        count: Requested window length.
+        coordinates: Additional axis selections.
+
+    Returns:
+        Basic indexing tuple that reads only the selected window.
+
+    Raises:
+        ValueError: If required coordinates or I/Q layout are unsupported.
+    """
+    axes = dict(
+        zip(recording.runtime_axes, recording.samples.shape, strict=True)
+    )
+    extra = set(axes) - {"item", "time", "iq"}
+    if set(coordinates) != extra:
+        raise ValueError(
+            f"Select exactly these additional axes: {sorted(extra)}"
+        )
+    if recording.batched != (item is not None):
+        raise ValueError("Select an item only for batched recordings")
+    if "iq" in axes and axes["iq"] != 2:
+        raise ValueError("The iq axis must contain exactly I and Q")
+    _position(start, axes["time"], "time")
+    result: list[int | slice] = []
+    for axis, length in axes.items():
+        if axis == "time":
+            result.append(slice(start, min(start + count, length)))
+        elif axis == "iq":
+            result.append(slice(None))
+        else:
+            value = item if axis == "item" else coordinates[axis]
+            assert value is not None
+            result.append(_position(value, length, axis))
+    return tuple(result)

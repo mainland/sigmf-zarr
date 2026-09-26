@@ -141,6 +141,79 @@ def test_descriptor_reads_do_not_scan_payload(
     assert info.indexes["class"]["field"] == "test:class"
 
 
+def test_window_uses_named_axes_and_preserves_metadata(
+    source: DatasetSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read one channel and a bounded time range without projecting labels.
+
+    Args:
+        source: Example data source.
+        monkeypatch: Patch fixture.
+    """
+    original = Array.__getitem__
+    reads: list[object] = []
+
+    def read(
+        array: Array[Any], selection: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Observe access during the test.
+
+        Args:
+            array: Array being observed.
+            selection: Array selection.
+            *args: Additional positional selection arguments.
+            **kwargs: Additional keyword selection arguments.
+
+        Returns:
+            Observed operation result.
+        """
+        if array.path.endswith("samples"):
+            reads.append(selection)
+        return original(array, selection, *args, **kwargs)
+
+    monkeypatch.setattr(Array, "__getitem__", read)
+    window = source.read_window(
+        "rec",
+        item=0,
+        start=2,
+        count=3,
+        coordinates={"channel": 1},
+        indexes=["class"],
+    )
+    np.testing.assert_array_equal(
+        window.samples, [10 + 11j, 14 + 15j, 18 + 19j]
+    )
+    assert reads == [(0, slice(2, 5), 1, slice(None))]
+    assert nested(window.metadata, "global")["test:class"] == "JSON"
+    assert (
+        nested(window.recording_metadata, "global")["test:class"] == "shared"
+    )
+    assert window.item_metadata == {"global": {"test:class": "JSON"}}
+    assert window.channel_metadata is not None
+    assert window.channel_metadata["test:receiver"] == "B"
+    assert "indexes" not in window.metadata
+    assert "test:receiver" not in nested(window.metadata, "global")
+    nested(window.metadata, "global")["test:class"] = "changed"
+    assert nested(window.item_metadata, "global")["test:class"] == "JSON"
+    assert (
+        nested(window.recording_metadata, "global")["test:class"] == "shared"
+    )
+    other = source.read_window("rec", item=1, coordinates={"channel": 0})
+    assert other.item_metadata == {}
+    assert other.channel_metadata is not None
+    assert other.channel_metadata["test:receiver"] == "A"
+    continuous = source.read_window("continuous")
+    assert continuous.item_metadata is None
+    assert continuous.channel_metadata is None
+    assert window.indexes["class"]["label"] == "BPSK"
+    assert not window.samples.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        window.samples[0] = 0
+    assert source.read_window(
+        "rec", item=0, start=7, count=99, coordinates={"channel": 0}
+    ).samples.shape == (1,)
+
+
 def test_page_preserves_original_positions_and_avoids_json(
     source: DatasetSource, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -191,5 +264,21 @@ def test_unbatched_and_selection_errors(source: DatasetSource) -> None:
     Args:
         source: Example data source.
     """
+    assert source.describe("continuous").item_count == 1
+    np.testing.assert_array_equal(
+        source.read_window("continuous").samples, [3 + 4j] * 8
+    )
     with pytest.raises(ValueError, match="batched"):
         source.filter("continuous")
+    for kwargs, message in (
+        ({"item": 0}, "Select an item only"),
+        ({"count": 65537}, "Window count must be between"),
+        ({"count": 0}, "Window count must be between"),
+        ({"coordinates": {"channel": 0}}, "Select exactly these"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            source.read_window("continuous", **kwargs)
+    with pytest.raises(IndexError):
+        source.read_window("continuous", start=8)
+    with pytest.raises(ValueError, match="Select an item"):
+        source.read_window("rec", coordinates={"channel": 0})
