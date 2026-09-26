@@ -128,6 +128,51 @@ def sigmf_sample_axes(
     return ("time",)
 
 
+def _iter_import_sample_chunks(
+    sigmf_file: SigMFFile,
+    *,
+    chunk_size: int,
+) -> Iterator[npt.NDArray[Any]]:
+    """Read bounded sample chunks without scaling or narrowing components.
+
+    Args:
+        sigmf_file: Open standard SigMF recording.
+        chunk_size: Maximum number of time samples per chunk.
+
+    Yields:
+        Logical sample tensors with time as the final axis.
+
+    Raises:
+        ValueError: If the source has no dataset or ends before its declared
+            sample count.
+    """
+    datatype = sigmf_file.get_global_field("core:datatype")
+    info = dtype_info(datatype)
+    if sigmf_file.data_file is None:
+        raise ValueError("SigMF import requires a dataset file")
+    num_channels = int(sigmf_file.num_channels)
+    sample_count = int(sigmf_file.sample_count)
+    integer_iq = info["is_complex"] and info["is_fixedpoint"]
+    storage_dtype = np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
+    with Path(sigmf_file.data_file).open("rb") as handle:
+        handle.seek(int(getattr(sigmf_file, "data_offset", 0)))
+        for start in range(0, sample_count, chunk_size):
+            length = min(chunk_size, sample_count - start)
+            count = length * num_channels * (2 if integer_iq else 1)
+            raw = np.fromfile(handle, dtype=storage_dtype, count=count)
+            if raw.size != count:
+                raise ValueError("SigMF dataset ended before its sample count")
+            if integer_iq:
+                if num_channels > 1:
+                    yield raw.reshape(length, num_channels, 2).transpose(
+                        1, 2, 0
+                    )
+                else:
+                    yield raw.reshape(length, 2).T
+            else:
+                yield coerce_sigmf_samples(raw, num_channels=num_channels)
+
+
 def sigmf_dtype_to_zarr(
     datatype: str,
 ) -> tuple[np.dtype[Any], tuple[int, ...]]:
@@ -985,6 +1030,148 @@ def _publish_new_sigmf_pair(
         except FileNotFoundError:
             pass
         raise
+
+
+def _validate_import_metadata(metadata: JSONObject) -> None:
+    """Reject input structures that the sample-only importer cannot retain.
+
+    Args:
+        metadata: Original standard SigMF metadata document.
+
+    Raises:
+        ValueError: If conversion would omit metadata or non-sample bytes, or
+            the source uses the reserved `sigmf-zarr` namespace.
+    """
+    extra = sorted(set(metadata) - {"global", "captures", "annotations"})
+    if extra:
+        raise ValueError(f"Unsupported SigMF top-level metadata: {extra}")
+    global_info = json_object(metadata.get("global"), name="global")
+    _validate_import_zarr_namespace(global_info)
+    captures = json_object_list(metadata.get("captures"), name="captures")
+    dataset = global_info.get("core:dataset")
+    if dataset is not None and (
+        not isinstance(dataset, str)
+        or not dataset
+        or Path(dataset).name != dataset
+        or "\\" in dataset
+        or dataset in {".", ".."}
+    ):
+        raise ValueError("core:dataset must name a file in the same directory")
+    if global_info.get("core:metadata_only"):
+        raise ValueError("Metadata-only SigMF import is not supported")
+    if global_info.get("core:trailing_bytes") or any(
+        capture.get("core:header_bytes") for capture in captures
+    ):
+        raise ValueError(
+            "SigMF datasets with header or trailing bytes are not supported"
+        )
+
+
+def _validate_import_zarr_namespace(global_info: JSONObject) -> None:
+    """Reject source fields that the store would replace on import.
+
+    Args:
+        global_info: Source global metadata.
+
+    Raises:
+        ValueError: If the source has `sigmf-zarr:*` global fields or a
+            `sigmf-zarr` extension declaration other than the canonical one.
+    """
+    namespace = SigMFRecording.ZARR_EXTENSION_NAMESPACE
+    reserved = sorted(
+        key for key in global_info if key.startswith(f"{namespace}:")
+    )
+    if reserved:
+        raise ValueError(
+            f"SigMF import does not accept reserved {namespace!r} global "
+            f"fields: {reserved}"
+        )
+    extensions = global_info.get("core:extensions")
+    if not isinstance(extensions, list):
+        return
+    declarations = [
+        entry
+        for entry in extensions
+        if isinstance(entry, dict) and entry.get("name") == namespace
+    ]
+    canonical = SigMFRecording._zarr_extension_declaration()
+    # Compare serialized JSON so that `1` does not match `true`.
+    expected = json.dumps(canonical, sort_keys=True)
+    if len(declarations) > 1 or any(
+        json.dumps(entry, sort_keys=True) != expected for entry in declarations
+    ):
+        raise ValueError(
+            f"SigMF import accepts only the canonical {namespace!r} "
+            f"extension declaration {canonical!r}"
+        )
+
+
+def _import_data_path(meta_path: Path, global_metadata: JSONObject) -> Path:
+    """Locate and check the dataset file of a standard SigMF recording.
+
+    A conforming dataset file shares the stem of `meta_path`, which the caller
+    named, so a symbolic link to it is followed. A non-conforming
+    `core:dataset` value names a file that the caller did not name, so it must
+    be a regular file and not a symbolic link.
+
+    Args:
+        meta_path: Source `.sigmf-meta` path.
+        global_metadata: Source global metadata with a validated `core:dataset`
+            value, if any.
+
+    Returns:
+        Dataset path. It may be missing, which sigmf-python reports.
+
+    Raises:
+        ValueError: If the dataset exists and is not a regular file, or a
+            `core:dataset` file is a symbolic link.
+    """
+    dataset = global_metadata.get("core:dataset")
+    if isinstance(dataset, str):
+        data_path = meta_path.parent / dataset
+        description = "core:dataset file"
+        status = os.lstat
+    else:
+        data_path = meta_path.parent / (
+            meta_path.name.removesuffix(".sigmf-meta") + ".sigmf-data"
+        )
+        description = "SigMF dataset"
+        status = os.stat
+    try:
+        mode = status(data_path).st_mode
+    except FileNotFoundError:
+        return data_path
+    if not stat.S_ISREG(mode):
+        raise ValueError(
+            f"{description} {str(data_path)!r} is not a regular file"
+        )
+    return data_path
+
+
+def _import_sample_count(data_path: Path, sample_bytes: int) -> int | None:
+    """Count the samples of a source dataset, which must hold at least one.
+
+    Args:
+        data_path: Source dataset path.
+        sample_bytes: Dataset bytes per sample across all channels.
+
+    Returns:
+        Number of complete samples, or `None` if the dataset is missing.
+
+    Raises:
+        ValueError: If the dataset exists and is shorter than one sample.
+    """
+    try:
+        size = data_path.stat().st_size
+    except FileNotFoundError:
+        # sigmf-python reports the missing dataset.
+        return None
+    if size < sample_bytes:
+        raise ValueError(
+            f"SigMF dataset {str(data_path)!r} holds no complete sample. "
+            "SigMF-Zarr recordings need at least one sample"
+        )
+    return size // sample_bytes
 
 
 def import_sigmf(
