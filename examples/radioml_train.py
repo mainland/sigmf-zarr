@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from torch import nn
 
 from sigmf_zarr import SigMFZarrStore, capture_inputs
 from sigmf_zarr.indexes import validate_categorical_values
@@ -112,3 +113,51 @@ def create_split(
             ),
             flush=True,
         )
+
+
+def make_model(class_count: int, sample_count: int = 128) -> nn.Sequential:
+    """Construct the RadioML VT-CNN2 architecture with raw-logit output.
+
+    The reference is O'Shea, Corgan, and Clancy's RadioML VT-CNN2 example. See
+    docs/pytorch.md for the source and training-protocol differences.
+
+    Args:
+        class_count: Number of source modulation labels.
+        sample_count: Fixed number of time samples per item.
+
+    Returns:
+        Model mapping (batch, 2, time) I/Q tensors to class logits. Two padded
+        convolutions increase the time extent by four samples.
+
+    Raises:
+        ValueError: If either dimension is nonpositive.
+    """
+    if class_count < 1 or sample_count < 1:
+        raise ValueError("Class and sample counts must be positive")
+    # Treat I/Q as a two-row image with one input channel. The second kernel
+    # spans both rows. Each width-3 convolution adds two time samples because
+    # its padding is two per side, giving 80 * (sample_count + 4) features.
+    model = nn.Sequential(
+        nn.Unflatten(1, (1, 2)),
+        nn.Conv2d(1, 256, kernel_size=(1, 3), padding=(0, 2)),
+        nn.ReLU(),
+        nn.Dropout(0.5),
+        nn.Conv2d(256, 80, kernel_size=(2, 3), padding=(0, 2)),
+        nn.ReLU(),
+        nn.Dropout(0.5),
+        nn.Flatten(),
+        nn.Linear(80 * (sample_count + 4), 256),
+        nn.ReLU(),
+        nn.Dropout(0.5),
+        nn.Linear(256, class_count),
+    )
+    for layer in model:
+        if isinstance(layer, nn.Conv2d):
+            nn.init.xavier_uniform_(layer.weight)
+        elif isinstance(layer, nn.Linear):
+            nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")
+        else:
+            continue
+        assert layer.bias is not None
+        nn.init.zeros_(layer.bias)
+    return model
