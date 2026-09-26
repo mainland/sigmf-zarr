@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import functools
-import inspect
 import os
 import shutil
 import stat
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from os import PathLike
 from pathlib import Path
 
@@ -24,58 +24,77 @@ from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._common import store_location
 from sigmf_zarr.store._local import backend_local_root
 
+# Directories that `open_import_store` created during the innermost importer
+# call, with the identity each had when it was created.
+_created_targets: ContextVar[list[tuple[Path, os.stat_result]] | None] = (
+    ContextVar("_created_targets", default=None)
+)
+
 
 def remove_new_store_on_failure[**P, R](
     importer: Callable[P, R],
 ) -> Callable[P, R]:
-    """Remove a local target store that a failed import created.
+    """Remove a local target directory that a failed import created.
 
-    The wrapped importer names its target store with a `store_path` parameter.
-    If nothing exists at that local path when the import starts and the import
-    raises, the directory created at that path is removed before the exception
-    propagates. An existing store or directory is never removed, because
-    recording rollback inside the importer restores it. A store named by a URL
-    is never removed.
+    The wrapped importer must open its target store with `open_import_store`.
+    That function records the device and inode numbers of a directory that it
+    creates. If the import raises, the wrapper removes the directory only while
+    the target path still names that same directory. An existing store or
+    directory is never removed, because recording rollback inside the importer
+    restores it. A store named by a URL is never removed.
 
     Args:
-        importer: Import function with a `store_path` parameter.
+        importer: Import function that opens its target store with
+            `open_import_store`.
 
     Returns:
         Import function with the same signature.
     """
-    signature = inspect.signature(importer)
 
     @functools.wraps(importer)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        store_path = signature.bind(*args, **kwargs).arguments["store_path"]
-        location = (
-            store_location(store_path)
-            if isinstance(store_path, str | PathLike)
-            else None
-        )
-        new_target = location if isinstance(location, Path) else None
-        if new_target is not None and (
-            new_target.exists() or new_target.is_symlink()
-        ):
-            new_target = None
+        created: list[tuple[Path, os.stat_result]] = []
+        token = _created_targets.set(created)
         try:
             return importer(*args, **kwargs)
         except BaseException as exc:
-            if (
-                new_target is not None
-                and new_target.is_dir()
-                and not new_target.is_symlink()
-            ):
-                try:
-                    shutil.rmtree(new_target)
-                except OSError as cleanup_exc:
-                    exc.add_note(
-                        "Could not remove the new store "
-                        f"{str(new_target)!r}: {cleanup_exc}"
-                    )
+            for path, identity in created:
+                _remove_created_directory(path, identity, exc)
             raise
+        finally:
+            _created_targets.reset(token)
 
     return wrapper
+
+
+def _remove_created_directory(
+    path: Path, identity: os.stat_result, exc: BaseException
+) -> None:
+    """Remove a directory while it is the one that the import created.
+
+    Args:
+        path: Directory that `open_import_store` created.
+        identity: `lstat` result recorded when the directory was created.
+        exc: Import failure, which receives a note if removal fails.
+    """
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as cleanup_exc:
+        exc.add_note(
+            f"Could not inspect the new store {str(path)!r}: {cleanup_exc}"
+        )
+        return
+    # Another process may have replaced the directory since its creation.
+    if not os.path.samestat(current, identity):
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError as cleanup_exc:
+        exc.add_note(
+            f"Could not remove the new store {str(path)!r}: {cleanup_exc}"
+        )
 
 
 def open_import_store[T](
@@ -91,7 +110,9 @@ def open_import_store[T](
     With `overwrite_store`, the target must be absent, an empty directory, or a
     SigMF-Zarr root, and a local target must neither equal nor contain an
     import source. `resolve_storage` runs before the target is replaced, so
-    invalid storage options leave the target unchanged.
+    invalid storage options leave the target unchanged. A local target
+    directory that this function creates is recorded for removal by
+    `remove_new_store_on_failure`.
 
     This operation raises `ValueError` if `overwrite_store` names a target that
     may not be replaced, `resolve_storage` rejects the options, or an existing
@@ -129,7 +150,7 @@ def open_import_store[T](
 
 
 def _create_target_directory(location: Path) -> None:
-    """Create a missing local target directory.
+    """Create a missing local target directory and record its identity.
 
     Args:
         location: Local target store path.
@@ -142,6 +163,9 @@ def _create_target_directory(location: Path) -> None:
     except FileExistsError:
         # Another process created the target after the check above.
         return
+    created = _created_targets.get()
+    if created is not None:
+        created.append((location, location.lstat()))
 
 
 def _store_to_replace(

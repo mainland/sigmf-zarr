@@ -91,10 +91,12 @@ sigmf-zarr import sigmf input.sigmf store.zarr
 All import commands share `SOURCE`, `STORE`, `--recording-name`,
 `--overwrite-store`, `--overwrite-recording`, and `--zarr-format`. Archive
 import rejects `--recording-name` because each recording keeps its archive
-name. When the target store already exists, its Zarr format is detected
-automatically. New stores use Zarr format 3 by default. Pass `--zarr-format 2`
-when creating a new store for a downstream tool that requires the Zarr format 2
-layout:
+name. Archive import also accepts `--overwrite-collection`, which replaces an
+existing collection with the same name as the archive collection. Without it,
+an existing collection is an error. When the target store already exists, its
+Zarr format is detected automatically. New stores use Zarr format 3 by default.
+Pass `--zarr-format 2` when creating a new store for a downstream tool that
+requires the Zarr format 2 layout:
 
 ```bash
 sigmf-zarr import sigmf input.sigmf-meta store.zarr --zarr-format 2
@@ -836,6 +838,10 @@ does not require materializing the complete dataset. Export regenerates the
 dataset reference for its output files and preserves dotted recording names
 and collection membership in archives.
 
+Import names a recording after its source file without the SigMF suffix, so
+`rec.sigmf-meta` and `rec.sigmf-data` both import as `rec`. An explicit empty
+`recording_name` is an error.
+
 Import retains the source `core:version`, capture timestamps, annotations, and
 namespaced fields within the three standard metadata sections. Collection
 versions and custom fields are also retained when the collection is selected
@@ -844,16 +850,37 @@ layout, or metadata-file bytes. Export may insert default `core:num_channels`
 and `core:offset` values, removes `core:dataset` for its conforming output pair,
 and regenerates dataset and collection stream hashes.
 
+Import checks the source metadata against the SigMF schema and the sample-index
+checks that default export applies, so every imported recording can be
+exported. For example, import rejects captures that are not ordered by
+`core:sample_start`, a `core:sample_rate` above the schema maximum, an integral
+floating-point value such as `0.0` for `core:sample_start`,
+`core:sample_count`, or `core:offset`, and a capture or annotation that extends
+past the last sample.
+
+Import reads the metadata file and the conforming `.sigmf-data` file that the
+caller names, and follows symbolic links to them. A non-conforming
+`core:dataset` value names a file that the caller did not name, so that file
+must be a regular file and must not be a symbolic link. A dataset that is not a
+regular file, such as a directory or a named pipe, is an error in either case.
+
 Import rejects metadata-only inputs, datasets with nonzero `core:header_bytes`
-or `core:trailing_bytes`, and extension-defined top-level objects. Import also
-rejects `sigmf-zarr:*` fields in global metadata and a `sigmf-zarr` extension
-declaration that differs from the one that SigMF-Zarr writes, because the store
-derives these fields from its sample array. Archive import also rejects
-auxiliary files, multiple collections, top-level `.sigmf-collection` objects
-other than `collection`, extra fields in `core:streams` entries, and stream
-names with path components. These checks run before destination creation.
-Export rejects header/footer metadata because it writes sample-only datasets.
-These limits mean conversion supports a subset of SigMF rather than every valid
+or `core:trailing_bytes`, datasets without a complete sample, and
+extension-defined top-level objects. SigMF-Zarr recordings need at least one
+sample. Import also rejects `sigmf-zarr:*` fields in global metadata,
+captures, and annotations, and a `sigmf-zarr` extension declaration that
+differs from the one that SigMF-Zarr writes, because the store derives these
+fields from its sample array. Archive import also rejects auxiliary files,
+multiple collections, top-level `.sigmf-collection` objects other than
+`collection`, extra fields in `core:streams` entries, stream names with
+path components, and two streams that name the same recording. The collection
+object must satisfy the SigMF collection schema, except for `core:streams`. The
+schema bundled with sigmf-python describes stream entries as arrays, while the
+SigMF specification uses objects with `name` and `hash` fields. Archive export
+applies the same collection checks. Metadata that nests JSON values too deeply
+to parse is an error. These checks run before destination creation. Export
+rejects header/footer metadata because it writes sample-only datasets. These
+limits mean conversion supports a subset of SigMF rather than every valid
 SigMF representation.
 
 Sample starts use absolute indices. For a recording with `core:offset` equal to
@@ -863,8 +890,28 @@ through 1004, with an exclusive end for nonempty spans.
 Import verifies that the reconstructed standard dataset bytes match the source
 `core:sha512` and stores that digest. If the declared digest is stale or
 conversion cannot preserve the source bytes exactly, import raises `ValueError`
-instead of retaining a misleading digest. Export adds `core:sha512` when it is
+instead of retaining a misleading digest. Import also raises `ValueError` for
+an unreadable archive, an archive member that the `tarfile` `data` extraction
+filter rejects, and a recording that sigmf-python cannot read, such as one
+whose `core:dataset` file is missing. Export adds `core:sha512` when it is
 absent and rejects a stored digest that does not match the bytes being written.
+
+A `.sigmf` archive must be an uncompressed tar file. Archive import raises
+`ValueError` for a gzip, bzip2, xz, or Zstandard stream, and checks every member
+before it extracts any. It reads member headers itself and requires each header
+to follow the previous one, so a malformed header cannot make parsing loop. It
+rejects sparse files, members other than regular files and directories, such as
+symbolic links, hard links, and device files, members with an absolute name, a
+`..` component, or a NUL character, two regular files with the same name, a
+name that is both a regular file and a directory, and a directory with a SigMF
+file suffix. A member name that the file system cannot hold, such as one that
+is too long, is also a `ValueError`. Archive import also rejects an archive
+whose regular files declare more bytes than the archive holds, and an archive
+that would create more files and directories, including implied parent
+directories, than it has 512-byte blocks. The extracted file data is therefore
+no larger than the archive. Each directory can still occupy a file-system block
+and an inode, so a directory needs up to about eight times its 512-byte header
+on a file system with 4 KiB blocks.
 
 Archive import also verifies `.sigmf-collection` stream hashes against the
 referenced metadata files. A standalone `.sigmf-meta` file has no standard
@@ -964,11 +1011,13 @@ that directory when it creates it, and removes the directory only while the
 path still names the same directory. Import never removes a store or directory
 that existed before the import or that another process created.
 
-Archive import retains backups until every recording, collection, and hash
-update succeeds. Import moves each replaced recording or collection to a backup
-directory beside the store, on the same filesystem, rather than copying it.
-Archive import first extracts the complete archive into the system temporary
-directory, which must have space for the extracted files.
+Archive import rejects an existing collection with the same name as the archive
+collection unless `overwrite_collection=True` is given. Archive import retains
+backups until every recording, collection, and hash update succeeds. Import
+moves each replaced recording or collection to a backup directory beside the
+store, on the same filesystem, rather than copying it. Archive import first
+extracts the complete archive into the system temporary directory, which must
+have space for the extracted files.
 
 An explicit `overwrite_store=True` replaces an existing SigMF-Zarr store at the
 destination and does not preserve its previous contents. The destination must
