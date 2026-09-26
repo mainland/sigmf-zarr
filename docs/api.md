@@ -204,6 +204,16 @@ for constructor options, transforms, worker handling, and validation.
    :members:
 ```
 
+## Index queries
+
+The core query module has no optional dependencies. See [Index queries](query.md)
+for language syntax and execution semantics.
+
+```{eval-rst}
+.. automodule:: sigmf_zarr.query
+   :members:
+```
+
 ## Experiment manifests
 
 ```{eval-rst}
