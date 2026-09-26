@@ -80,7 +80,9 @@ declared item.
 
 CSPB directory import rejects symbolic links anywhere in the source tree, so
 an extracted dataset cannot pull other local files into a store. A source
-path that the caller names may itself be a link.
+path that the caller names may itself be a link. SigMF import follows the
+paths that the caller names, but rejects a `core:dataset` file that is a link
+or not a regular file.
 
 With `overwrite_store`, an importer replaces only an absent target, an empty
 directory, or a SigMF-Zarr store, and refuses a local target that equals or

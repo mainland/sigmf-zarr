@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import os
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
+import sigmf_zarr.sigmf as sigmf_module
 from sigmf_zarr import SigMFZarrStore, export_sigmf, export_sigmf_archive
 
 
@@ -80,6 +84,108 @@ def test_archive_retains_dots_in_target_stem(
     assert archive.is_file()
 
 
+@pytest.mark.parametrize("suffix", [".sigmf-meta", ".sigmf-data"])
+def test_overwrite_rejects_directory_at_recording_target(
+    store: SigMFZarrStore, tmp_path: Path, suffix: str
+) -> None:
+    """Overwrite replaces target files but never deletes a directory.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        suffix: Target whose path holds a directory.
+    """
+    directory = (tmp_path / "out").with_suffix(suffix)
+    directory.mkdir()
+    (directory / "precious.txt").write_text("keep")
+    with pytest.raises(ValueError, match="not a regular file"):
+        export_sigmf(store, "a", tmp_path / "out", overwrite=True)
+    assert (directory / "precious.txt").read_text() == "keep"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        directory.name,
+        "store.zarr",
+    ]
+
+
+def test_overwrite_replaces_symbolic_link_at_recording_target(
+    store: SigMFZarrStore, tmp_path: Path
+) -> None:
+    """Overwrite replaces a symbolic link itself, not its target.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+    """
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    link = tmp_path / "out.sigmf-data"
+    link.symlink_to(linked, target_is_directory=True)
+    export_sigmf(store, "a", tmp_path / "out", overwrite=True)
+    assert not link.is_symlink()
+    assert link.is_file()
+    assert linked.is_dir()
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+@pytest.mark.parametrize("planted", ["out.sigmf-meta", "out.sigmf-data"])
+def test_export_never_replaces_target_created_during_export(
+    store: SigMFZarrStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hard_links: bool,
+    planted: str,
+) -> None:
+    """Publication refuses a file created after the existence check.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+        hard_links: Whether the file system supports hard links.
+        planted: Target that another writer creates during export.
+    """
+    if not hard_links:
+
+        def no_link(*args: Any, **kwargs: Any) -> None:
+            """Fail as a file system without hard links does.
+
+            Args:
+                *args: Ignored positional arguments.
+                **kwargs: Ignored keyword arguments.
+
+            Raises:
+                OSError: Always.
+            """
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        monkeypatch.setattr(os, "link", no_link)
+    write = sigmf_module._write_sigmf_data_file
+
+    def write_and_plant(*args: Any, **kwargs: Any) -> str:
+        """Write the data file while another writer claims a target.
+
+        Args:
+            *args: Positional `_write_sigmf_data_file` arguments.
+            **kwargs: Keyword `_write_sigmf_data_file` arguments.
+
+        Returns:
+            Digest of the written data.
+        """
+        (tmp_path / planted).write_text("other writer")
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(
+        sigmf_module, "_write_sigmf_data_file", write_and_plant
+    )
+    with pytest.raises(ValueError, match="already exist"):
+        export_sigmf(store, "a", tmp_path / "out")
+    assert (tmp_path / planted).read_text() == "other writer"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        planted,
+        "store.zarr",
+    ]
+
+
 @pytest.mark.parametrize(
     "target", ["", ".", "..", "out/..", "out/.", "out/", "./.", "out//"]
 )
@@ -110,3 +216,123 @@ def test_export_rejects_targets_without_a_file_name(
     ]
     assert [path.name for path in work.iterdir()] == ["out"]
     assert list((work / "out").iterdir()) == []
+
+
+def test_replacement_keeps_a_directory_created_during_export(
+    store: SigMFZarrStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory that appears at a target after the check is restored.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    write = sigmf_module._write_sigmf_data_file
+    planted = tmp_path / "out.sigmf-meta"
+
+    def write_and_plant(*args: Any, **kwargs: Any) -> str:
+        """Write the data file while another writer creates a directory.
+
+        Args:
+            *args: Positional `_write_sigmf_data_file` arguments.
+            **kwargs: Keyword `_write_sigmf_data_file` arguments.
+
+        Returns:
+            Digest of the written data.
+        """
+        planted.mkdir()
+        (planted / "precious.txt").write_text("other writer")
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(
+        sigmf_module, "_write_sigmf_data_file", write_and_plant
+    )
+    with pytest.raises(ValueError, match="changed during export"):
+        export_sigmf(store, "a", tmp_path / "out", overwrite=True)
+    assert (planted / "precious.txt").read_text() == "other writer"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "out.sigmf-meta",
+        "store.zarr",
+    ]
+
+
+def test_interrupted_replacement_restores_the_previous_pair(
+    store: SigMFZarrStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupt during publication rolls back and then propagates.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    export_sigmf(store, "a", tmp_path / "out")
+    before = {
+        name: (tmp_path / name).read_bytes()
+        for name in ("out.sigmf-meta", "out.sigmf-data")
+    }
+    replace = Path.replace
+
+    def interrupt_install(self: Path, target: Path) -> Path:
+        """Interrupt installation of the new data file.
+
+        Args:
+            self: Path being moved.
+            target: Destination path.
+
+        Returns:
+            Destination path.
+
+        Raises:
+            KeyboardInterrupt: When the new data file is installed.
+        """
+        if Path(
+            target
+        ).name == "out.sigmf-data" and ".sigmf-zarr-export-" in str(self):
+            raise KeyboardInterrupt
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", interrupt_install)
+    with pytest.raises(KeyboardInterrupt):
+        export_sigmf(store, "b", tmp_path / "out", overwrite=True)
+    monkeypatch.undo()
+    assert {name: (tmp_path / name).read_bytes() for name in before} == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "out.sigmf-data",
+        "out.sigmf-meta",
+        "store.zarr",
+    ]
+
+
+def test_interrupted_new_publication_leaves_no_data_file(
+    store: SigMFZarrStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupt between the two new files removes the data file.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    link = os.link
+
+    def interrupt_metadata(source: Any, target: Any, **kwargs: Any) -> None:
+        """Interrupt publication of the metadata file.
+
+        Args:
+            source: Existing file.
+            target: New link.
+            **kwargs: Link options.
+
+        Raises:
+            KeyboardInterrupt: When the metadata file is published.
+        """
+        if str(target).endswith("out.sigmf-meta"):
+            raise KeyboardInterrupt
+        link(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "link", interrupt_metadata)
+    with pytest.raises(KeyboardInterrupt):
+        export_sigmf(store, "a", tmp_path / "out")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["store.zarr"]

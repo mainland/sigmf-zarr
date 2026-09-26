@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
 import os
+import stat
 import tarfile
 import tempfile
 from collections.abc import Iterator
@@ -28,6 +30,7 @@ from zarr.core.array import ShardsLike
 
 from sigmf_zarr._dtype import (
     _complex_from_iq,
+    equal_sample_values,
     logical_sample_dtype,
 )
 from sigmf_zarr._import_target import open_import_store
@@ -44,6 +47,10 @@ from sigmf_zarr.store import (
     SigMFRecording,
     SigMFZarrStore,
     ZarrFormat,
+)
+from sigmf_zarr.store._transaction import (
+    recording_import_transaction,
+    retained_backup_directory,
 )
 
 
@@ -121,41 +128,49 @@ def sigmf_sample_axes(
     return ("time",)
 
 
-def _read_sigmf_samples(sigmf_file: SigMFFile) -> npt.NDArray[Any]:
-    """Read SigMF samples without narrowing floating complex precision.
-
-    sigmf-python intentionally returns all floating complex data as
-    `complex64`. Read floating complex files directly so `cf64_*` values retain
-    their 64-bit components. Other datatypes continue to use sigmf-python's
-    conversion and autoscaling behavior.
+def _iter_import_sample_chunks(
+    sigmf_file: SigMFFile,
+    *,
+    chunk_size: int,
+) -> Iterator[npt.NDArray[Any]]:
+    """Read bounded sample chunks without scaling or narrowing components.
 
     Args:
         sigmf_file: Open standard SigMF recording.
+        chunk_size: Maximum number of time samples per chunk.
 
-    Returns:
-        Source samples in their supported logical dtype.
+    Yields:
+        Logical sample tensors with time as the final axis.
+
+    Raises:
+        ValueError: If the source has no dataset or ends before its declared
+            sample count.
     """
     datatype = sigmf_file.get_global_field("core:datatype")
-    if not isinstance(datatype, str):
-        return np.asarray(sigmf_file.read_samples())
     info = dtype_info(datatype)
-    if not info["is_complex"] or info["is_fixedpoint"]:
-        return np.asarray(sigmf_file.read_samples())
     if sigmf_file.data_file is None:
-        return np.asarray(sigmf_file.read_samples())
-
+        raise ValueError("SigMF import requires a dataset file")
     num_channels = int(sigmf_file.num_channels)
-    count = int(sigmf_file.sample_count) * num_channels
+    sample_count = int(sigmf_file.sample_count)
+    integer_iq = info["is_complex"] and info["is_fixedpoint"]
     storage_dtype = np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
-    samples = np.fromfile(
-        sigmf_file.data_file,
-        dtype=storage_dtype,
-        count=count,
-        offset=int(getattr(sigmf_file, "data_offset", 0)),
-    )
-    if num_channels > 1:
-        return samples.reshape((-1, num_channels))
-    return samples
+    with Path(sigmf_file.data_file).open("rb") as handle:
+        handle.seek(int(getattr(sigmf_file, "data_offset", 0)))
+        for start in range(0, sample_count, chunk_size):
+            length = min(chunk_size, sample_count - start)
+            count = length * num_channels * (2 if integer_iq else 1)
+            raw = np.fromfile(handle, dtype=storage_dtype, count=count)
+            if raw.size != count:
+                raise ValueError("SigMF dataset ended before its sample count")
+            if integer_iq:
+                if num_channels > 1:
+                    yield raw.reshape(length, num_channels, 2).transpose(
+                        1, 2, 0
+                    )
+                else:
+                    yield raw.reshape(length, 2).T
+            else:
+                yield coerce_sigmf_samples(raw, num_channels=num_channels)
 
 
 def sigmf_dtype_to_zarr(
@@ -233,62 +248,102 @@ def coerce_samples_for_sigmf(
     return array
 
 
-def _sigmf_storage_dtype(
-    recording: SigMFRecording,
-) -> np.dtype[Any] | None:
-    """Return the raw on-disk dtype declared for standard SigMF export.
-
-    Args:
-        recording: Recording being exported.
-
-    Returns:
-        Declared raw dataset dtype, or `None` when no safe direct mapping is
-        available.
-    """
-    return _sigmf_storage_dtype_from_metadata(recording.global_metadata)
-
-
-def _sigmf_storage_dtype_from_metadata(
-    global_metadata: JSONObject,
-) -> np.dtype[Any] | None:
-    """Return the standard on-disk dtype declared by global metadata.
-
-    Args:
-        global_metadata: Standard SigMF global metadata.
-
-    Returns:
-        Declared raw dataset dtype, or None when no direct mapping is safe.
-    """
-    datatype = global_metadata.get("core:datatype")
-    if not isinstance(datatype, str):
-        return None
-    info = dtype_info(datatype)
-    if info["is_complex"] and info["is_fixedpoint"]:
-        return None
-    return np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
-
-
-def _array_sigmf_sha512(
+def _encode_sigmf_samples(
     samples: npt.ArrayLike,
     *,
     sample_axes: tuple[str, ...],
     global_metadata: JSONObject,
-) -> str:
-    """Hash an in-memory array in its declared standard SigMF encoding.
+) -> npt.NDArray[Any]:
+    """Encode samples in the exact component order and dtype SigMF declares.
 
     Args:
-        samples: SigMF-Zarr logical sample tensor.
-        sample_axes: Semantic axes for the sample tensor.
+        samples: Logical sample tensor.
+        sample_axes: Semantic sample axes.
         global_metadata: Standard SigMF global metadata.
 
     Returns:
-        Lowercase SHA-512 digest of the encoded dataset bytes.
+        Contiguous array in standard dataset byte order.
+
+    Raises:
+        ValueError: If integer I/Q values cannot be represented by the declared
+            datatype.
     """
-    encoded = coerce_samples_for_sigmf(samples, sample_axes=sample_axes)
-    storage_dtype = _sigmf_storage_dtype_from_metadata(global_metadata)
-    if storage_dtype is not None:
-        encoded = np.asarray(encoded, dtype=storage_dtype)
-    return hashlib.sha512(np.ascontiguousarray(encoded).tobytes()).hexdigest()
+    datatype = global_metadata.get("core:datatype")
+    if not isinstance(datatype, str):
+        return np.ascontiguousarray(
+            coerce_samples_for_sigmf(samples, sample_axes=sample_axes)
+        )
+    info = dtype_info(datatype)
+    storage_dtype = np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
+    array = np.asarray(samples)
+    is_complex = "iq" in sample_axes or np.iscomplexobj(array)
+    if bool(info["is_complex"]) != is_complex:
+        raise ValueError(
+            f"Sample complexity does not match core:datatype {datatype!r}"
+        )
+    # Keep explicit I/Q planes in their original dtype until the round trip
+    # below. Combining int64 planes into complex128 can round an integer.
+    paired_float = "iq" in sample_axes and storage_dtype.kind == "c"
+    if "iq" in sample_axes:
+        iq_axis = sample_axes.index("iq")
+        if array.shape[iq_axis] != 2:
+            raise ValueError(
+                "Complex SigMF encoding requires two I/Q components"
+            )
+        encoded = np.moveaxis(
+            array, (sample_axes.index("time"), iq_axis), (0, -1)
+        )
+    elif info["is_complex"] and info["is_fixedpoint"]:
+        values = coerce_samples_for_sigmf(array, sample_axes=sample_axes)
+        encoded = np.stack((values.real, values.imag), axis=-1)
+    else:
+        encoded = coerce_samples_for_sigmf(array, sample_axes=sample_axes)
+    wire_dtype = (
+        np.dtype(cast(np.dtype[Any], info["component_dtype"]))
+        if paired_float
+        else storage_dtype
+    )
+    if storage_dtype.kind in "iu":
+        _validate_integer_components(encoded, storage_dtype)
+    with np.errstate(over="ignore", invalid="ignore"):
+        result = np.ascontiguousarray(encoded, dtype=wire_dtype)
+        restored = result.astype(encoded.dtype)
+    if not equal_sample_values(encoded, restored):
+        raise ValueError(
+            f"Samples cannot be represented losslessly by {datatype!r}"
+        )
+    if paired_float:
+        return result.view(storage_dtype)[..., 0]
+    return result
+
+
+def _validate_integer_components(
+    components: npt.NDArray[Any],
+    dtype: np.dtype[Any],
+) -> None:
+    """Check integer component representability before encoding.
+
+    Args:
+        components: Real-valued I/Q components.
+        dtype: Declared integer storage dtype.
+
+    Raises:
+        ValueError: If values are fractional, non-finite, or out of range.
+    """
+    if components.size == 0:
+        return
+    limits = np.iinfo(dtype)
+    if (
+        components.dtype.kind not in "biuf"
+        or not np.all(np.isfinite(components))
+        or (
+            components.dtype.kind == "f"
+            and np.any(components != np.trunc(components))
+        )
+        or int(components.min()) < limits.min
+        or int(components.max()) > limits.max
+    ):
+        raise ValueError(f"Sample components cannot be represented by {dtype}")
 
 
 def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
@@ -648,19 +703,16 @@ def _iter_sigmf_data_chunks(
         sample_count=sample_count,
         time_axis=time_axis,
     )
-    storage_dtype = _sigmf_storage_dtype(recording)
 
     for start in range(0, sample_count, chunk_size):
         stop = min(start + chunk_size, sample_count)
         key: list[slice] = [slice(None)] * len(samples.shape)
         key[time_axis] = slice(start, stop)
-        chunk = coerce_samples_for_sigmf(
+        yield _encode_sigmf_samples(
             samples[tuple(key)],
             sample_axes=sample_axes,
+            global_metadata=recording.global_metadata,
         )
-        if storage_dtype is not None:
-            chunk = np.asarray(chunk, dtype=storage_dtype)
-        yield np.ascontiguousarray(chunk)
 
 
 def calculate_sha512(recording: SigMFRecording) -> str:
@@ -733,6 +785,52 @@ def _write_sigmf_data_file(
     return digest.hexdigest()
 
 
+def _check_replaceable_target(path: Path) -> None:
+    """Require an existing export target to be a file that may be replaced.
+
+    Args:
+        path: Target path that publication may replace.
+
+    Raises:
+        ValueError: If `path` exists and is neither a regular file nor a
+            symbolic link.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    # Publication moves the existing target into a backup directory that is
+    # deleted after success, so a directory would be removed with it.
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise ValueError(
+            f"Export target {str(path)!r} exists and is not a regular file "
+            "or symbolic link"
+        )
+
+
+def _check_moved_target(backup: Path, target: Path) -> None:
+    """Require an entry moved into the backup directory to be a file.
+
+    Another process can create a directory at a target after the check that
+    `_check_replaceable_target` makes. Checking the moved entry itself keeps
+    the backup cleanup from deleting that directory.
+
+    Args:
+        backup: Backup path that now holds the former target entry.
+        target: Target path from which the entry was moved.
+
+    Raises:
+        ValueError: If the moved entry is neither a regular file nor a symbolic
+            link.
+    """
+    mode = backup.lstat().st_mode
+    if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+        raise ValueError(
+            f"Export target {str(target)!r} changed during export and is not "
+            "a regular file or symbolic link"
+        )
+
+
 def _replace_sigmf_pair(
     *,
     tmp_meta: Path,
@@ -745,6 +843,137 @@ def _replace_sigmf_pair(
     All paths must reside on the same filesystem. Existing targets are moved
     into the temporary directory before either new file becomes visible.
 
+    This operation raises `ValueError` if an existing target became a directory
+    or another non-file entry after the initial check. It is restored.
+
+    This operation raises `OSError` if replacement fails. Existing files are
+    restored when possible before the error is propagated.
+
+    Args:
+        tmp_meta: Complete temporary metadata file.
+        tmp_data: Complete temporary data file.
+        meta_path: Final metadata path.
+        data_path: Final data path.
+    """
+    with retained_backup_directory(meta_path.parent) as backup_dir:
+        _publish_sigmf_pair(
+            tmp_meta=tmp_meta,
+            tmp_data=tmp_data,
+            meta_path=meta_path,
+            data_path=data_path,
+            backup_dir=backup_dir,
+        )
+
+
+def _publish_sigmf_pair(
+    *,
+    tmp_meta: Path,
+    tmp_data: Path,
+    meta_path: Path,
+    data_path: Path,
+    backup_dir: Path,
+) -> None:
+    """Publish a pair while tracking ownership of each destination file.
+
+    This operation raises `ValueError` if an existing target became a directory
+    or another non-file entry after the initial check. It is restored.
+
+    This operation raises `OSError` if backup, publication, or restoration
+    fails.
+
+    Args:
+        tmp_meta: Complete temporary metadata file.
+        tmp_data: Complete temporary data file.
+        meta_path: Final metadata path.
+        data_path: Final data path.
+        backup_dir: Recovery directory retained if rollback fails.
+
+    Raises:
+        BaseException: If the protected operation fails. The original exception
+            propagates after cleanup.
+    """
+    backup_meta = backup_dir / ".previous.sigmf-meta"
+    backup_data = backup_dir / ".previous.sigmf-data"
+    had_meta = os.path.lexists(meta_path)
+    had_data = os.path.lexists(data_path)
+    moved_meta = False
+    moved_data = False
+    installed_meta = False
+    installed_data = False
+    try:
+        # Publish data before metadata so a visible new metadata file never
+        # points at an old data file during a successful replacement.
+        if had_meta:
+            meta_path.replace(backup_meta)
+            moved_meta = True
+            _check_moved_target(backup_meta, meta_path)
+        if had_data:
+            data_path.replace(backup_data)
+            moved_data = True
+            _check_moved_target(backup_data, data_path)
+        tmp_data.replace(data_path)
+        installed_data = True
+        tmp_meta.replace(meta_path)
+        installed_meta = True
+    except BaseException:
+        # Roll back after any exception, including KeyboardInterrupt.
+        if installed_meta:
+            meta_path.unlink(missing_ok=True)
+        if installed_data:
+            data_path.unlink(missing_ok=True)
+        if moved_data:
+            backup_data.replace(data_path)
+        if moved_meta:
+            backup_meta.replace(meta_path)
+        raise
+
+
+# Errors by which os.link reports a file system without hard links.
+_NO_HARD_LINK_ERRNOS = frozenset(
+    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
+)
+
+
+def _publish_new_file(source: Path, target: Path) -> None:
+    """Publish a complete file at a path that no entry occupies.
+
+    Unlike a rename, publication never replaces an entry created after an
+    earlier existence check, including a dangling symbolic link.
+
+    This operation raises `FileExistsError` if an entry exists at `target`.
+
+    Args:
+        source: Complete file on the same file system as `target`.
+        target: Final path.
+
+    Raises:
+        OSError: If publication fails for another reason.
+    """
+    try:
+        os.link(source, target)
+    except OSError as exc:
+        if exc.errno not in _NO_HARD_LINK_ERRNOS:
+            raise
+        # Without hard links, claim the name exclusively and then replace only
+        # that empty placeholder.
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        source.replace(target)
+
+
+def _publish_new_sigmf_pair(
+    *,
+    tmp_meta: Path,
+    tmp_data: Path,
+    meta_path: Path,
+    data_path: Path,
+) -> None:
+    """Publish a SigMF metadata/data pair at paths that must not exist.
+
+    This operation raises `FileExistsError` if an entry exists at either final
+    path. A data file published by this call is removed again.
+
+    This operation raises `OSError` if publication fails for another reason.
+
     Args:
         tmp_meta: Complete temporary metadata file.
         tmp_data: Complete temporary data file.
@@ -752,34 +981,96 @@ def _replace_sigmf_pair(
         data_path: Final data path.
 
     Raises:
-        OSError: If replacement fails. Existing files are restored when
-            possible before the error is propagated.
+        BaseException: If the protected operation fails. The original exception
+            propagates after cleanup.
     """
-    backup_meta = tmp_meta.parent / ".previous.sigmf-meta"
-    backup_data = tmp_data.parent / ".previous.sigmf-data"
-    had_meta = os.path.lexists(meta_path)
-    had_data = os.path.lexists(data_path)
-    moved_meta = False
-    moved_data = False
+    data_identity = tmp_data.stat()
+    # Publish data before metadata, as replacement does.
+    _publish_new_file(tmp_data, data_path)
     try:
-        # Publish data before metadata so a visible new metadata file never
-        # points at an old data file during a successful replacement.
-        if had_meta:
-            meta_path.replace(backup_meta)
-            moved_meta = True
-        if had_data:
-            data_path.replace(backup_data)
-            moved_data = True
-        tmp_data.replace(data_path)
-        tmp_meta.replace(meta_path)
-    except OSError:
-        meta_path.unlink(missing_ok=True)
-        data_path.unlink(missing_ok=True)
-        if moved_data:
-            backup_data.replace(data_path)
-        if moved_meta:
-            backup_meta.replace(meta_path)
+        _publish_new_file(tmp_meta, meta_path)
+    except BaseException:
+        # Remove the data file only while it is still the one published here.
+        try:
+            if os.path.samestat(data_path.lstat(), data_identity):
+                data_path.unlink()
+        except FileNotFoundError:
+            pass
         raise
+
+
+def _validate_import_metadata(metadata: JSONObject) -> None:
+    """Reject input structures that the sample-only importer cannot retain.
+
+    Args:
+        metadata: Original standard SigMF metadata document.
+
+    Raises:
+        ValueError: If conversion would omit metadata or non-sample bytes, or
+            the source uses the reserved `sigmf-zarr` namespace.
+    """
+    extra = sorted(set(metadata) - {"global", "captures", "annotations"})
+    if extra:
+        raise ValueError(f"Unsupported SigMF top-level metadata: {extra}")
+    global_info = json_object(metadata.get("global"), name="global")
+    _validate_import_zarr_namespace(global_info)
+    captures = json_object_list(metadata.get("captures"), name="captures")
+    dataset = global_info.get("core:dataset")
+    if dataset is not None and (
+        not isinstance(dataset, str)
+        or not dataset
+        or Path(dataset).name != dataset
+        or "\\" in dataset
+        or dataset in {".", ".."}
+    ):
+        raise ValueError("core:dataset must name a file in the same directory")
+    if global_info.get("core:metadata_only"):
+        raise ValueError("Metadata-only SigMF import is not supported")
+    if global_info.get("core:trailing_bytes") or any(
+        capture.get("core:header_bytes") for capture in captures
+    ):
+        raise ValueError(
+            "SigMF datasets with header or trailing bytes are not supported"
+        )
+
+
+def _validate_import_zarr_namespace(global_info: JSONObject) -> None:
+    """Reject source fields that the store would replace on import.
+
+    Args:
+        global_info: Source global metadata.
+
+    Raises:
+        ValueError: If the source has `sigmf-zarr:*` global fields or a
+            `sigmf-zarr` extension declaration other than the canonical one.
+    """
+    namespace = SigMFRecording.ZARR_EXTENSION_NAMESPACE
+    reserved = sorted(
+        key for key in global_info if key.startswith(f"{namespace}:")
+    )
+    if reserved:
+        raise ValueError(
+            f"SigMF import does not accept reserved {namespace!r} global "
+            f"fields: {reserved}"
+        )
+    extensions = global_info.get("core:extensions")
+    if not isinstance(extensions, list):
+        return
+    declarations = [
+        entry
+        for entry in extensions
+        if isinstance(entry, dict) and entry.get("name") == namespace
+    ]
+    canonical = SigMFRecording._zarr_extension_declaration()
+    # Compare serialized JSON so that `1` does not match `true`.
+    expected = json.dumps(canonical, sort_keys=True)
+    if len(declarations) > 1 or any(
+        json.dumps(entry, sort_keys=True) != expected for entry in declarations
+    ):
+        raise ValueError(
+            f"SigMF import accepts only the canonical {namespace!r} "
+            f"extension declaration {canonical!r}"
+        )
 
 
 def import_sigmf(
@@ -814,42 +1105,58 @@ def import_sigmf(
         Imported recording wrapper.
 
     Raises:
-        ValueError: If the SigMF data has no sample axis, a sample chunk or
-            shard shape is invalid, `overwrite_store` names a target that it
-            may not replace, the recording exists without overwrite permission,
-            or replacement uses a backend other than a local directory store.
-        Exception: If importing the recording fails. The original exception
-            propagates after cleanup.
+        ValueError: If source bytes cannot be represented losslessly, a sample
+            chunk or shard shape is invalid, `overwrite_store` names a target
+            that it may not replace, the recording exists without overwrite
+            permission, or replacement uses a backend other than a local
+            directory store.
     """
+    # sigmf-python inserts defaults and rewrites core:version while reading.
+    # Keep source metadata separate from its normalized sample reader.
     meta_path = get_sigmf_filenames(str(sigmf_path))["meta_fn"]
-    sigmf_file = fromfile(str(sigmf_path))
-    metadata = cast(dict[str, object], sigmf_file.get_global_info())
-    global_metadata = json_object(metadata, name="global")
-    captures = json_object_list(sigmf_file.get_captures(), name="captures")
+    with Path(meta_path).open(encoding="utf-8") as handle:
+        metadata = json_object(json.load(handle), name="SigMF metadata")
+    _validate_import_metadata(metadata)
+    global_metadata = json_object(metadata.get("global"), name="global")
+    captures = json_object_list(metadata.get("captures"), name="captures")
     annotations = json_object_list(
-        sigmf_file.get_annotations(), name="annotations"
+        metadata.get("annotations"), name="annotations"
     )
+    sigmf_file = fromfile(str(sigmf_path))
     num_channels = _sigmf_num_channels(global_metadata)
-    sigmf_samples = _read_sigmf_samples(sigmf_file)
-    samples = coerce_sigmf_samples(
-        sigmf_samples,
-        num_channels=num_channels,
+    datatype = cast(str, global_metadata["core:datatype"])
+    sample_dtype, component_shape = sigmf_dtype_to_zarr(datatype)
+    sample_shape = (
+        *((num_channels,) if num_channels > 1 else ()),
+        *component_shape,
+        int(sigmf_file.sample_count),
     )
-    sample_axes = sigmf_sample_axes(
-        sigmf_samples,
-        num_channels=num_channels,
+    sample_axes = (
+        *(("channel",) if num_channels > 1 else ()),
+        *(("iq",) if component_shape else ()),
+        "time",
     )
-    if samples.ndim == 0:
-        raise ValueError("SigMF sample data must have at least one axis")
+    # Limit conversion buffers to approximately eight MiB of source samples.
+    bytes_per_time_sample = (
+        sample_dtype.itemsize * num_channels * (2 if component_shape else 1)
+    )
+    chunk_size = max(1, (8 * 1024 * 1024) // bytes_per_time_sample)
 
     # Verify representability before changing the target store. Conversion of a
     # source datatype must reproduce the exact standard SigMF byte stream.
-    source_sha512 = global_metadata.get(SHA512_KEY)
-    imported_sha512 = _array_sigmf_sha512(
-        samples,
-        sample_axes=sample_axes,
-        global_metadata=global_metadata,
-    )
+    source_sha512 = sigmf_file.get_global_field(SHA512_KEY)
+    digest = hashlib.sha512()
+    for samples in _iter_import_sample_chunks(
+        sigmf_file, chunk_size=chunk_size
+    ):
+        digest.update(
+            _encode_sigmf_samples(
+                samples,
+                sample_axes=sample_axes,
+                global_metadata=global_metadata,
+            ).tobytes()
+        )
+    imported_sha512 = digest.hexdigest()
     if isinstance(source_sha512, str) and not hmac.compare_digest(
         source_sha512.lower(), imported_sha512
     ):
@@ -859,7 +1166,9 @@ def import_sigmf(
             "losslessly"
         )
 
-    target_name = recording_name or Path(sigmf_path).stem.replace(".sigmf", "")
+    target_name = recording_name or Path(sigmf_path).name.removesuffix(
+        ".sigmf-meta"
+    )
     store, (resolved_sample_chunks, resolved_sample_shards) = (
         open_import_store(
             store_path,
@@ -869,8 +1178,8 @@ def import_sigmf(
             if sigmf_file.data_file is not None
             else (meta_path,),
             resolve_storage=lambda fmt: resolve_import_sample_storage(
-                samples.dtype,
-                tuple(int(dim) for dim in samples.shape),
+                sample_dtype,
+                sample_shape,
                 1,
                 batched=False,
                 zarr_format=fmt,
@@ -880,12 +1189,14 @@ def import_sigmf(
             ),
         )
     )
-    try:
+    with recording_import_transaction(
+        store, target_name, overwrite=overwrite_recording
+    ):
         recording = store.recordings.create(
             target_name,
             batched=False,
-            sample_dtype=samples.dtype,
-            sample_shape=tuple(int(dim) for dim in samples.shape),
+            sample_dtype=sample_dtype,
+            sample_shape=sample_shape,
             sample_axes=sample_axes,
             global_metadata=global_metadata,
             captures=captures,
@@ -894,15 +1205,29 @@ def import_sigmf(
             sample_shards=resolved_sample_shards,
             overwrite=overwrite_recording,
         )
-        recording.set_samples(samples)
+        written_digest = hashlib.sha512()
+        with recording.mutate_samples() as destination:
+            start = 0
+            for samples in _iter_import_sample_chunks(
+                sigmf_file, chunk_size=chunk_size
+            ):
+                stop = start + samples.shape[-1]
+                destination[..., start:stop] = samples
+                written_digest.update(
+                    _encode_sigmf_samples(
+                        samples,
+                        sample_axes=sample_axes,
+                        global_metadata=global_metadata,
+                    ).tobytes()
+                )
+                start = stop
+        if not hmac.compare_digest(
+            imported_sha512, written_digest.hexdigest()
+        ):
+            raise ValueError("SigMF source data changed during import")
         recording.set_global_field(SHA512_KEY, imported_sha512)
         recording.update_integrity()
         store._update_metadata_integrity_when_complete()
-    except Exception:
-        # Import is resource-atomic even when the containing store predates it.
-        if target_name in store.recordings:
-            store.recordings.remove(target_name)
-        raise
     return recording
 
 
@@ -988,16 +1313,22 @@ def export_sigmf(
         SigMFFile.ANNOTATION_KEY: list(recording.annotations),
     }
 
+    _validate_import_metadata(json_object(metadata, name="export metadata"))
     sigmf_file = SigMFFile(metadata=metadata)
     _validate_sigmf_schema(sigmf_file)
     meta_path = _metadata_path(output_path)
     data_path = meta_path.with_suffix(".sigmf-data")
 
-    if not overwrite and (meta_path.exists() or data_path.exists()):
-        raise ValueError(
-            "Target SigMF files already exist. Pass overwrite=True to "
-            "replace them"
-        )
+    exists_message = (
+        "Target SigMF files already exist. Pass overwrite=True to replace them"
+    )
+    # A dangling symbolic link is an existing target.
+    if not overwrite and (
+        os.path.lexists(meta_path) or os.path.lexists(data_path)
+    ):
+        raise ValueError(exists_message)
+    _check_replaceable_target(meta_path)
+    _check_replaceable_target(data_path)
 
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
@@ -1019,12 +1350,23 @@ def export_sigmf(
         sigmf_file.set_data_file(data_file=tmp_data, skip_checksum=True)
         sigmf_file.set_global_field(SHA512_KEY, exported_sha512)
         sigmf_file.tofile(str(tmp_meta), pretty=pretty, overwrite=True)
-        _replace_sigmf_pair(
-            tmp_meta=tmp_meta,
-            tmp_data=tmp_data,
-            meta_path=meta_path,
-            data_path=data_path,
-        )
+        if overwrite:
+            _replace_sigmf_pair(
+                tmp_meta=tmp_meta,
+                tmp_data=tmp_data,
+                meta_path=meta_path,
+                data_path=data_path,
+            )
+        else:
+            try:
+                _publish_new_sigmf_pair(
+                    tmp_meta=tmp_meta,
+                    tmp_data=tmp_data,
+                    meta_path=meta_path,
+                    data_path=data_path,
+                )
+            except FileExistsError as exc:
+                raise ValueError(exists_message) from exc
     return meta_path
 
 
