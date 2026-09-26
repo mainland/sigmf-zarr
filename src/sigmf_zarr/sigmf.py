@@ -1607,9 +1607,10 @@ def _check_export_loss(
     warnings.warn(message, UserWarning, stacklevel=3)
 
 
+@remove_new_store_on_failure
 def import_sigmf(
     store_path: str | PathLike[str],
-    sigmf_path: str | PathLike[str],
+    source_path: str | PathLike[str],
     *,
     recording_name: str | None = None,
     overwrite_store: bool = False,
@@ -1622,11 +1623,25 @@ def import_sigmf(
 ) -> SigMFRecording:
     """Import one standard SigMF recording into a SigMF-Zarr store.
 
+    This operation raises `ValueError` if the recording name is invalid, the
+    source metadata or datatype is invalid or unsupported, the source metadata
+    violates the SigMF schema or the checks of default export, a `core:dataset`
+    file is a symbolic link or the dataset is not a regular file, the dataset
+    holds no complete sample, the source bytes do not match `core:sha512` or
+    cannot be represented losslessly, a sample chunk or shard shape is invalid,
+    `overwrite_store` names a target that it may not replace, the recording
+    exists without overwrite permission, or replacement uses a backend other
+    than a local directory store.
+
     Args:
         store_path: Target SigMF-Zarr store path.
-        sigmf_path: Source `.sigmf-meta` path.
-        recording_name: Optional recording name override.
-        overwrite_store: Whether to recreate the target store root.
+        source_path: Source `.sigmf-meta` path, `.sigmf-data` path, or path
+            stem.
+        recording_name: Optional recording name override. The default is the
+            source file name without its SigMF suffix.
+        overwrite_store: Whether to replace an existing SigMF-Zarr store at
+            `store_path`. The target must be absent, an empty directory, or a
+            SigMF-Zarr store, and must not contain the source files.
         overwrite_recording: Whether to replace an existing recording.
         sample_chunks: Optional sample-array chunk shape.
         sample_shards: Optional sample-array shard shape.
@@ -1639,129 +1654,30 @@ def import_sigmf(
 
     Returns:
         Imported recording wrapper.
-
-    Raises:
-        ValueError: If source bytes cannot be represented losslessly, the
-            target exists without overwrite permission, or replacement uses a
-            backend other than a local directory store.
     """
-    # sigmf-python inserts defaults and rewrites core:version while reading.
-    # Keep source metadata separate from its normalized sample reader.
-    meta_path = get_sigmf_filenames(str(sigmf_path))["meta_fn"]
-    with Path(meta_path).open(encoding="utf-8") as handle:
-        metadata = json_object(json.load(handle), name="SigMF metadata")
-    _validate_import_metadata(metadata)
-    global_metadata = json_object(metadata.get("global"), name="global")
-    captures = json_object_list(metadata.get("captures"), name="captures")
-    annotations = json_object_list(
-        metadata.get("annotations"), name="annotations"
-    )
-    sigmf_file = fromfile(str(sigmf_path))
-    num_channels = _sigmf_num_channels(global_metadata)
-    datatype = cast(str, global_metadata["core:datatype"])
-    sample_dtype, component_shape = sigmf_dtype_to_zarr(datatype)
-    sample_shape = (
-        *((num_channels,) if num_channels > 1 else ()),
-        *component_shape,
-        int(sigmf_file.sample_count),
-    )
-    sample_axes = (
-        *(("channel",) if num_channels > 1 else ()),
-        *(("iq",) if component_shape else ()),
-        "time",
-    )
-    # Limit conversion buffers to approximately eight MiB of source samples.
-    bytes_per_time_sample = (
-        sample_dtype.itemsize * num_channels * (2 if component_shape else 1)
-    )
-    chunk_size = max(1, (8 * 1024 * 1024) // bytes_per_time_sample)
-
-    # Verify representability before changing the target store. Conversion of a
-    # source datatype must reproduce the exact standard SigMF byte stream.
-    source_sha512 = sigmf_file.get_global_field(SHA512_KEY)
-    digest = hashlib.sha512()
-    for samples in _iter_import_sample_chunks(
-        sigmf_file, chunk_size=chunk_size
-    ):
-        digest.update(
-            _encode_sigmf_samples(
-                samples,
-                sample_axes=sample_axes,
-                global_metadata=global_metadata,
-            ).tobytes()
-        )
-    imported_sha512 = digest.hexdigest()
-    if isinstance(source_sha512, str) and not hmac.compare_digest(
-        source_sha512.lower(), imported_sha512
-    ):
-        raise ValueError(
-            "Imported samples do not reproduce the source core:sha512. "
-            "The source datatype or byte layout cannot be represented "
-            "losslessly"
-        )
-
-    target_name = recording_name or Path(sigmf_path).name.removesuffix(
-        ".sigmf-meta"
-    )
-    store, (resolved_sample_chunks, resolved_sample_shards) = (
-        open_import_store(
-            store_path,
-            overwrite_store=overwrite_store,
-            zarr_format=zarr_format,
-            sources=(meta_path, sigmf_file.data_file)
-            if sigmf_file.data_file is not None
-            else (meta_path,),
-            resolve_storage=lambda fmt: resolve_import_sample_storage(
-                sample_dtype,
-                sample_shape,
-                1,
-                batched=False,
-                zarr_format=fmt,
-                sample_chunks=sample_chunks,
-                sample_shards=sample_shards,
-                automatic_sharding=automatic_sharding,
-            ),
-        )
+    source = _read_sigmf_source(source_path, recording_name)
+    store, sample_storage = open_import_store(
+        store_path,
+        overwrite_store=overwrite_store,
+        zarr_format=zarr_format,
+        sources=(source.meta_path, source.data_path),
+        resolve_storage=lambda target_format: source.sample_storage(
+            target_format,
+            sample_chunks=sample_chunks,
+            sample_shards=sample_shards,
+            automatic_sharding=automatic_sharding,
+        ),
     )
     with recording_import_transaction(
-        store, target_name, overwrite=overwrite_recording
+        store, source.name, overwrite=overwrite_recording
     ):
-        recording = store.recordings.create(
-            target_name,
-            batched=False,
-            sample_dtype=sample_dtype,
-            sample_shape=sample_shape,
-            sample_axes=sample_axes,
-            global_metadata=global_metadata,
-            captures=captures,
-            annotations=annotations,
-            sample_chunks=resolved_sample_chunks,
-            sample_shards=resolved_sample_shards,
+        recording = _write_sigmf_recording(
+            store,
+            source,
+            sample_storage=sample_storage,
             sample_compressor=sample_compressor,
-            overwrite=overwrite_recording,
+            overwrite_recording=overwrite_recording,
         )
-        written_digest = hashlib.sha512()
-        with recording.mutate_samples() as destination:
-            start = 0
-            for samples in _iter_import_sample_chunks(
-                sigmf_file, chunk_size=chunk_size
-            ):
-                stop = start + samples.shape[-1]
-                destination[..., start:stop] = samples
-                written_digest.update(
-                    _encode_sigmf_samples(
-                        samples,
-                        sample_axes=sample_axes,
-                        global_metadata=global_metadata,
-                    ).tobytes()
-                )
-                start = stop
-        if not hmac.compare_digest(
-            imported_sha512, written_digest.hexdigest()
-        ):
-            raise ValueError("SigMF source data changed during import")
-        recording.set_global_field(SHA512_KEY, imported_sha512)
-        recording.update_integrity()
         store._update_metadata_integrity_when_complete()
     return recording
 
