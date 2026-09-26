@@ -101,7 +101,9 @@ sigmf-zarr import sigmf input.sigmf-meta store.zarr --zarr-format 2
 ```
 
 Supplying `--zarr-format` for an existing store verifies that the store has the
-requested format.
+requested format. The same behavior applies to both RadioML import commands.
+Zarr format 2 does not support sample sharding, so it cannot be combined with
+`--sample-shard-batch`.
 
 Import a RadioML 2016 pickle mapping:
 
@@ -109,8 +111,19 @@ Import a RadioML 2016 pickle mapping:
 sigmf-zarr import radioml2016 RML2016.10a.pkl store.zarr
 ```
 
-Python pickle loading can execute code. Use `sigmf-zarr import radioml2016`
-only with dataset files obtained from a trusted source.
+The command restricts unpickling to built-in containers and NumPy arrays. A
+pickle that references any other global is rejected before that global is
+resolved. See the [RadioML documentation](radioml.md) for the Python loader.
+
+Import a RadioML 2018 HDF5 dataset:
+
+```bash
+sigmf-zarr import radioml2018 \
+  GOLD_XYZ_OSC.0001_1024.hdf5 store.zarr
+```
+
+See [RadioML](radioml.md) for dataset-specific behavior, class ordering,
+command-line options, and Python examples.
 
 Export one unbatched recording back to standard SigMF:
 
@@ -440,7 +453,7 @@ recording.add_index(
     "snr_db",
     np.array([0, 2, 4, 6] * 4, dtype=np.int16),
     axis="item",
-    field="example:snr",
+    field="radioml:snr",
     unit="dB",
     overwrite=True,
 )
@@ -449,7 +462,7 @@ recording.add_index(
     "mod_class_id",
     np.zeros((16,), dtype=np.int16),
     axis="item",
-    field="example:mod_class",
+    field="radioml:mod_class",
     labels=["BPSK"],
     overwrite=True,
 )

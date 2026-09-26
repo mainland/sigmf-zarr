@@ -176,12 +176,15 @@ complete.
 - Read RadioML 2018 data only from the named HDF5 file. Reject datasets with
   external raw storage, virtual datasets, and paths that use external links.
 - Record `radioml:source_dataset` from `import_radioml2018_dataset()` only when
-  `source_dataset` is given, as the other RadioML importers do.
+  `source_dataset` is given, as the other RadioML importers do. The command
+  line still defaults it to the source file name without its suffix.
 - Load RadioML pickles with a restricted opcode interpreter that never calls a
   function named by the file, accepts only plain integer and floating-point
   arrays, checks declared array sizes against the file size before
   allocating, and bounds opcode count and nesting depth. Reject pickle entries
   with no items.
+- Export `load_radioml2016_pickle()` from `sigmf_zarr`, and accept `str` paths
+  as well as path-like objects.
 - Replace an existing target with `overwrite_store` only when it is an empty
   directory or a SigMF-Zarr store, and refuse a target that equals or
   contains an input. Check sample chunk and shard options before replacing

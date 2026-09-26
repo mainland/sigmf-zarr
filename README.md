@@ -7,6 +7,7 @@ typed Zarr arrays for sample data and related recording metadata.
 ## Documentation
 
 - [Usage](docs/usage.md)
+- [RadioML](docs/radioml.md)
 - [Format model](docs/format.md)
 - [Development](docs/development.md)
 - [API reference](docs/api.md)
@@ -59,8 +60,11 @@ Python API may change incompatibly until the initial draft is complete. See the
 [changelog](https://github.com/mainland/sigmf-zarr/blob/main/CHANGELOG.md) and the normative
 [`sigmf-zarr` extension](https://github.com/mainland/sigmf-zarr/blob/main/docs/sigmf-zarr.sigmf-ext.md).
 
-RadioML 2016 uses Python pickle input. Only import pickle files obtained from a
-trusted source because loading a malicious pickle can execute code.
+RadioML 2016 uses Python pickle input. The importer restricts unpickling to
+built-in containers and real numeric NumPy arrays, rejects any other global,
+and rejects arrays that hold more data than the file. Use
+`load_radioml2016_pickle()` rather than `pickle.load` to decode these files in
+Python.
 
 ## Project information
 

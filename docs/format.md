@@ -472,7 +472,7 @@ Each recording-level index has these attributes:
 
 `field`
 : Required. Metadata field represented by the index, such as
-  `example:snr`, `example:mod_class`, or an application-specific namespaced
+  `radioml:snr`, `radioml:mod_class`, or an application-specific namespaced
   field.
 
 `kind`

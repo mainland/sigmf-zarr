@@ -9,6 +9,7 @@ from sigmf_zarr.radioml2016 import (
     as_radioml2016_dict,
     flatten_radioml2016_dataset,
     import_radioml2016_dataset,
+    load_radioml2016_pickle,
 )
 from sigmf_zarr.radioml2018 import (
     RADIOML2018_MODULATION_CLASSES,
@@ -61,6 +62,7 @@ __all__ = [
     "import_radioml2018_dataset",
     "import_sigmf",
     "import_sigmf_archive",
+    "load_radioml2016_pickle",
     "validate_store",
     "verify_inputs",
     "verify_sha512",

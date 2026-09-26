@@ -109,6 +109,7 @@ jobs:
           .venv/bin/sigmf-zarr import sigmf --help
           .venv/bin/sigmf-zarr --version
           .venv/bin/sigmf-zarr import radioml2016 --help
+          .venv/bin/sigmf-zarr import radioml2018 --help
       - name: Smoke-test store inspection and export
         run: |
           .venv/bin/python - <<'EOF'
