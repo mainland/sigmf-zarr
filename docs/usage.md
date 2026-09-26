@@ -587,6 +587,9 @@ conversion cannot preserve the source bytes exactly, import raises `ValueError`
 instead of retaining a misleading digest. Export adds `core:sha512` when it is
 absent and rejects a stored digest that does not match the bytes being written.
 
+Archive import also verifies `.sigmf-collection` stream hashes against the
+referenced metadata files.
+
 For multi-channel unbatched recordings, standard SigMF export validates
 `core:num_channels` against the declared `channel` axis. If the field is
 missing and the recording has more than one channel, export fills it from the

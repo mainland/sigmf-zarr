@@ -7,6 +7,7 @@ from sigmf_zarr.sigmf import (
     calculate_sha512,
     export_sigmf,
     import_sigmf,
+    import_sigmf_archive,
     verify_sha512,
 )
 from sigmf_zarr.store import (
@@ -30,6 +31,7 @@ __all__ = [
     "capture_inputs",
     "export_sigmf",
     "import_sigmf",
+    "import_sigmf_archive",
     "verify_inputs",
     "verify_sha512",
 ]
