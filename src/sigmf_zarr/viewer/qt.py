@@ -18,6 +18,8 @@ import numpy as np
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import (
     QCloseEvent,
+    QKeySequence,
+    QShortcut,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
@@ -27,6 +29,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
+    QPushButton,
+    QSlider,
+    QSpinBox,
     QToolTip,
     QTreeWidget,
     QTreeWidgetItem,
@@ -57,6 +62,7 @@ from sigmf_zarr.viewer.data import (
     DatasetCatalog,
     DatasetSource,
     OverviewWindow,
+    RecordingInfo,
     SampleWindow,
 )
 from sigmf_zarr.viewer.overlays import RegionPatch
@@ -870,7 +876,10 @@ class SpectrogramPanel(MatplotlibPanel):
 
 
 class DatasetViewer(QWidget):
-    """Browse collection membership and inspect collection metadata."""
+    """Browse collections, recording metadata, and source item positions."""
+
+    item_slider: QSlider
+    """Select an original item position."""
 
     def __init__(
         self, source: DatasetSource, parent: QWidget | None = None
@@ -883,6 +892,10 @@ class DatasetViewer(QWidget):
         """
         super().__init__(parent)
         self.source = source
+        self._info: RecordingInfo | None = None
+        self._positions = range(0)
+        self._updating = False
+        self._item: int | None = None
         layout = QVBoxLayout(self)
         self.status = QLabel("Opening dataset...")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -892,6 +905,9 @@ class DatasetViewer(QWidget):
         self.collection_metadata = MetadataText()
         for widget in (self.status, self.tree, self.collection_metadata):
             layout.addWidget(widget)
+        self.recording_metadata = MetadataText()
+        layout.addWidget(self.recording_metadata)
+        self._build_navigation(layout)
         self._tasks = Tasks(self, self._error, lambda *_: None)
         self._tasks.submit(
             "catalog",
@@ -952,7 +968,12 @@ class DatasetViewer(QWidget):
         if node is None or node.isDisabled():
             return
         target = node.data(0, Qt.ItemDataRole.UserRole)
+        self._tasks.cancel("describe")
         self._tasks.cancel("collection")
+        self.recording_metadata.clear()
+        self._info = None
+        self._positions = range(0)
+        self._reset_items()
         self.collection_metadata.clear()
         self.status.setText(node.text(0))
         if target is None:
@@ -981,6 +1002,24 @@ class DatasetViewer(QWidget):
                 collection,
                 lambda result: self._collection_ready(name, result),
             )
+        else:
+
+            def describe(
+                stop: Event, report: Progress
+            ) -> tuple[RecordingInfo, str]:
+                """Read recording descriptors and format their metadata.
+
+                Args:
+                    stop: Cooperative cancellation flag.
+                    report: Progress callback supplied by the worker runner.
+
+                Returns:
+                    Descriptors and bounded JSON text of their metadata.
+                """
+                info = source.describe(name)
+                return info, bounded_json(info.metadata, MAX_METADATA_TEXT)
+
+            self._tasks.submit("describe", describe, self._description_ready)
 
     def _collection_ready(self, name: str, result: object) -> None:
         """Show collection metadata without opening its referenced recordings.
@@ -1008,6 +1047,114 @@ class DatasetViewer(QWidget):
         """
         self._tasks.close()
         super().closeEvent(event)
+
+    def _build_navigation(self, layout: QVBoxLayout) -> None:
+        """Add a slider and precise stepping through matching items.
+
+        Args:
+            layout: Layout receiving the navigation controls.
+        """
+        self.item_navigation = QWidget()
+        navigation_layout = QVBoxLayout(self.item_navigation)
+        navigation_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.item_navigation)
+        navigation = QHBoxLayout()
+        self.previous_item = QPushButton("Previous item")
+        self.previous_item.clicked.connect(lambda: self.step_item(-1))
+        self.next_item = QPushButton("Next item")
+        self.next_item.clicked.connect(lambda: self.step_item(1))
+        navigation.addWidget(self.previous_item)
+        navigation.addWidget(self.next_item)
+        for key, step in (("Alt+Left", -1), ("Alt+Right", 1)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(lambda step=step: self.step_item(step))
+        navigation.addWidget(QLabel("Match"))
+        self.item_position = QSpinBox()
+        self.item_position.setRange(0, 0)
+        self.item_position.setEnabled(False)
+        self.item_position.valueChanged.connect(
+            lambda value: self.item_slider.setValue(value - 1)
+        )
+        navigation.addWidget(self.item_position)
+        self.selection_text = QLabel()
+        self.selection_text.setTextFormat(Qt.TextFormat.PlainText)
+        navigation.addWidget(self.selection_text, 1)
+        navigation_layout.addLayout(navigation)
+        self.item_slider = QSlider(Qt.Orientation.Horizontal)
+        self.item_slider.setRange(0, 0)
+        self.item_slider.setSingleStep(1)
+        self.item_slider.setEnabled(False)
+        self.item_slider.valueChanged.connect(self._item_changed)
+        self.item_slider.setAccessibleName("Matching item")
+        navigation_layout.addWidget(self.item_slider)
+        self.previous_item.setEnabled(False)
+        self.next_item.setEnabled(False)
+
+    def step_item(self, step: int) -> None:
+        """Step through individual items in the filtered selection.
+
+        Args:
+            step: Direction, -1 for previous or 1 for next.
+        """
+        if len(self._positions):
+            self.item_slider.setValue(self.item_slider.value() + step)
+
+    def _description_ready(self, result: object) -> None:
+        """Rebuild selectors from the newly selected recording's descriptors.
+
+        Args:
+            result: Recording descriptors and formatted metadata returned by
+                the worker.
+        """
+        info, text = cast(tuple[RecordingInfo, str], result)
+        self._info = info
+        self.recording_metadata.set_text(text)
+        self._positions = range(info.item_count)
+        self._reset_items()
+
+    def _reset_items(self) -> None:
+        """Reset the slider to the first item in the completed selection."""
+        self._updating = True
+        count = len(self._positions)
+        maximum = min(max(0, count - 1), 2**31 - 2)
+        self.item_slider.setRange(0, maximum)
+        self.item_slider.setValue(0)
+        self.item_position.setRange(
+            1 if count else 0, maximum + 1 if count else 0
+        )
+        self.item_position.setValue(1 if count else 0)
+        self.item_slider.setEnabled(count > 1)
+        self.item_position.setEnabled(count > 1)
+        self._updating = False
+        self._item_changed()
+
+    def _item_changed(self) -> None:
+        """Map the slider position to an original item and update controls."""
+        if self._updating:
+            return
+        position = self.item_slider.value()
+        count = len(self._positions)
+        self.previous_item.setEnabled(count > 0 and position > 0)
+        self.next_item.setEnabled(
+            count > 0 and position < self.item_slider.maximum()
+        )
+        if count == 0:
+            self._item = None
+            self.selection_text.setText("0 matching items")
+            self.status.setText("No matching items")
+            return
+        self._item = int(self._positions[position])
+        self.item_position.setValue(position + 1)
+        if self._info is not None and not self._info.batched:
+            self.selection_text.setText("Continuous recording")
+        else:
+            self.selection_text.setText(
+                f"of {count:,} matching items | Original item {self._item:,}"
+            )
+        if self._info is not None:
+            self.status.setText(
+                f"{escape_text(self._info.name)} | Item {self._item}"
+            )
 
 
 __all__ = [

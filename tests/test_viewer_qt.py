@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 from threading import Event
 
@@ -85,6 +85,90 @@ def tree_item(
             item = item.child(index)
     assert isinstance(item, QTreeWidgetItem)
     return item
+
+
+@pytest.fixture
+def viewer(
+    app: QApplication, tmp_path: Path
+) -> Generator[DatasetViewer, None, None]:
+    """Open a real batched store in an embeddable viewer.
+
+    Args:
+        app: Qt application.
+        tmp_path: Temporary directory.
+
+    Yields:
+        Viewer with 130 browsable items and multiple indexes.
+    """
+    path = tmp_path / "dataset.zarr"
+    store = SigMFZarrStore.create(path)
+    rec = store.recordings.create(
+        "rec",
+        batched=True,
+        sample_shape=(2, 32),
+        sample_axes=("iq", "time"),
+        global_metadata={"test:class": "shared"},
+    )
+    samples = np.ones((130, 2, 32), dtype=np.float32)
+    samples[:, 0] *= np.arange(130)[:, None]
+    rec.append_samples(samples)
+    rec.add_index(
+        "class",
+        np.arange(130) % 2,
+        axis="item",
+        field="test:class",
+        labels=["BPSK", "QPSK"],
+    )
+    rec.add_index("snr", np.arange(130), axis="item", field="test:snr")
+    rec.set_item_metadata(
+        [
+            {"global": {"test:keep": i % 3 == 0, "test:class": "item"}}
+            for i in range(130)
+        ]
+    )
+    store.collections.create(
+        "Group A",
+        recording_ids=["rec"],
+        metadata={"description": "First group"},
+    )
+    group_b = store.collections.create("Group B")
+    # The viewer must tolerate dangling references from external writers.
+    with group_b.mutate() as group:
+        group.attrs["recording_ids"] = ["rec", "missing"]
+    store.collections.create("Empty", recording_ids=[])
+    widget = DatasetViewer(DatasetSource(path))
+    widget.resize(1200, 850)
+    widget.show()
+    try:
+        wait_for(app, lambda: "Item 0" in widget.status.text())
+        yield widget
+    finally:
+        widget.close()
+        app.processEvents()
+
+
+def test_item_slider_and_precise_navigation(
+    app: QApplication, viewer: DatasetViewer
+) -> None:
+    """Slider and numeric navigation should select original individual items.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    assert viewer.item_slider.maximum() == 129
+    assert viewer.item_position.value() == 1
+    assert not viewer.previous_item.isEnabled()
+    viewer.item_slider.setValue(127)
+    viewer.step_item(1)
+    wait_for(app, lambda: "Item 128" in viewer.status.text())
+    assert viewer.item_position.value() == 129
+    viewer.item_position.setValue(130)
+    wait_for(app, lambda: "Item 129" in viewer.status.text())
+    assert viewer.item_slider.value() == 129
+    assert not viewer.next_item.isEnabled()
+    viewer.step_item(-1)
+    wait_for(app, lambda: "Item 128" in viewer.status.text())
 
 
 def test_superseded_work_and_close(app: QApplication) -> None:
