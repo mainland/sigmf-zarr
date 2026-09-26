@@ -11,13 +11,18 @@ import operator
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
+import numpy.typing as npt
 from lark import Lark, Token, Tree, UnexpectedInput
 
+from sigmf_zarr.indexes import (
+    validate_categorical_values,
+)
 from sigmf_zarr.json import JSONValue, json_value
 from sigmf_zarr.readonly import ReadOnlyArray
+from sigmf_zarr.store import SigMFRecording
 
 FilterOperator = Literal["==", "!=", "<", "<=", ">", ">=", "in"]
 """Supported comparisons.
@@ -387,6 +392,212 @@ def compile_query(expression: str) -> IndexQuery:
             + exc.get_context(expression)
         ) from exc
     return IndexQuery(expression, root)
+
+
+def _operands(
+    values: npt.NDArray[Any], operands: list[Any]
+) -> tuple[npt.NDArray[Any], npt.NDArray[Any]]:
+    """Choose native comparisons when conversion preserves numeric values.
+
+    Args:
+        values: One batch of index values.
+        operands: Validated scalar operands.
+
+    Returns:
+        Arrays for exact comparisons. Mixed or out-of-range integer operands
+        use Python object comparisons to avoid NumPy promotion rounding.
+    """
+    kind = values.dtype.kind
+    if kind in {"i", "u"}:
+        bounds = np.iinfo(values.dtype)
+        if all(
+            type(v) is int and bounds.min <= v <= bounds.max for v in operands
+        ):
+            return values, np.asarray(operands, dtype=values.dtype)
+    elif kind == "f" and values.dtype.itemsize <= 8:
+        # Binary64 represents every integer through 2**53 exactly. Larger
+        # integer operands need the object fallback to avoid rounded equality.
+        if all(type(v) is float or abs(v) <= 2**53 for v in operands):
+            return values.astype(np.float64, copy=False), np.asarray(
+                operands, dtype=np.float64
+            )
+    elif kind == "b":
+        return values, np.asarray(operands, dtype=bool)
+    elif kind in {"U", "T", "O"}:
+        return values, np.asarray(operands, dtype=object)
+    return values.astype(object), np.asarray(operands, dtype=object)
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """Recording-specific comparison with an optional integer label lookup."""
+
+    condition: IndexFilter
+    """Source comparison and operand types."""
+
+    array: ReadOnlyArray
+    """Validated item index."""
+
+    label_ids: npt.NDArray[np.int64] | None
+    """Matching category IDs, resolved once from the index's label table."""
+
+    label_count: int | None
+    """Length of the validated label table for a decoded comparison."""
+
+    def evaluate(
+        self, values: npt.NDArray[Any]
+    ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
+        """Evaluate true and false masks, leaving nonfinite values unknown.
+
+        Args:
+            values: Cached batch for this index.
+
+        Returns:
+            True and false masks. Unknown positions are false in both masks.
+        """
+        condition = self.condition
+        valid = (
+            np.isfinite(values)
+            if values.dtype.kind in {"i", "u", "f"}
+            else np.ones(len(values), dtype=bool)
+        )
+        if self.label_ids is not None:
+            # Labels were resolved once. No per-item string decoding is needed.
+            left, right = _operands(values, self.label_ids.tolist())
+            result = np.isin(left, right)
+            if condition.operator == "!=":
+                result = ~result
+        else:
+            left, right = _operands(values, list(condition._operands()))
+            # Ordered object comparisons with NaN set the invalid flag. NaN
+            # positions are masked as unknown below, so the flag is expected.
+            with np.errstate(invalid="ignore"):
+                if condition.operator == "in":
+                    result = np.isin(left, right)
+                else:
+                    # Python scalar extraction preserves exact mixed
+                    # comparisons.
+                    result = np.asarray(
+                        _OPERATORS[condition.operator](left, right[0]),
+                        dtype=bool,
+                    )
+        # Keep unknown separate from false: negating a comparison against NaN
+        # must not turn that item into a match.
+        return result & valid, ~result & valid
+
+
+def _prepare(
+    recording: SigMFRecording, conditions: Sequence[IndexFilter]
+) -> dict[int, _Prepared]:
+    """Validate descriptors and resolve label operands before reading values.
+
+    Each distinct index is opened, and each label table validated, once.
+
+    This operation raises `KeyError` if an index does not exist.
+
+    Args:
+        recording: Source recording.
+        conditions: Leaf comparisons.
+
+    Returns:
+        Prepared comparisons keyed by source comparison identity.
+
+    Raises:
+        ValueError: If a descriptor or operand is incompatible.
+    """
+    length = len(recording)
+    arrays: dict[str, ReadOnlyArray] = {}
+    tables: dict[str, list[JSONValue]] = {}
+    lookups: dict[str, dict[str, list[int]]] = {}
+    result = {}
+    for condition in conditions:
+        name = condition.name
+        array = arrays.get(name)
+        if array is None:
+            array = recording.index(name)
+            if array.attrs.get("axis") != "item" or "validity" in array.attrs:
+                raise ValueError("Filters require dense item indexes")
+            if array.shape != (length,):
+                raise ValueError("Filters require one value per item")
+            arrays[name] = array
+        table = None
+        if condition.decode:
+            table = tables.get(name)
+            if table is None:
+                table = validate_categorical_values(
+                    np.empty(0, dtype=array.dtype),
+                    labels=array.attrs.get("labels"),
+                )
+                tables[name] = table
+        condition._prepare(array, table)
+        label_ids = None
+        if table is not None:
+            lookup = lookups.get(name)
+            if lookup is None:
+                # Several category IDs may have the same label. Collect every
+                # matching ID rather than assuming the table is injective.
+                lookup = {}
+                for i, label in enumerate(table):
+                    lookup.setdefault(cast(str, label), []).append(i)
+                lookups[name] = lookup
+            label_ids = np.asarray(
+                sorted(
+                    {
+                        i
+                        for label in condition._operands()
+                        for i in lookup.get(cast(str, label), [])
+                    }
+                ),
+                dtype=np.int64,
+            )
+        result[id(condition)] = _Prepared(
+            condition,
+            array,
+            label_ids,
+            None if table is None else len(table),
+        )
+    return result
+
+
+def _evaluate(
+    node: _Node,
+    prepared: dict[int, _Prepared],
+    batches: dict[str, npt.NDArray[Any]],
+    size: int,
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
+    """Combine comparison masks using three-valued Boolean logic.
+
+    Args:
+        node: Expression to evaluate.
+        prepared: Bound leaf comparisons.
+        batches: One cached batch per referenced index.
+        size: Batch item count.
+
+    Returns:
+        True and false masks. Negation preserves unknown values.
+    """
+    if node.predicate is not None:
+        return prepared[id(node.predicate)].evaluate(
+            batches[node.predicate.name]
+        )
+    if node.kind == "negate":
+        yes, no = _evaluate(node.children[0], prepared, batches, size)
+        return no, yes
+    # AND is false if any child is false, and OR is true if any child is true.
+    # The other outcome requires all children, leaving unknown in neither mask.
+    # These identities also make an empty conjunction select all items.
+    conjunction = node.kind == "all_of"
+    yes = np.full(size, conjunction, dtype=bool)
+    no = ~yes
+    for child in node.children:
+        child_yes, child_no = _evaluate(child, prepared, batches, size)
+        if conjunction:
+            yes &= child_yes
+            no |= child_no
+        else:
+            yes |= child_yes
+            no &= child_no
+    return yes, no
 
 
 @dataclass(frozen=True)
