@@ -523,6 +523,8 @@ def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
             not match the derived channel count.
     """
     metadata = strip_zarr_metadata(recording.global_metadata)
+    # Every export writes a conforming pair with matching filename stems.
+    metadata.pop("core:dataset", None)
     channel_count = recording.num_channels
     field = "core:num_channels"
     declared_value = metadata.get(field)

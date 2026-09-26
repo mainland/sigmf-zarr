@@ -2057,6 +2057,31 @@ def test_sigmf_pair_replacement_restores_originals_at_every_step(
     assert data.read_bytes() == b"original data"
 
 
+def test_export_regenerates_external_dataset_reference(tmp_path: Path) -> None:
+    """Export must regenerate a dataset reference after import from raw.bin.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    source = tmp_path / "source.sigmf-meta"
+    write_standard_sigmf(source, TEST_FLOAT32_DATA, TEST_METADATA)
+    source.with_suffix(".sigmf-data").rename(tmp_path / "raw.bin")
+    metadata = json.loads(source.read_text())
+    metadata["global"]["core:dataset"] = "raw.bin"
+    source.write_text(json.dumps(metadata))
+    store_path = tmp_path / "store.zarr"
+    sigmf_module.import_sigmf(store_path, source)
+    exported = sigmf_module.export_sigmf(
+        SigMFZarrStore.open(store_path),
+        "source",
+        tmp_path / "export" / "output.sigmf-meta",
+    )
+    assert "core:dataset" not in json.loads(exported.read_text())["global"]
+    np.testing.assert_array_equal(
+        fromfile(str(exported)).read_samples(), TEST_FLOAT32_DATA
+    )
+
+
 def test_sigmf_import_reads_bounded_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
