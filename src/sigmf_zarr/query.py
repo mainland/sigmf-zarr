@@ -670,6 +670,7 @@ class IndexQuery:
         self,
         recording: SigMFRecording,
         *,
+        filters: Sequence[IndexFilter] = (),
         batch_size: int = 4096,
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
@@ -682,6 +683,7 @@ class IndexQuery:
 
         Args:
             recording: Batched source recording.
+            filters: Additional comparisons combined with AND.
             batch_size: Maximum values evaluated per index per batch.
             cancelled: Cooperative cancellation callback.
             progress: Callback receiving examined and total item counts.
@@ -697,7 +699,13 @@ class IndexQuery:
         if type(batch_size) is not int or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
         _check_cancelled(cancelled)
-        root = self._root
+        root = _Node(
+            "all_of",
+            (
+                self._root,
+                *(_Node("predicate", predicate=c) for c in filters),
+            ),
+        )
         prepared = _prepare(recording, list(root.predicates()))
         # Predicates bind independently, but comparisons of the same index
         # share one array read per batch, including raw and decoded predicates.

@@ -214,6 +214,13 @@ for language syntax and execution semantics.
    :members:
 ```
 
+## JSON filtering
+
+```{eval-rst}
+.. automodule:: sigmf_zarr.filtering
+   :members:
+```
+
 ## Experiment manifests
 
 ```{eval-rst}

@@ -36,6 +36,7 @@ dependencies = [
 
 [project.optional-dependencies]
 pytorch = ["torch>=2.6"]
+query = ["jmespath>=1.0.1"]
 
 [dependency-groups]
 test = [
@@ -49,7 +50,7 @@ docs = [
   "sphinx==9.1.0",
 ]
 dev = [
-  "sigmf-zarr[pytorch]",
+  "sigmf-zarr[pytorch,query]",
   { include-group = "test" },
   { include-group = "docs" },
   "mypy==2.1.0",
@@ -172,6 +173,7 @@ module = [
   "sigmf.*",
   "zarr",
   "zarr.*",
+  "jmespath",
 ]
 ignore_missing_imports = true
 
@@ -190,7 +192,7 @@ env_list = [
 [tool.tox.env_run_base]
 description = "Run the tests without the lock"
 dependency_groups = ["test"]
-extras = []
+extras = ["query"]
 # tox-uv installs with `uv pip`, which ignores `[tool.uv.sources]`. Select
 # the CPU PyTorch build explicitly, as the development environment does.
 set_env = { UV_TORCH_BACKEND = "cpu" }
@@ -198,7 +200,7 @@ commands = [["pytest", { replace = "posargs", extend = true }]]
 
 [tool.tox.env.full]
 description = "Run the tests with every optional integration and coverage"
-extras = ["pytorch"]
+extras = ["pytorch", "query"]
 set_env = { UV_TORCH_BACKEND = "cpu" }
 commands = [["pytest", "--cov", "--cov-report=term-missing", { replace = "posargs", extend = true }]]
 
@@ -206,7 +208,7 @@ commands = [["pytest", "--cov", "--cov-report=term-missing", { replace = "posarg
 description = "Run the tests with the lowest direct dependency versions"
 base_python = ["3.12"]
 uv_resolution = "lowest-direct"
-extras = ["pytorch"]
+extras = ["pytorch", "query"]
 set_env = { UV_TORCH_BACKEND = "cpu" }
 
 [tool.tox.env.lint]
