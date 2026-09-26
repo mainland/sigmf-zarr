@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 from collections.abc import Iterator, Sequence
+from os import PathLike
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
-from sigmf.sigmffile import dtype_info
+from sigmf.sigmffile import SigMFFile, dtype_info, fromfile
 
 from sigmf_zarr._dtype import (
     _complex_from_iq,
@@ -20,9 +22,13 @@ from sigmf_zarr._dtype import (
 from sigmf_zarr.json import (
     JSONObject,
     JSONValue,
+    json_object,
+    json_object_list,
 )
 from sigmf_zarr.store import (
     SigMFRecording,
+    SigMFZarrStore,
+    ZarrFormat,
 )
 
 
@@ -98,6 +104,43 @@ def sigmf_sample_axes(
     if num_channels > 1:
         return ("channel", "time")
     return ("time",)
+
+
+def _read_sigmf_samples(sigmf_file: SigMFFile) -> npt.NDArray[Any]:
+    """Read SigMF samples without narrowing floating complex precision.
+
+    sigmf-python intentionally returns all floating complex data as
+    `complex64`. Read floating complex files directly so `cf64_*` values retain
+    their 64-bit components. Other datatypes continue to use sigmf-python's
+    conversion and autoscaling behavior.
+
+    Args:
+        sigmf_file: Open standard SigMF recording.
+
+    Returns:
+        Source samples in their supported logical dtype.
+    """
+    datatype = sigmf_file.get_global_field("core:datatype")
+    if not isinstance(datatype, str):
+        return np.asarray(sigmf_file.read_samples())
+    info = dtype_info(datatype)
+    if not info["is_complex"] or info["is_fixedpoint"]:
+        return np.asarray(sigmf_file.read_samples())
+    if sigmf_file.data_file is None:
+        return np.asarray(sigmf_file.read_samples())
+
+    num_channels = int(sigmf_file.num_channels)
+    count = int(sigmf_file.sample_count) * num_channels
+    storage_dtype = np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
+    samples = np.fromfile(
+        sigmf_file.data_file,
+        dtype=storage_dtype,
+        count=count,
+        offset=int(getattr(sigmf_file, "data_offset", 0)),
+    )
+    if num_channels > 1:
+        return samples.reshape((-1, num_channels))
+    return samples
 
 
 def sigmf_dtype_to_zarr(
@@ -231,6 +274,29 @@ def _sigmf_storage_dtype_from_metadata(
     return np.dtype(cast(np.dtype[Any], info["memmap_map_type"]))
 
 
+def _array_sigmf_sha512(
+    samples: npt.ArrayLike,
+    *,
+    sample_axes: tuple[str, ...],
+    global_metadata: JSONObject,
+) -> str:
+    """Hash an in-memory array in its declared standard SigMF encoding.
+
+    Args:
+        samples: SigMF-Zarr logical sample tensor.
+        sample_axes: Semantic axes for the sample tensor.
+        global_metadata: Standard SigMF global metadata.
+
+    Returns:
+        Lowercase SHA-512 digest of the encoded dataset bytes.
+    """
+    encoded = coerce_samples_for_sigmf(samples, sample_axes=sample_axes)
+    storage_dtype = _sigmf_storage_dtype_from_metadata(global_metadata)
+    if storage_dtype is not None:
+        encoded = np.asarray(encoded, dtype=storage_dtype)
+    return hashlib.sha512(np.ascontiguousarray(encoded).tobytes()).hexdigest()
+
+
 def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
     """Return SigMF global metadata without SigMF-Zarr storage fields.
 
@@ -275,6 +341,51 @@ def strip_zarr_metadata(global_metadata: JSONObject) -> JSONObject:
             stripped[key] = cast(JSONValue, extensions)
 
     return stripped
+
+
+def _metadata_integer(value: JSONValue, *, field: str, label: str) -> int:
+    """Validate one metadata field as an integer.
+
+    Args:
+        value: Metadata value to validate.
+        field: Metadata field name.
+        label: Human-readable metadata entry label.
+
+    Returns:
+        Metadata value as an integer.
+
+    Raises:
+        ValueError: If `value` is not an integer.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} field {field!r} must be an integer")
+    return value
+
+
+def _sigmf_num_channels(global_metadata: JSONObject) -> int:
+    """Return the standard SigMF channel count from global metadata.
+
+    Args:
+        global_metadata: SigMF global metadata object.
+
+    Returns:
+        Positive channel count. Missing `core:num_channels` defaults to `1`.
+
+    Raises:
+        ValueError: If `core:num_channels` is present but is not a positive
+            integer.
+    """
+    field = "core:num_channels"
+    if field not in global_metadata:
+        return 1
+    num_channels = _metadata_integer(
+        global_metadata[field],
+        field=field,
+        label="global metadata",
+    )
+    if num_channels <= 0:
+        raise ValueError(f"global metadata field {field!r} must be positive")
+    return num_channels
 
 
 def _sample_chunk_size(
@@ -388,10 +499,107 @@ def verify_sha512(recording: SigMFRecording) -> bool:
     return hmac.compare_digest(declared.lower(), calculate_sha512(recording))
 
 
+def import_sigmf(
+    store_path: str | PathLike[str],
+    sigmf_path: str | PathLike[str],
+    *,
+    recording_name: str | None = None,
+    overwrite_store: bool = False,
+    overwrite_recording: bool = False,
+    zarr_format: ZarrFormat | None = None,
+) -> SigMFRecording:
+    """Import one standard SigMF recording into a SigMF-Zarr store.
+
+    Args:
+        store_path: Target SigMF-Zarr store path.
+        sigmf_path: Source `.sigmf-meta` path.
+        recording_name: Optional recording name override.
+        overwrite_store: Whether to recreate the target store root.
+        overwrite_recording: Whether to replace an existing recording.
+        zarr_format: Optional physical Zarr format requirement. Existing stores
+            are auto-detected when omitted. New stores default to Zarr format
+            3.
+
+    Returns:
+        Imported recording wrapper.
+
+    Raises:
+        ValueError: If the SigMF data has no sample axis.
+        Exception: If importing the recording fails. The original exception
+            propagates after cleanup.
+    """
+    sigmf_file = fromfile(str(sigmf_path))
+    metadata = cast(dict[str, object], sigmf_file.get_global_info())
+    global_metadata = json_object(metadata, name="global")
+    captures = json_object_list(sigmf_file.get_captures(), name="captures")
+    annotations = json_object_list(
+        sigmf_file.get_annotations(), name="annotations"
+    )
+    num_channels = _sigmf_num_channels(global_metadata)
+    sigmf_samples = _read_sigmf_samples(sigmf_file)
+    samples = coerce_sigmf_samples(
+        sigmf_samples,
+        num_channels=num_channels,
+    )
+    sample_axes = sigmf_sample_axes(
+        sigmf_samples,
+        num_channels=num_channels,
+    )
+    if samples.ndim == 0:
+        raise ValueError("SigMF sample data must have at least one axis")
+
+    # Verify representability before changing the target store. Conversion of a
+    # source datatype must reproduce the exact standard SigMF byte stream.
+    source_sha512 = global_metadata.get(SHA512_KEY)
+    imported_sha512 = _array_sigmf_sha512(
+        samples,
+        sample_axes=sample_axes,
+        global_metadata=global_metadata,
+    )
+    if isinstance(source_sha512, str) and not hmac.compare_digest(
+        source_sha512.lower(), imported_sha512
+    ):
+        raise ValueError(
+            "Imported samples do not reproduce the source core:sha512. "
+            "The source datatype or byte layout cannot be represented "
+            "losslessly"
+        )
+
+    target_name = recording_name or Path(sigmf_path).stem.replace(".sigmf", "")
+    store = SigMFZarrStore(
+        store_path,
+        overwrite=overwrite_store,
+        zarr_format=zarr_format,
+    )
+    try:
+        recording = store.recordings.create(
+            target_name,
+            batched=False,
+            sample_dtype=samples.dtype,
+            sample_shape=tuple(int(dim) for dim in samples.shape),
+            sample_axes=sample_axes,
+            global_metadata=global_metadata,
+            captures=captures,
+            annotations=annotations,
+            overwrite=overwrite_recording,
+        )
+        recording.set_samples(samples)
+        recording.set_global_field(SHA512_KEY, imported_sha512)
+        recording.update_integrity()
+        store._update_metadata_integrity_when_complete()
+    except Exception:
+        # Import is resource-atomic even when the containing store predates it.
+        if target_name in store.recordings:
+            store.recordings.remove(target_name)
+        raise
+    return recording
+
+
 __all__ = [
     "calculate_sha512",
     "coerce_samples_for_sigmf",
     "coerce_sigmf_samples",
+    "import_sigmf",
     "sigmf_dtype_to_zarr",
     "sigmf_sample_axes",
     "strip_zarr_metadata",
