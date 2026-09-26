@@ -2538,45 +2538,6 @@ def test_archive_replacement_moves_rather_than_copies_recordings(
     assert list(tmp_path.glob(".sigmf-zarr-backup-*")) == []
 
 
-def test_export_rejects_complex_values_on_an_iq_axis(tmp_path: Path) -> None:
-    """Complex I/Q planes have no SigMF encoding and must not be combined.
-
-    Args:
-        tmp_path: Pytest temporary path fixture.
-    """
-    samples = np.array([[1 + 2j, 5 + 6j], [3 + 4j, 7 + 8j]], np.complex64)
-    store = FakeStore(
-        recordings=FakeRecordings(
-            {
-                "rec": FakeRecording(
-                    name="rec",
-                    global_metadata={"core:datatype": "cf32_le"},
-                    captures=[{"core:sample_start": 0}],
-                    samples=samples,
-                    sample_axes=("iq", "time"),
-                )
-            }
-        )
-    )
-    with pytest.raises(ValueError, match="real dtype"):
-        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "out")
-    plan = plan_sigmf_export(as_store(store), "rec")
-    assert any("real dtype" in reason for reason in plan.rejected)
-    with pytest.raises(ValueError, match="real dtype"):
-        sigmf_module.coerce_samples_for_sigmf(
-            samples, sample_axes=("iq", "time")
-        )
-    with pytest.raises(ValueError, match="must be real"):
-        _complex_from_iq(samples[0], samples[1])
-    with pytest.raises(ValueError, match="real dtype"):
-        sigmf_module._encode_sigmf_samples(
-            samples,
-            sample_axes=("iq", "time"),
-            global_metadata={"core:datatype": "cf32_le"},
-        )
-    assert list(tmp_path.iterdir()) == []
-
-
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_archive_import_applies_sample_storage_to_each_recording(
     tmp_path: Path, zarr_format: ZarrFormat
@@ -2758,3 +2719,42 @@ def test_import_rejects_dataset_without_a_sample(
     with pytest.raises(ValueError, match="need at least one sample"):
         sigmf_module.import_sigmf(destination, meta)
     assert not destination.exists()
+
+
+def test_export_rejects_complex_values_on_an_iq_axis(tmp_path: Path) -> None:
+    """Complex I/Q planes have no SigMF encoding and must not be combined.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    samples = np.array([[1 + 2j, 5 + 6j], [3 + 4j, 7 + 8j]], np.complex64)
+    store = FakeStore(
+        recordings=FakeRecordings(
+            {
+                "rec": FakeRecording(
+                    name="rec",
+                    global_metadata={"core:datatype": "cf32_le"},
+                    captures=[{"core:sample_start": 0}],
+                    samples=samples,
+                    sample_axes=("iq", "time"),
+                )
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module.export_sigmf(as_store(store), "rec", tmp_path / "out")
+    plan = plan_sigmf_export(as_store(store), "rec")
+    assert any("real dtype" in reason for reason in plan.rejected)
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module.coerce_samples_for_sigmf(
+            samples, sample_axes=("iq", "time")
+        )
+    with pytest.raises(ValueError, match="must be real"):
+        _complex_from_iq(samples[0], samples[1])
+    with pytest.raises(ValueError, match="real dtype"):
+        sigmf_module._encode_sigmf_samples(
+            samples,
+            sample_axes=("iq", "time"),
+            global_metadata={"core:datatype": "cf32_le"},
+        )
+    assert list(tmp_path.iterdir()) == []

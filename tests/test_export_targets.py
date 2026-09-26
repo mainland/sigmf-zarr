@@ -219,43 +219,6 @@ def test_export_treats_dangling_link_as_existing_target(
     )
 
 
-def test_archive_export_never_replaces_target_created_during_export(
-    store: SigMFZarrStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Archive publication refuses a file created after the existence check.
-
-    Args:
-        store: Source store.
-        tmp_path: Pytest temporary path fixture.
-        monkeypatch: Pytest monkeypatch fixture.
-    """
-    normalize = sigmf_module._reproducible_member
-    target = tmp_path / "bundle.sigmf"
-
-    def normalize_and_plant(member: tarfile.TarInfo) -> tarfile.TarInfo:
-        """Normalize a member while another writer claims the target.
-
-        Args:
-            member: Archive member header.
-
-        Returns:
-            Normalized member header.
-        """
-        target.write_text("other writer")
-        return normalize(member)
-
-    monkeypatch.setattr(
-        sigmf_module, "_reproducible_member", normalize_and_plant
-    )
-    with pytest.raises(ValueError, match="already exists"):
-        export_sigmf_archive(store, target, recording_names=["a"])
-    assert target.read_text() == "other writer"
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "bundle.sigmf",
-        "store.zarr",
-    ]
-
-
 @pytest.mark.parametrize("hard_links", [True, False])
 @pytest.mark.parametrize("planted", ["out.sigmf-meta", "out.sigmf-data"])
 def test_export_never_replaces_target_created_during_export(
@@ -312,6 +275,43 @@ def test_export_never_replaces_target_created_during_export(
     assert (tmp_path / planted).read_text() == "other writer"
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         planted,
+        "store.zarr",
+    ]
+
+
+def test_archive_export_never_replaces_target_created_during_export(
+    store: SigMFZarrStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive publication refuses a file created after the existence check.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    normalize = sigmf_module._reproducible_member
+    target = tmp_path / "bundle.sigmf"
+
+    def normalize_and_plant(member: tarfile.TarInfo) -> tarfile.TarInfo:
+        """Normalize a member while another writer claims the target.
+
+        Args:
+            member: Archive member header.
+
+        Returns:
+            Normalized member header.
+        """
+        target.write_text("other writer")
+        return normalize(member)
+
+    monkeypatch.setattr(
+        sigmf_module, "_reproducible_member", normalize_and_plant
+    )
+    with pytest.raises(ValueError, match="already exists"):
+        export_sigmf_archive(store, target, recording_names=["a"])
+    assert target.read_text() == "other writer"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "bundle.sigmf",
         "store.zarr",
     ]
 

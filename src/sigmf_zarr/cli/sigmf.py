@@ -276,6 +276,8 @@ class ExportCommand(Command):
                 for option, given in (
                     ("--recording-name", args.recording_name is not None),
                     ("--item-index", args.item_index is not None),
+                    ("--project-index", bool(args.project_index)),
+                    ("--dry-run", args.dry_run),
                 )
                 if given
             ]

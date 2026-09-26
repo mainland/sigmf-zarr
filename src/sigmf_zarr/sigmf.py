@@ -19,7 +19,6 @@ from os import PathLike
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, cast
 
-import jsonschema
 import numpy as np
 import numpy.typing as npt
 from sigmf import SHA512_KEY
@@ -46,7 +45,9 @@ from sigmf_zarr._import_target import (
 )
 from sigmf_zarr.export_plan import (
     _check_reserved_signal_fields,
+    export_omissions,
     project_item_indexes,
+    resolve_projected_indexes,
     validate_sigmf_collection_schema,
     validate_sigmf_schema,
 )
@@ -1574,27 +1575,22 @@ def _write_sigmf_recording(
 
 
 def _check_export_loss(
-    recording: SigMFRecording, *, allow_lossy: bool
+    recording: SigMFRecording,
+    *,
+    allow_lossy: bool,
+    project_indexes: Sequence[str] = (),
 ) -> None:
     """Require explicit permission to omit native metadata structures.
 
     Args:
         recording: Source recording.
         allow_lossy: Whether omissions may be reported as warnings.
+        project_indexes: Explicit item indexes preserved in extension JSON.
 
     Raises:
         ValueError: If export would discard metadata without permission.
     """
-    omitted = []
-    if len(recording.indexes) or recording.indexes.attrs:
-        omitted.append("indexes")
-    if len(recording.extensions) or recording.extensions.attrs:
-        omitted.append("extension groups or arrays")
-    if "channel" in recording.sample_axes and any(
-        recording.channel_metadata(index)
-        for index in range(recording.num_channels)
-    ):
-        omitted.append("per-channel metadata")
+    omitted = export_omissions(recording, project_indexes)
     if not omitted:
         return
     message = "Standard SigMF export omits " + ", ".join(omitted)
@@ -1693,25 +1689,6 @@ def _project_item_metadata(
         timestamps never carry into local captures or subsequent items.
     """
     return recording.signal(item_index).metadata
-
-
-def _validate_sigmf_schema(sigmf_file: SigMFFile) -> None:
-    """Check exported metadata against the SigMF schema before writing data.
-
-    Args:
-        sigmf_file: Standard SigMF file holding the prepared metadata.
-
-    Raises:
-        ValueError: If the metadata violates the SigMF schema, including
-            unsorted capture or annotation starts.
-    """
-    try:
-        sigmf_file.validate()
-    except jsonschema.exceptions.ValidationError as exc:
-        raise ValueError(
-            f"Exported metadata does not satisfy the SigMF schema: "
-            f"{exc.message}"
-        ) from exc
 
 
 def _validate_export_integrity(
@@ -1833,7 +1810,7 @@ def _export_metadata(
     )
 
 
-def export_sigmf(  # noqa: C901
+def export_sigmf(
     store: SigMFZarrStore,
     recording_name: str,
     output_path: str | PathLike[str],
@@ -1843,8 +1820,12 @@ def export_sigmf(  # noqa: C901
     force: bool = False,
     allow_lossy: bool = False,
     item_index: int | None = None,
+    project_indexes: Sequence[str] = (),
 ) -> Path:
     """Export one recording from a SigMF-Zarr store to standard SigMF files.
+
+    This operation raises `KeyError` if the recording or a projected index does
+    not exist.
 
     Args:
         store: Source SigMF-Zarr store.
@@ -1859,16 +1840,23 @@ def export_sigmf(  # noqa: C901
             and per-channel metadata. Defaults to rejection.
         item_index: Nonnegative item position to export from a batch. Each
             selected item becomes a separate standard SigMF recording.
+        project_indexes: Explicit item indexes retained with their descriptors
+            in the sigmf-zarr-indexes extension.
 
     Returns:
         Written `.sigmf-meta` path.
 
     Raises:
-        ValueError: If a batch has no valid selected item, target files exist,
-            metadata cannot be preserved or violates the SigMF schema, or
-            sample coordinates are invalid.
+        ValueError: If a batch has no valid selected item, the target is empty
+            or a directory name, target files or symbolic links exist without
+            overwrite permission, a target is neither a regular file nor a
+            symbolic link, metadata cannot be preserved or violates the SigMF
+            schema, sample coordinates are invalid, or a declared hash is
+            stale. Item exports check the recording metadata hash but not the
+            whole-recording sample hash.
     """
     recording = store.recordings.open(recording_name)
+    resolve_projected_indexes(recording, project_indexes)
     if recording.batched and item_index is None:
         raise ValueError(
             "Standard SigMF export only supports unbatched recordings "
@@ -1880,73 +1868,25 @@ def export_sigmf(  # noqa: C901
         or not 0 <= item_index < len(recording)
     ):
         raise ValueError("item_index must select an existing batch item")
-    _check_export_loss(recording, allow_lossy=allow_lossy)
-    if recording.integrity and not integrity_is_supported(recording.integrity):
-        raise ValueError(
-            "Recording uses an unsupported internal integrity algorithm or "
-            "version"
-        )
-    if (
-        recording.sample_sha512 is not None
-        and recording.sample_sha512 != recording.calculate_sample_sha512()
-    ):
-        raise ValueError(
-            "Recording internal sample SHA-512 does not match current data"
-        )
-    if (
-        recording.metadata_sha512 is not None
-        and recording.metadata_sha512 != recording.calculate_metadata_sha512()
-    ):
-        raise ValueError(
-            "Recording internal metadata SHA-512 does not match current "
-            "metadata"
-        )
-    _check_reserved_signal_fields(
-        {
-            "captures": recording.captures,
-            "annotations": recording.annotations,
-        },
-        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
-        name="SigMF export",
-    )
-    projected = (
-        None
-        if item_index is None
-        else _project_item_metadata(recording, item_index)
-    )
-    if not force:
-        _validate_export_metadata(recording, metadata=projected)
-    global_metadata = _prepare_export_global_metadata(
+    _check_export_loss(
         recording,
-        metadata=(
-            None
-            if projected is None
-            else json_object(projected["global"], name="global")
-        ),
+        allow_lossy=allow_lossy,
+        project_indexes=project_indexes,
     )
-    metadata: dict[str, object] = {
-        "global": global_metadata,
-        "captures": recording.captures
-        if projected is None
-        else projected["captures"],
-        "annotations": recording.annotations
-        if projected is None
-        else projected["annotations"],
-    }
-
-    export_metadata = json_object(metadata, name="export metadata")
-    _check_reserved_signal_fields(
-        export_metadata,
-        namespace=SigMFRecording.ZARR_EXTENSION_NAMESPACE,
-        name="SigMF export",
+    _validate_export_integrity(recording, samples=item_index is None)
+    metadata = _export_metadata(
+        recording,
+        item_index=item_index,
+        force=force,
+        project_indexes=project_indexes,
     )
-    _validate_import_metadata(export_metadata)
+    global_metadata = json_object(metadata["global"], name="global")
     sigmf_file = SigMFFile(metadata=deepcopy(metadata))
     if "core:version" in global_metadata:
         sigmf_file.set_global_field(
             "core:version", global_metadata["core:version"]
         )
-    _validate_sigmf_schema(sigmf_file)
+    validate_sigmf_schema(metadata)
     meta_path = _metadata_path(output_path)
     data_path = meta_path.with_suffix(".sigmf-data")
 
@@ -1958,8 +1898,8 @@ def export_sigmf(  # noqa: C901
         os.path.lexists(meta_path) or os.path.lexists(data_path)
     ):
         raise ValueError(exists_message)
-    _check_replaceable_target(meta_path)
-    _check_replaceable_target(data_path)
+    for target in (meta_path, data_path):
+        _check_replaceable_target(target)
 
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(

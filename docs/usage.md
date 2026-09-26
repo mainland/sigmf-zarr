@@ -169,6 +169,12 @@ sigmf-zarr store store.zarr collection paired export paired.sigmf
 An archive export with `--collection-name` and no `--recording` option also
 contains only the collection's recordings.
 
+The `--recording` and `--collection-name` options require `--archive`. The
+single-recording options `--recording-name`, `--item-index`,
+`--project-index`, and `--dry-run` must not be used with `--archive`. The
+command line rejects an option that does not apply to the selected export
+instead of ignoring it.
+
 Without `--overwrite`, export refuses a target path that holds any entry,
 including a symbolic link to a missing file. Export publishes its files without
 replacing an entry that another process creates while export runs.
@@ -226,7 +232,9 @@ With `--format json`, each `store` command prints one JSON object:
   `indexes`. `sample_count` is the length of the `time` axis, which is the
   item length in a batched recording. `item_count` is the number of batch
   items, or `1` for an unbatched recording.
-- `store STORE recording NAME export` prints `recording` and `output`.
+- `store STORE recording NAME export` prints `recording` and `output`. With
+  `--dry-run`, it prints the `SigMFExportPlan.as_dict()` report in both
+  output formats.
 - `store STORE collection NAME info` prints `name`, `recording_ids`,
   `metadata_sha512`, and `metadata_keys`.
 - `store STORE collection NAME export` prints `collection` and `output`.
@@ -236,7 +244,9 @@ With `--format json`, each `store` command prints one JSON object:
 Every command exits with one of these statuses:
 
 - `0`: The command succeeded.
-- `1`: A check failed. Validation or integrity verification found issues.
+- `1`: A check failed. Validation or integrity verification found issues,
+  or an export dry run found rejections or omissions that `--allow-lossy`
+  does not permit.
 - `2`: A usage or input error occurred. Examples are an invalid option, a
   missing or unreadable store, a missing recording, a failed remote read, and
   an invalid import source. The command prints the usage line of the selected
@@ -814,16 +824,23 @@ Captures and annotations are sorted by sample start. Export calculates a new
 item hash and checks any hash explicitly supplied in the item's global metadata.
 The source batch remains unchanged.
 
+Item export checks a declared recording `metadata_sha512` but not the recording
+`sample_sha512`, because that hash covers every item and verifying it would
+read the whole batch. Chunk CRC32C checks each sample chunk that export reads.
+Unbatched export verifies both hashes.
+
 Export checks the prepared metadata against the SigMF schema before writing any
 output and raises `ValueError` if it does not conform. For example, captures
 and annotations must be ordered by `core:sample_start`.
 
 Standard SigMF export supports only `time`, `iq`, and `channel` sample axes.
-Export rejects other axes, including when `force=True` or
-`allow_lossy=True`. Select a compatible signal layout before export.
+Export preflight and encoding reject other axes, including when `force=True`
+or `allow_lossy=True`. Select a compatible signal layout before export.
 
-Export rejects indexes, extension groups or arrays, and nonempty per-channel
-metadata because they have no selected interchange representation.
+Export rejects unprojected indexes, extension groups or arrays, nonempty
+per-channel metadata, and recording nodes outside the defined layout, such as an
+array inside a channel group, because they have no selected interchange
+representation.
 Pass `allow_lossy=True` or `--allow-lossy` to omit them with a warning. This option
 also applies to archive export. `force=True` and `--force` bypass stale sample
 span checks only. They do not authorize metadata loss or bypass hash checks.
@@ -1037,3 +1054,40 @@ store unchanged. A chunk or shard extent must be a positive integer, and a
 chunk or shard shape must have one extent per sample-array dimension. Import
 rollback and export replacement handle operation failures. They do not provide
 a transaction across process termination, power loss, or concurrent access.
+
+## Review an export before writing
+
+`plan_sigmf_export()` returns proposed metadata and lists of preserved,
+translated, regenerated, omitted, and rejected content. By default it streams
+samples to verify exact encoding and declared integrity. Use
+`verify_samples=False` for metadata inspection without sample reads. Such a
+plan does not establish lossless sample conversion. Planning never writes
+output or repairs source metadata, and export revalidates the source. As with
+export, a missing recording or projected index raises `KeyError` instead of
+appearing as a rejection.
+
+```python
+from sigmf_zarr import SigMFZarrStore, plan_sigmf_export
+
+with SigMFZarrStore.open("store.zarr") as store:
+    plan = plan_sigmf_export(
+        store, "rec", item_index=0, project_indexes=("mod_class_id", "snr_db")
+    )
+    print(plan.as_dict())
+```
+
+The equivalent command prints a JSON report and returns a nonzero status when
+rejections or unauthorized omissions prevent export:
+
+```bash
+sigmf-zarr export store.zarr item.sigmf-meta --recording-name rec \
+  --item-index 0 --project-index mod_class_id --project-index snr_db --dry-run
+```
+
+Remove `--dry-run` to write the recording. Explicitly selected indexes retain
+scalar values, category IDs and labels, units, and all JSON descriptors in the
+[SigMF-Zarr index projection extension](sigmf-zarr-indexes.sigmf-ext.md).
+Unselected native metadata remains an omission. Projection rejects conflicting
+existing JSON and does not infer canonical modulation or SNR meanings.
+The same options are available through the recording resource export command.
+Archive exports do not accept item selection, projection, or dry runs.
