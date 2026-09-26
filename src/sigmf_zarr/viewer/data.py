@@ -12,7 +12,12 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from sigmf_zarr._dtype import is_integer_scalar
 from sigmf_zarr.filtering import IndexFilter, filter_items
+from sigmf_zarr.indexes import (
+    _read_index_selection,
+    validate_categorical_values,
+)
 from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.query import IndexQuery
 from sigmf_zarr.readonly import ReadOnlyArray
@@ -61,6 +66,46 @@ class RecordingInfo:
             Item count, or one for an unbatched recording.
         """
         return self.shape[0] if self.batched else 1
+
+
+def _index_values(
+    recording: SigMFRecording, names: Sequence[str], positions: Sequence[int]
+) -> dict[str, list[JSONObject]]:
+    """Read a page of selected indexes without reading item JSON.
+
+    Args:
+        recording: Structurally opened recording.
+        names: Explicit item index names.
+        positions: Original item positions in requested order.
+
+    Returns:
+        Per-index lists of raw values and optional decoded labels.
+
+    Raises:
+        ValueError: If the selected index or its labels are invalid.
+    """
+    result: dict[str, list[JSONObject]] = {}
+    for name in names:
+        array = recording.index(name)
+        if array.attrs.get("axis") != "item" or "validity" in array.attrs:
+            raise ValueError("The record browser requires dense item indexes")
+        values = _read_index_selection(array, positions)
+        labels = None
+        if "labels" in array.attrs:
+            labels = validate_categorical_values(
+                values, labels=array.attrs["labels"]
+            )
+        result[name] = []
+        for value in values:
+            entry: JSONObject = {
+                "value": value.item()
+                if isinstance(value, np.generic)
+                else value
+            }
+            if labels is not None:
+                entry["label"] = labels[int(value)]
+            result[name].append(entry)
+    return result
 
 
 class DatasetSource:
@@ -224,3 +269,62 @@ class DatasetSource:
                 cancelled=cancelled,
                 progress=progress,
             )
+
+    def page(
+        self,
+        recording_name: str,
+        positions: Sequence[int],
+        indexes: Sequence[str] = (),
+    ) -> list[JSONObject]:
+        """Read selected index columns for a browser page.
+
+        This operation raises `IndexError` if an item position is invalid.
+
+        Args:
+            recording_name: Recording name.
+            positions: Original item positions, preserving order and repeats.
+            indexes: Explicitly selected item index names.
+
+        Returns:
+            Rows containing the original item and independent index values.
+
+        Raises:
+            ValueError: If the page exceeds 4096 rows or an index is invalid.
+        """
+        if len(positions) > 4096:
+            raise ValueError("Browser pages must contain at most 4096 rows")
+        with self._recording(recording_name) as recording:
+            count = len(recording) if recording.batched else 1
+            for position in positions:
+                _position(position, count, "item")
+            columns = _index_values(recording, indexes, positions)
+            return [
+                {
+                    "item": int(item),
+                    "indexes": {
+                        key: values[row] for key, values in columns.items()
+                    },
+                }
+                for row, item in enumerate(positions)
+            ]
+
+
+def _position(value: int, length: int, axis: str) -> int:
+    """Validate a nonnegative integer coordinate.
+
+    Args:
+        value: Selected position.
+        length: Axis length.
+        axis: Axis name for diagnostics.
+
+    Returns:
+        Integer position.
+
+    Raises:
+        IndexError: If the position is not a valid nonnegative integer.
+    """
+    if not is_integer_scalar(value):
+        raise IndexError(f"{axis} position must be an integer")
+    if not 0 <= value < length:
+        raise IndexError(f"{axis} position is out of range")
+    return int(value)

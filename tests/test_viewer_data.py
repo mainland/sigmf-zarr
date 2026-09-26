@@ -10,8 +10,25 @@ import pytest
 from zarr.core.array import Array
 from zarr.storage import LocalStore
 
+from sigmf_zarr.json import JSONObject
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 from sigmf_zarr.viewer import DatasetSource
+
+
+def nested(metadata: JSONObject | None, key: str) -> JSONObject:
+    """Return a nested metadata object without copying it.
+
+    Args:
+        metadata: Metadata object that must be present.
+        key: Member that must contain a JSON object.
+
+    Returns:
+        The member object itself.
+    """
+    assert metadata is not None
+    value = metadata[key]
+    assert isinstance(value, dict)
+    return value
 
 
 @pytest.fixture(params=[2, 3])
@@ -122,6 +139,50 @@ def test_descriptor_reads_do_not_scan_payload(
     assert info.item_count == 3
     assert info.axes == ("item", "time", "channel", "iq")
     assert info.indexes["class"]["field"] == "test:class"
+
+
+def test_page_preserves_original_positions_and_avoids_json(
+    source: DatasetSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pages preserve order and repeats without scanning JSON or samples.
+
+    Args:
+        source: Example data source.
+        monkeypatch: Patch fixture.
+    """
+    original = Array.__getitem__
+
+    def read(
+        array: Array[Any], selection: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Observe access during the test.
+
+        Args:
+            array: Array being observed.
+            selection: Array selection.
+            *args: Additional positional selection arguments.
+            **kwargs: Additional keyword selection arguments.
+
+        Returns:
+            Observed operation result.
+        """
+        assert not array.path.endswith(("samples", "item_metadata"))
+        return original(array, selection, *args, **kwargs)
+
+    monkeypatch.setattr(Array, "__getitem__", read)
+    rows = source.page("rec", [2, 0, 2, 1], ["class"])
+    assert [row["item"] for row in rows] == [2, 0, 2, 1]
+    assert nested(rows[-1], "indexes")["class"] == {
+        "value": 1,
+        "label": "QPSK",
+    }
+    with pytest.raises(IndexError):
+        source.page("rec", [-1])
+    for unit in ("ns", "D"):
+        with pytest.raises(IndexError, match="integer"):
+            source.page("rec", [cast(Any, np.timedelta64(1, unit))])
+    with pytest.raises(ValueError, match="at most 4096 rows"):
+        source.page("rec", [0] * 4097)
 
 
 def test_unbatched_and_selection_errors(source: DatasetSource) -> None:
