@@ -339,3 +339,169 @@ def test_complex_dtype_with_iq_axis_is_rejected(
     report = validate_store(store_path)
     assert [issue.path for issue in report.issues] == ["recordings/rec"]
     assert message in report.issues[0].message
+
+
+_BAD_NAMES = ["line\nfeed", "escape\x1b[2J", "bell\x07", "surrogate\udc80"]
+"""Names with control characters or a lone surrogate."""
+
+
+@pytest.mark.parametrize("name", _BAD_NAMES)
+def test_writers_reject_names_with_control_characters(
+    tmp_path: Path, name: str
+) -> None:
+    """Resource and array names must be printable Unicode text.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        name: Invalid name.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    message = "must not contain control characters or lone surrogates"
+
+    with pytest.raises(ValueError, match=message):
+        store.recordings.create(name, sample_shape=(4,))
+    with pytest.raises(ValueError, match=message):
+        store.collections.create(name, recording_ids=["rec"])
+    with pytest.raises(ValueError, match=message):
+        recording.add_index(f"q/{name}", np.zeros(4), axis="time", field="x")
+    with pytest.raises(ValueError, match=message):
+        recording.add_extension_array(name, np.zeros(2))
+    with pytest.raises(ValueError, match=message):
+        store.add_index(name, np.zeros(2))
+    assert store.list_recordings() == ("rec",)
+
+
+def _remove_node_document(
+    store_path: Path, path: str, zarr_format: int
+) -> None:
+    """Delete a node's metadata document but keep its other keys.
+
+    Args:
+        store_path: Store root.
+        path: Node path relative to the root.
+        zarr_format: Physical Zarr format.
+    """
+    document = "zarr.json" if zarr_format == 3 else ".zgroup"
+    (store_path / path / document).unlink()
+    (store_path / path / ".zattrs").unlink(missing_ok=True)
+
+
+@FORMATS
+@pytest.mark.filterwarnings("ignore::zarr.errors.ZarrUserWarning")
+def test_validation_reports_orphan_prefixes(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Keys under a resource name without node metadata are reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    store.recordings.create("gone", sample_shape=(4,))
+    store.collections.create("col", recording_ids=["rec"])
+    _remove_node_document(store_path, "recordings/gone", zarr_format)
+    _remove_node_document(store_path, "collections/col", zarr_format)
+
+    assert _issues(validate_store(store_path)) == [
+        (
+            "collections/col",
+            "keys exist under this name, but it has no Zarr node metadata",
+        ),
+        (
+            "recordings/gone",
+            "keys exist under this name, but it has no Zarr node metadata",
+        ),
+    ]
+
+
+@FORMATS
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        (
+            {"core:version": 7},
+            "$.collection['core:version']: 7 is not of type 'string'",
+        ),
+        (
+            {"core:description": ["a"]},
+            "$.collection['core:description']: ['a'] is not of type 'string'",
+        ),
+    ],
+)
+def test_validation_applies_sigmf_collection_schema(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    metadata: dict[str, Any],
+    message: str,
+) -> None:
+    """Collection metadata that export would reject is reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        metadata: Collection metadata.
+        message: Expected issue detail.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    store.collections.create("col", recording_ids=["rec"], metadata=metadata)
+
+    prefix = "metadata does not satisfy the SigMF collection schema: "
+    assert _issues(validate_store(store_path)) == [
+        ("collections/col", prefix + message)
+    ]
+
+
+def test_collection_schema_permits_absent_version(tmp_path: Path) -> None:
+    """Export supplies `core:version`, so a collection may omit it.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path)
+    store.recordings.create("rec", sample_shape=(4,))
+    store.collections.create(
+        "col",
+        recording_ids=["rec"],
+        metadata={"core:description": "pair", "x:field": [1, 2]},
+    )
+
+    assert validate_store(store_path).issues == ()
+
+
+@FORMATS
+def test_collection_recording_ids_must_be_unique(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Writers reject, and validation reports, repeated recording IDs.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(4,))
+    collection = store.collections.create("col", recording_ids=["rec"])
+    message = "recording IDs must be unique"
+    with pytest.raises(ValueError, match=message):
+        store.collections.create("dup", recording_ids=["rec", "rec"])
+    with pytest.raises(ValueError, match=message):
+        collection.set_recording_ids(["rec", "rec"])
+    _raw_group(store_path, "collections/col").attrs["recording_ids"] = [
+        "rec",
+        "rec",
+    ]
+
+    assert _issues(validate_store(store_path)) == [
+        (
+            "collections/col",
+            "recording_ids must be unique, got ['rec'] more than once",
+        )
+    ]
