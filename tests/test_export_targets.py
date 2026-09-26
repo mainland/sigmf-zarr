@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,50 @@ def test_export_retains_dots_in_target_stems(
     assert data_target == tmp_path / "out" / "a.sigmf-meta"
 
 
+def test_archive_export_of_missing_collection_raises_key_error(
+    store: SigMFZarrStore, tmp_path: Path
+) -> None:
+    """Archive export must not create a missing collection in its source.
+
+    Args:
+        store: Writable source store.
+        tmp_path: Pytest temporary path fixture.
+    """
+    with pytest.raises(KeyError):
+        export_sigmf_archive(
+            store, tmp_path / "bundle.sigmf", collection_name="typo"
+        )
+    assert store.list_collections() == ()
+    assert store.verify_integrity()
+    assert not (tmp_path / "bundle.sigmf").exists()
+
+
+def test_collection_archive_contains_only_its_recordings(
+    store: SigMFZarrStore, tmp_path: Path
+) -> None:
+    """A collection export contains its members and no other recording.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+    """
+    store.collections.create("pair", recording_ids=["b", "a"])
+    archive = export_sigmf_archive(
+        store, tmp_path / "pair", collection_name="pair"
+    )
+    assert archive == tmp_path / "pair.sigmf"
+    with tarfile.open(archive) as members:
+        names = sorted(Path(name).name for name in members.getnames())
+    assert names == [
+        "a.sigmf-data",
+        "a.sigmf-meta",
+        "b.sigmf-data",
+        "b.sigmf-meta",
+        "pair",
+        "pair.sigmf-collection",
+    ]
+
+
 def test_archive_retains_dots_in_target_stem(
     store: SigMFZarrStore, tmp_path: Path
 ) -> None:
@@ -124,6 +169,91 @@ def test_overwrite_replaces_symbolic_link_at_recording_target(
     assert not link.is_symlink()
     assert link.is_file()
     assert linked.is_dir()
+
+
+def test_archive_overwrite_rejects_directory_target(
+    store: SigMFZarrStore, tmp_path: Path
+) -> None:
+    """Archive overwrite never replaces a directory at the archive path.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+    """
+    directory = tmp_path / "bundle.sigmf"
+    directory.mkdir()
+    (directory / "precious.txt").write_text("keep")
+    with pytest.raises(ValueError, match="not a regular file"):
+        export_sigmf_archive(store, directory, overwrite=True)
+    assert (directory / "precious.txt").read_text() == "keep"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "bundle.sigmf",
+        "store.zarr",
+    ]
+
+
+@pytest.mark.parametrize(
+    "link_name", ["out.sigmf-meta", "out.sigmf-data", "out.sigmf"]
+)
+def test_export_treats_dangling_link_as_existing_target(
+    store: SigMFZarrStore, tmp_path: Path, link_name: str
+) -> None:
+    """Export without overwrite keeps a symbolic link to a missing file.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        link_name: Target occupied by a dangling link.
+    """
+    link = tmp_path / link_name
+    link.symlink_to(tmp_path / "missing")
+    if link.suffix == ".sigmf":
+        with pytest.raises(ValueError, match="already exists"):
+            export_sigmf_archive(store, tmp_path / "out")
+    else:
+        with pytest.raises(ValueError, match="already exist"):
+            export_sigmf(store, "a", tmp_path / "out")
+    assert link.is_symlink()
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        [link_name, "store.zarr"]
+    )
+
+
+def test_archive_export_never_replaces_target_created_during_export(
+    store: SigMFZarrStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive publication refuses a file created after the existence check.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    normalize = sigmf_module._reproducible_member
+    target = tmp_path / "bundle.sigmf"
+
+    def normalize_and_plant(member: tarfile.TarInfo) -> tarfile.TarInfo:
+        """Normalize a member while another writer claims the target.
+
+        Args:
+            member: Archive member header.
+
+        Returns:
+            Normalized member header.
+        """
+        target.write_text("other writer")
+        return normalize(member)
+
+    monkeypatch.setattr(
+        sigmf_module, "_reproducible_member", normalize_and_plant
+    )
+    with pytest.raises(ValueError, match="already exists"):
+        export_sigmf_archive(store, target, recording_names=["a"])
+    assert target.read_text() == "other writer"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "bundle.sigmf",
+        "store.zarr",
+    ]
 
 
 @pytest.mark.parametrize("hard_links", [True, False])

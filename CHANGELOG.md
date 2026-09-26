@@ -167,8 +167,8 @@ complete.
 
 - Import and export standard SigMF recordings, archives, and collections.
   Preserve and verify standard SigMF dataset hashes.
-- Preserve exact dataset encodings, source recording versions, and absolute
-  sample coordinates based on `core:offset`.
+- Preserve exact dataset encodings, source recording and collection versions,
+  and absolute sample coordinates based on `core:offset`.
 - Export explicitly selected batch items with resolved capture scopes,
   independent timestamps, and per-item dataset hashes.
 - Reject unsupported input metadata before destination creation. Reject sample
@@ -178,6 +178,8 @@ complete.
 - Check exported metadata against the SigMF schema before writing output.
 - Move replaced recordings and collections to a backup during archive import
   instead of copying them.
+- Rename the public Python API parameter `archive_target` of
+  `export_sigmf_archive()` to `output_path`. The old name is not accepted.
 - Reject export targets that are empty or end in `.` or `..`.
 - Reject a complex dtype on an `iq` axis in export.
 - Reject export targets that end in `/` or `/.`. Roll back export

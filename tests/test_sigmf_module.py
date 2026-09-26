@@ -1704,6 +1704,7 @@ def test_export_sigmf_archive_writes_collection_file(
         overwrite: bool = False,
         pretty: bool = True,
         force: bool = False,
+        allow_lossy: bool = False,
     ) -> Path:
         """Write fake exported SigMF files.
 
@@ -1714,11 +1715,12 @@ def test_export_sigmf_archive_writes_collection_file(
             overwrite: Whether to replace existing files.
             pretty: Whether to pretty-print JSON.
             force: Whether to bypass stale metadata validation.
+            allow_lossy: Whether metadata may be omitted.
 
         Returns:
             Written metadata path.
         """
-        del _store, overwrite, pretty, force
+        del _store, overwrite, pretty, force, allow_lossy
         meta_path = Path(output_path).with_suffix(".sigmf-meta")
         write_standard_sigmf(
             meta_path,
@@ -2090,6 +2092,100 @@ def test_export_regenerates_external_dataset_reference(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_archive_preserves_dotted_names_and_collection_subset_order(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Collection archives must preserve dotted names and ordered membership.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        zarr_format: Physical storage format.
+    """
+    names = ("rec.a", "rec.b", "other", "rec", "rec.sigmf-meta")
+    members = ("rec.sigmf-meta", "rec.b", "rec", "rec.a")
+    store = SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    )
+    for index, name in enumerate(names):
+        recording = store.recordings.create(
+            name,
+            sample_dtype=np.float32,
+            sample_shape=(3,),
+            sample_axes=("time",),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        recording.set_samples(np.arange(3, dtype=np.float32) + index)
+    store.collections.create("pair.v1", recording_ids=members)
+    archive = sigmf_module.export_sigmf_archive(
+        store, tmp_path / "bundle.sigmf", collection_name="pair.v1"
+    )
+    imported = sigmf_module.import_sigmf_archive(
+        tmp_path / "imported.zarr", archive, zarr_format=zarr_format
+    )
+    # A collection export contains only the collection's recordings.
+    assert set(imported.list_recordings()) == set(members)
+    assert imported.collections.open("pair.v1").recording_ids == members
+    for index, name in enumerate(names):
+        if name in members:
+            np.testing.assert_array_equal(
+                imported.recordings.open(name).samples[:],
+                np.arange(3, dtype=np.float32) + index,
+            )
+    assert imported.verify_integrity()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize(
+    "suffix", [".sigmf-data", ".sigmf-meta", ".sigmf-collection"]
+)
+def test_archive_output_name_with_sigmf_suffix_round_trips(
+    tmp_path: Path, zarr_format: ZarrFormat, suffix: str
+) -> None:
+    """A SigMF file suffix in the output stem must not name a directory.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+        zarr_format: Physical storage format.
+        suffix: Suffix in the archive output stem.
+    """
+    store = SigMFZarrStore.create(
+        tmp_path / "source.zarr", zarr_format=zarr_format
+    )
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(3,),
+        sample_axes=("time",),
+        global_metadata={"core:datatype": "rf32_le"},
+    )
+    recording.set_samples(np.arange(3, dtype=np.float32))
+    archive = sigmf_module.export_sigmf_archive(
+        store, tmp_path / f"bundle{suffix}.sigmf"
+    )
+    imported = sigmf_module.import_sigmf_archive(
+        tmp_path / "imported.zarr", archive, zarr_format=zarr_format
+    )
+    np.testing.assert_array_equal(
+        imported.recordings.open("rec").samples[:],
+        np.arange(3, dtype=np.float32),
+    )
+
+
+def test_archive_rejects_duplicate_recording_names(tmp_path: Path) -> None:
+    """Repeated selections must be rejected before archive publication.
+
+    Args:
+        tmp_path: Temporary directory fixture.
+    """
+    with pytest.raises(ValueError, match="must be unique"):
+        sigmf_module.export_sigmf_archive(
+            as_store(FakeStore()),
+            tmp_path / "bundle.sigmf",
+            recording_names=["rec", "rec"],
+        )
+    assert not (tmp_path / "bundle.sigmf").exists()
+
+
 def test_sigmf_import_reads_bounded_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2430,39 +2526,3 @@ def test_sigmf_axes_cannot_name_an_unrepresented_dimension() -> None:
         coerce_samples_for_sigmf(
             np.ones((2, 8)), sample_axes=("feature", "time")
         )
-
-
-@pytest.mark.parametrize("zarr_format", [2, 3])
-@pytest.mark.parametrize(
-    "suffix", [".sigmf-data", ".sigmf-meta", ".sigmf-collection"]
-)
-def test_archive_output_name_with_sigmf_suffix_round_trips(
-    tmp_path: Path, zarr_format: ZarrFormat, suffix: str
-) -> None:
-    """A SigMF file suffix in the output stem must not name a directory.
-
-    Args:
-        tmp_path: Temporary directory fixture.
-        zarr_format: Physical storage format.
-        suffix: Suffix in the archive output stem.
-    """
-    store = SigMFZarrStore.create(
-        tmp_path / "source.zarr", zarr_format=zarr_format
-    )
-    recording = store.recordings.create(
-        "rec",
-        sample_shape=(3,),
-        sample_axes=("time",),
-        global_metadata={"core:datatype": "rf32_le"},
-    )
-    recording.set_samples(np.arange(3, dtype=np.float32))
-    archive = sigmf_module.export_sigmf_archive(
-        store, tmp_path / f"bundle{suffix}.sigmf"
-    )
-    imported = sigmf_module.import_sigmf_archive(
-        tmp_path / "imported.zarr", archive, zarr_format=zarr_format
-    )
-    np.testing.assert_array_equal(
-        imported.recordings.open("rec").samples[:],
-        np.arange(3, dtype=np.float32),
-    )

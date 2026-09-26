@@ -158,6 +158,15 @@ Export a standard SigMF archive:
 sigmf-zarr export store.zarr output.sigmf --archive --recording rec1
 ```
 
+Export a collection and the recordings it references:
+
+```bash
+sigmf-zarr store store.zarr collection paired export paired.sigmf
+```
+
+An archive export with `--collection-name` and no `--recording` option also
+contains only the collection's recordings.
+
 Without `--overwrite`, export refuses a target path that holds any entry,
 including a symbolic link to a missing file. Export publishes its files without
 replacing an entry that another process creates while export runs.
@@ -176,6 +185,11 @@ directory at a target path after the initial check, export moves that
 directory back, raises `ValueError`, and leaves the previous files in place.
 Any exception during publication, including `KeyboardInterrupt`, restores the
 previous files before it propagates.
+
+Archive export writes every member with UID and GID 0, empty owner and group
+names, mode `0o755` for directories and `0o644` for files, and modification
+time 0, the Unix epoch. Exports of the same content to the same target name
+therefore produce identical archive bytes.
 
 The `sigmf-zarr import sigmf` command detects standard SigMF metadata files
 and archives from the file suffix. Use `--format` when the suffix is ambiguous.
@@ -818,14 +832,16 @@ restores the declared byte order for floating-point samples.
 
 Standard SigMF import reads sample data in bounded blocks. Sample conversion
 does not require materializing the complete dataset. Export regenerates the
-dataset reference for its output files.
+dataset reference for its output files and preserves dotted recording names
+and collection membership in archives.
 
 Import retains the source `core:version`, capture timestamps, annotations, and
-namespaced fields within the three standard metadata sections. Conversion does
-not preserve JSON formatting, archive layout, or metadata-file bytes. Export
-may insert default `core:num_channels` and `core:offset` values, removes
-`core:dataset` for its conforming output pair, and regenerates dataset and
-collection stream hashes.
+namespaced fields within the three standard metadata sections. Collection
+versions and custom fields are also retained when the collection is selected
+for archive export. Conversion does not preserve JSON formatting, archive
+layout, or metadata-file bytes. Export may insert default `core:num_channels`
+and `core:offset` values, removes `core:dataset` for its conforming output pair,
+and regenerates dataset and collection stream hashes.
 
 Import rejects metadata-only inputs, datasets with nonzero `core:header_bytes`
 or `core:trailing_bytes`, and extension-defined top-level objects. Import also
