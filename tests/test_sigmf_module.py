@@ -201,6 +201,17 @@ class FakeRecording:
         """
         return int(self.samples.shape[self.axis_index("time")])
 
+    @property
+    def num_channels(self) -> int:
+        """Return the fake recording's channel count.
+
+        Returns:
+            Explicit channel-axis length, or one when it is absent.
+        """
+        if "channel" not in self.sample_axes:
+            return 1
+        return int(self.samples.shape[self.axis_index("channel")])
+
 
 class FakeRecordings:
     """Simple recordings view with create/open behavior."""
@@ -537,6 +548,25 @@ def test_calculate_and_verify_sha512_stream_sample_chunks() -> None:
         slice(10, 15),
         slice(15, 16),
     ]
+
+
+def test_prepare_export_global_omits_implicit_single_channel() -> None:
+    """Metadata preparation should not add implicit single-channel metadata."""
+    global_metadata: JSONObject = {
+        "core:datatype": "rf32_le",
+        "core:version": "1.2.0",
+    }
+    recording = FakeRecording(
+        name="rec",
+        global_metadata=global_metadata,
+        samples=TEST_FLOAT32_DATA.copy(),
+    )
+
+    metadata = sigmf_module._prepare_export_global_metadata(
+        as_recording(recording)
+    )
+
+    assert "core:num_channels" not in metadata
 
 
 def test_strip_zarr_metadata_preserves_unrelated_extensions() -> None:

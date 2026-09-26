@@ -366,6 +366,45 @@ def _sigmf_num_channels(global_metadata: JSONObject) -> int:
     return num_channels
 
 
+def _prepare_export_global_metadata(recording: SigMFRecording) -> JSONObject:
+    """Return SigMF global metadata prepared for standard export.
+
+    Args:
+        recording: Recording being exported.
+
+    Returns:
+        Stripped global metadata with `core:num_channels` validated against the
+        declared channel axis and filled for multi-channel recordings.
+
+    Raises:
+        ValueError: If `core:num_channels` is not a positive integer or does
+            not match the derived channel count.
+    """
+    metadata = strip_zarr_metadata(recording.global_metadata)
+    channel_count = recording.num_channels
+    field = "core:num_channels"
+    declared_value = metadata.get(field)
+
+    if declared_value is None:
+        if channel_count > 1:
+            metadata[field] = channel_count
+        return metadata
+
+    declared_count = _metadata_integer(
+        declared_value,
+        field=field,
+        label="global metadata",
+    )
+    if declared_count <= 0:
+        raise ValueError(f"global metadata field {field!r} must be positive")
+    if declared_count != channel_count:
+        raise ValueError(
+            f"global metadata field {field!r} is {declared_count}, but "
+            f"the recording channel axis has length {channel_count}"
+        )
+    return metadata
+
+
 def _sample_chunk_size(
     samples: object,
     *,
