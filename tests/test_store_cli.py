@@ -122,6 +122,24 @@ def test_untrusted_names_cannot_forge_output_lines(
     ]
 
 
+def test_option_conflict_uses_subcommand_usage(
+    store_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An option error prints the usage line of the selected subcommand.
+
+    Args:
+        store_path: Example store path.
+        capsys: Pytest capture fixture.
+    """
+    with pytest.raises(SystemExit) as exit_info:
+        run(["export", str(store_path), str(store_path.parent / "out")])
+    assert exit_info.value.code == 2
+    usage, message = capsys.readouterr().err.split("sigmf-zarr: error: ")
+    assert usage.startswith("usage: sigmf-zarr export ")
+    assert "--recording-name" in usage
+    assert message.startswith("--recording-name is required")
+
+
 def test_recording_json_counts_samples_and_items(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

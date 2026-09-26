@@ -208,3 +208,6 @@ complete.
   `item_count` in `store STORE recording NAME info --format json`.
 - Escape each untrusted field before joining output lines, including
   `--debug` tracebacks, so names with line feeds cannot forge output lines.
+- Exit with status 2 for backend client, overflow, and memory errors.
+- Name command-line options rather than Python parameters in errors and print
+  the selected subcommand's usage line.

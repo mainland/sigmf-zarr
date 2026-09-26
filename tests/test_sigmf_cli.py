@@ -78,6 +78,22 @@ def test_command_run_configures_logging(
     assert parsed.log is None
 
 
+def test_unrecognized_option_escapes_control_characters(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unrecognized options appear as escaped text in parser errors.
+
+    Args:
+        capsys: Pytest output capture fixture.
+    """
+    with pytest.raises(SystemExit) as error:
+        sigmf_cli.SigMFCommand().run(["store", "dummy", "info", "--bad\x1b"])
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert r"unrecognized arguments: --bad\x1b" in stderr
+    assert "\x1b" not in stderr
+
+
 def test_failed_log_open_escapes_control_characters(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -254,6 +270,46 @@ def test_debug_traceback_is_escaped(
     assert "Traceback (most recent call last):" in err
     assert "ValueError: key\\x1b]8;;http://x\\x07\\x1b[2J" in err
     assert "\x1b" not in err
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (OverflowError("shape too large"), "shape too large"),
+        (MemoryError(), "MemoryError"),
+        (PermissionError(13, "Permission denied"), "[Errno 13] Permission"),
+    ],
+)
+def test_input_errors_exit_with_status_two(
+    capsys: pytest.CaptureFixture[str], error: BaseException, message: str
+) -> None:
+    """Input failures print one error line and exit with status 2.
+
+    Args:
+        capsys: Pytest output capture fixture.
+        error: Exception raised by the command.
+        message: Expected message text.
+    """
+    with pytest.raises(SystemExit) as exit_info:
+        RaisingCommand(error).run([])
+    assert exit_info.value.code == 2
+    assert f": error: {message}" in capsys.readouterr().err
+
+
+def test_http_client_errors_exit_with_status_two(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An HTTP client error that escapes the store is an input error.
+
+    Args:
+        capsys: Pytest output capture fixture.
+    """
+    aiohttp = pytest.importorskip("aiohttp")
+    error = aiohttp.ClientPayloadError("Response payload is not completed")
+    with pytest.raises(SystemExit) as exit_info:
+        RaisingCommand(error).run([])
+    assert exit_info.value.code == 2
+    assert "payload is not completed" in capsys.readouterr().err
 
 
 def test_command_line_program_name_is_sigmf_zarr(

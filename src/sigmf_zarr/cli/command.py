@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 import traceback
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, NoReturn
 
 from sigmf_zarr._text import escape_lines, escape_text
 from sigmf_zarr._version import __version__
@@ -26,14 +27,40 @@ def package_version() -> str:
     return __version__
 
 
-def error_message(exc: BaseException) -> str:
+class CommandParser(argparse.ArgumentParser):
+    """Argument parser whose errors name the program, not the subcommand.
+
+    A subcommand parser prints its own usage line, so the line shows the
+    options that apply. The message prefix names the program alone, as
+    `sigmf-zarr: error:`, for every subcommand.
+    """
+
+    def error(self, message: str) -> NoReturn:
+        """Print the usage line and message, then exit with status 2.
+
+        This method raises `SystemExit` with status 2.
+
+        Args:
+            message: Error message.
+        """
+        self.print_usage(sys.stderr)
+        program = self.prog.split(" ", 1)[0]
+        self.exit(2, f"{program}: error: {escape_text(message)}\n")
+
+
+def error_message(
+    exc: BaseException, options: Mapping[str, str] | None = None
+) -> str:
     """Return a one-line, escaped command-line message for an exception.
 
-    The whole message is escaped as one line, because it can quote untrusted
-    names that contain line feeds.
+    Library messages name Python parameters, such as `overwrite=True`. Each
+    parameter in `options` is replaced by its command-line option. The whole
+    message is escaped as one line, because it can quote untrusted names that
+    contain line feeds.
 
     Args:
         exc: Exception to report.
+        options: Python parameter names mapped to option names.
 
     Returns:
         Printable message. An exception with an empty message, such as
@@ -44,7 +71,40 @@ def error_message(exc: BaseException) -> str:
         message = f"not found: {exc.args[0]!r}"
     else:
         message = str(exc) or type(exc).__name__
+    for parameter, option in (options or {}).items():
+        name = re.escape(parameter)
+        message = re.sub(rf"\b{name}=True\b", option, message)
+        if "_" in parameter:
+            # A bare identifier with an underscore is a parameter name. Plain
+            # words, such as overwrite, also occur in prose. Quoted names and
+            # path segments are store content, not parameters.
+            message = re.sub(
+                rf"(?<![\w\-/'\"]){name}(?![\w\-/'\"=])", option, message
+            )
     return escape_text(message)
+
+
+def _input_errors() -> tuple[type[BaseException], ...]:
+    """Return the exception types that a command reports as input errors.
+
+    Returns:
+        Exception types. Backend client errors are included only when the
+        backend is already loaded, so this check imports no backend.
+    """
+    errors: tuple[type[BaseException], ...] = (
+        KeyError,
+        MemoryError,
+        OSError,
+        OverflowError,
+        RuntimeError,
+        ValueError,
+    )
+    # Remote stores should translate backend errors to OSError. These types
+    # cover any that still escape, such as a truncated HTTP body.
+    aiohttp = sys.modules.get("aiohttp")
+    if aiohttp is not None:
+        errors += (aiohttp.ClientError,)
+    return errors
 
 
 class EscapingFormatter(logging.Formatter):
@@ -127,8 +187,14 @@ class Command(ABC):
     )
     """Logging format used by command-line entrypoints."""
 
+    parameter_options: ClassVar[Mapping[str, str]] = {}
+    """Python parameter names in library messages mapped to option names."""
+
     description: str
     """Command-line description."""
+
+    parser: argparse.ArgumentParser | None = None
+    """Parser built or registered for this command, used for its errors."""
 
     def __init__(self, description: str) -> None:
         """Initialize the command.
@@ -152,9 +218,8 @@ class Command(ABC):
         Returns:
             Configured argument parser.
         """
-        parser = argparse.ArgumentParser(
-            prog=self.prog, description=self.description
-        )
+        parser = CommandParser(prog=self.prog, description=self.description)
+        self.parser = parser
         self.add_common_arguments(parser)
         self.add_arguments(parser)
         return parser
@@ -244,6 +309,7 @@ class Command(ABC):
         # Store command objects directly in the namespace so nested groups can
         # dispatch without reconstructing behavior from command names.
         parser.set_defaults(command=self, handler=self.handle)
+        self.parser = parser
         self.add_arguments(parser)
         return parser
 
@@ -251,9 +317,10 @@ class Command(ABC):
         """Parse arguments, configure logging, and run the command.
 
         Usage errors and invalid input, including a missing or unreadable
-        store, exit through `parser.error` with status 2. Messages, log
-        records, warnings, and debug tracebacks have nonprintable characters
-        escaped, because they can quote untrusted store content.
+        store, exit through the selected command's `parser.error` with status
+        2. Messages, log records, warnings, and debug tracebacks have
+        nonprintable characters escaped, because they can quote untrusted store
+        content.
 
         Args:
             argv: Optional argument sequence. Defaults to `sys.argv`.
@@ -269,13 +336,16 @@ class Command(ABC):
         args = parser.parse_args(argv)
         self.validate_arguments(parser, args)
         self.configure_logging(parser=parser, args=args)
+        # Report errors with the selected subcommand's usage line.
+        command: Command = getattr(args, "command", self)
+        error_parser = command.parser or parser
         # Replacing the formatter rather than `showwarning` leaves warnings
         # recorded by `warnings.catch_warnings(record=True)` unchanged.
         saved_format_warning = warnings.formatwarning
         warnings.formatwarning = format_escaped_warning
         try:
             return self.handle(args)
-        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        except _input_errors() as exc:
             # Normal command-line use reports concise argparse errors with the
             # same exit behavior as parsing. numcodecs reports Zarr format 2
             # checksum mismatches as RuntimeError, so data corruption is
@@ -285,7 +355,7 @@ class Command(ABC):
                 # of letting the interpreter print it raw.
                 sys.stderr.write(escape_lines(traceback.format_exc()))
                 raise SystemExit(1) from exc
-            parser.error(error_message(exc))
+            error_parser.error(error_message(exc, command.parameter_options))
         finally:
             warnings.formatwarning = saved_format_warning
 
@@ -322,6 +392,16 @@ class Command(ABC):
 
 class ImportCommand(Command):
     """Base class for commands that import into a SigMF-Zarr store."""
+
+    parameter_options: ClassVar[Mapping[str, str]] = {
+        "overwrite_store": "--overwrite-store",
+        "overwrite_recording": "--overwrite-recording",
+        "overwrite_collection": "--overwrite-collection",
+        "recording_name": "--recording-name",
+        "zarr_format": "--zarr-format",
+        "batch_size": "--batch-size",
+    }
+    """Importer parameters mapped to their command-line options."""
 
     source_help: str
     """Help text for the positional source argument."""
@@ -403,6 +483,7 @@ class ImportCommand(Command):
 
 __all__ = [
     "Command",
+    "CommandParser",
     "EscapingFormatter",
     "ImportCommand",
     "error_message",

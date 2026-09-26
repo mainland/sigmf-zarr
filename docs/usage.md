@@ -163,8 +163,11 @@ Every command exits with one of these statuses:
 - `1`: A check failed. Validation or integrity verification found issues.
 - `2`: A usage or input error occurred. Examples are an invalid option, a
   missing or unreadable store, a missing recording, a failed remote read, and
-  an invalid import source. The command prints a message that starts with
-  `sigmf-zarr: error:` to standard error.
+  an invalid import source. The command prints the usage line of the selected
+  subcommand and a message that starts with `sigmf-zarr: error:` to standard
+  error. Where a library message names a Python parameter that has a
+  command-line option, such as `overwrite=True`, the message names the
+  option, such as `--overwrite`.
 
 With `--debug`, an input error prints its Python traceback to standard error
 instead, and the command exits with status 1.
