@@ -69,7 +69,7 @@ it invalid. It raises `ValueError` for an unsupported or malformed binding. A
 well-formed binding has exactly the fields `version`, `sample_sha512`,
 `source_metadata_sha512`, and `indexes`. Each digest is 128 lowercase
 hexadecimal characters, and each index entry has exactly `sha512` and an
-`attributes` object. It does not refresh, invalidate, or delete derived values.
-Adding an unrelated index leaves the binding unchanged. Both operations scan
-data and should be requested explicitly rather than run during ordinary index
-reads.
+`attributes` object. `add_split()` applies the same check to `input_binding`.
+It does not refresh, invalidate, or delete derived values. Adding an unrelated
+index leaves the binding unchanged. Both operations scan data and should be
+requested explicitly rather than run during ordinary index reads.

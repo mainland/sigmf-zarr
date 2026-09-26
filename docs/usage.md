@@ -603,6 +603,58 @@ For consumers that need raw IDs with checked lookup metadata,
 the supplied vector and returns a detached JSON lookup table. It does not read
 storage or impose domain rules such as unique string labels.
 
+## Named data splits
+
+A split stores explicit partition assignments for one batched recording. Each
+scheme has its own index name. For the 16-item `snippets` recording above:
+
+```python
+recording.add_index(
+    "session_id",
+    np.repeat(np.arange(4), 4),
+    axis="item",
+    field="example:session_id",
+    overwrite=True,
+)
+split = recording.add_split(
+    "split_session",
+    ["train"] * 8 + ["validation"] * 4 + ["test"] * 4,
+    labels=("train", "validation", "test"),
+    split_type="holdout",
+    method="custom",
+    group_index="session_id",
+    overwrite=True,
+)
+print(split.assignments[:], split.labels, split.provenance)
+recording.validate_split("split_session")
+```
+
+`add_split()` accepts integer IDs or exact label strings and writes compact
+unsigned integer assignments. Labels must be unique nonempty strings, and at
+least two partitions are required. Every declared partition must contain an
+item. A declared `group_index` must be a dense item-aligned index without a
+`validity` mask and contain integer or nonempty string identities. Each
+identity must occur in only one partition. Validation
+runs before an existing split is replaced.
+
+`method`, `seed`, and `generator` describe supplied assignments. The writer
+does not generate a random split. `method="group_random"` requires a grouping
+index. Nullable assignments are unsupported.
+
+`recording.split(name)` returns a `SplitIndex` with read-only `assignments`,
+ordered `labels`, and detached `provenance`. It checks descriptors and integer
+storage without scanning assignments or sources. Use `validate_split(name)`
+or the view's `validate()` method to scan assignments and check group isolation.
+Validation reads batches and retains one partition per distinct group in memory.
+
+Source edits leave split assignments unchanged. Revalidate before relying on
+group isolation after editing the grouping index. Generic index reads, writes,
+integrity checks, and `validate_store()` do not establish that domain guarantee.
+An optional `input_binding` stores explicit input hashes for a separate
+`verify_inputs()` check. It must have the structure that `capture_inputs()`
+returns. It does not refresh assignments. Select each scheme by
+name even when several indexes describe `sigmf-zarr:split`.
+
 ## Resolved signal access
 
 `recording.signal()` resolves an unbatched recording.
@@ -839,27 +891,27 @@ Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
 components, or a NUL character.
 
-Recording, collection, index, and extension-array names must not contain
+Recording, collection, index, split, and extension-array names must not contain
 control characters or lone surrogates, which are the Unicode categories `Cc`
 and `Cs`. Such a name could forge terminal output or fail to encode as UTF-8.
 The API raises `ValueError` for such a name, and `validate_store()` reports one
 that another tool stored.
 
-Index and extension-array names must identify one array below their group. A
-name may contain nested groups separated by `/`. It must not start or end with
-`/`, contain an empty, `.`, or `..` segment, or contain a NUL character. A name
-that identifies a group is not an index. Lookups and `mutate_index()` raise
-`KeyError` for it, and `overwrite=True` does not replace the group. A name
-below an existing array is rejected with `ValueError` before any write. For
-example, with index `ids` present, `ids/c` is rejected, because Zarr format 3
-stores the chunks of `ids` under that prefix.
+Index, split, and extension-array names must identify one array below their
+group. A name may contain nested groups separated by `/`. It must not start or
+end with `/`, contain an empty, `.`, or `..` segment, or contain a NUL
+character. A name that identifies a group is not an index. Lookups and
+`mutate_index()` raise `KeyError` for it, and `overwrite=True` does not replace
+the group. A name below an existing array is rejected with `ValueError` before
+any write. For example, with index `ids` present, `ids/c` is rejected, because
+Zarr format 3 stores the chunks of `ids` under that prefix.
 
 The Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`,
 and `zarr.json` are reserved in both Zarr formats. A recording or collection
-name must not be a reserved name, and no segment of an index or extension-array
-name may be one. The API raises `ValueError` for a reserved name before any
-write, and `validate_store()` reports a recording or collection that another
-tool stored under a reserved name.
+name must not be a reserved name, and no segment of an index, split, or
+extension-array name may be one. The API raises `ValueError` for a reserved
+name before any write, and `validate_store()` reports a recording or collection
+that another tool stored under a reserved name.
 
 Collection creation and `set_recording_ids()` reject identifiers that do not
 name an existing recording or that appear more than once.
