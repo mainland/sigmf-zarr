@@ -34,6 +34,11 @@ not resolve symbolic links.
 Reconstruct the manifest from the source tree to verify it. Hashing ZIP
 containers identifies the downloaded bytes, including archive packaging.
 
+In-memory array identities use the logical array hash defined by the
+[format specification](format.md). Source labels and output
+ranges accompany those identities. This identifies decoded input values rather
+than the bytes of an earlier serialization.
+
 Standard SigMF import retains the source metadata. It does not insert a new
 import record into that metadata. Existing provenance JSON survives interchange
 under the same preservation rules as other extension fields.

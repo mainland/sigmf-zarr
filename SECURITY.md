@@ -19,7 +19,8 @@ unusually large datasets.
 
 With `overwrite_store`, an importer replaces only an absent target, an empty
 directory, or a SigMF-Zarr store, and refuses a local target that equals or
-contains an input file.
+contains an input file. A RadioML 2016 import receives a loaded mapping, so
+only the first rule protects its pickle file.
 
 Untrusted stores must not be opened for writing. Zarr follows symbolic links
 inside a local store, so a write could modify or delete files outside the
