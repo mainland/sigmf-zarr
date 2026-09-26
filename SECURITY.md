@@ -1,0 +1,61 @@
+# Security policy
+
+## Supported versions
+
+Only the newest published alpha is supported during initial format development.
+
+## Reporting a vulnerability
+
+Report security problems privately to `mainland@drexel.edu`. Do not include
+sensitive recordings or credentials in a public issue. Include the affected
+version, input format, impact, and a minimal reproducer when possible.
+
+## Untrusted inputs
+
+SigMF archives, JSON metadata, and Zarr stores should be treated as untrusted
+data. Run imports with operating system permissions appropriate for the output
+location and apply external resource limits when processing unknown or
+unusually large datasets.
+
+With `overwrite_store`, an importer replaces only an absent target, an empty
+directory, or a SigMF-Zarr store, and refuses a local target that equals or
+contains an input file.
+
+Untrusted stores must not be opened for writing. Zarr follows symbolic links
+inside a local store, so a write could modify or delete files outside the
+store. Read-only views prevent accidental mutation through the public API, but
+they are not a security boundary.
+
+Validate an untrusted store before opening it in any other way. Before
+reading a local store, `validate_store()` lists it without following links.
+It reports every symbolic link, every FIFO, socket, or device, and every
+directory that it cannot list, and then reads no store content. A FIFO or
+device in a store can make any other read block or exhaust memory.
+
+SigMF-Zarr never reads Zarr consolidated metadata, so a consolidated copy
+cannot change what SigMF-Zarr reads, hashes, or writes. Other Zarr readers use
+such a copy in place of the node metadata documents, so a store that contains
+one can show them content that the integrity hashes do not cover.
+`validate_store()` reports consolidated metadata.
+
+Reading any part of a chunk or shard fetches and decodes all of it. A small
+store can declare large or highly compressible chunks, so the memory and time
+of a read are bounded by the chunk size, not by the requested selection. For an
+untrusted store, pass `max_array_bytes` to validation. Validation then reads no
+array, chunk, or shard whose nominal decoded size exceeds the limit.
+Variable-length strings count 16 bytes per element, so one small compressed
+chunk of long strings can still decode to more than the limit. A large
+`item_metadata` entry can require much more memory during Zarr's string
+decoding than its encoded size. `max_array_bytes` does not bound that
+intermediate allocation. Apply an external memory limit during full validation
+or item-metadata reads of untrusted stores.
+
+For a remote store, the backend buffers each fetched object in memory, and an
+HTTP server can stream an unbounded response for one chunk. SigMF-Zarr does
+not limit response sizes or download time. When reading remote or untrusted
+stores, apply an address-space or container memory limit, and configure
+backend timeouts and response-size limits in `storage_options` where the
+backend supports them.
+
+SigMF archive import extracts the complete archive into the system temporary
+directory, which must have space for the extracted files.
