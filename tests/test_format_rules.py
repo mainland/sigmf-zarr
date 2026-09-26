@@ -56,6 +56,49 @@ def _set_global_field(group: zarr.Group, field: str, value: object) -> None:
     group.attrs["global"] = metadata
 
 
+_STRUCTURED = np.array(
+    [(10, -20), (11, -21)], dtype=[("lat", "<i4"), ("lon", "<i4")]
+)
+"""Structured values that array hashes cannot describe."""
+
+
+@FORMATS
+@pytest.mark.parametrize("values", [_STRUCTURED, np.zeros(2, dtype="V4")])
+@pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
+def test_structured_and_void_arrays_are_rejected(
+    tmp_path: Path, zarr_format: ZarrFormat, values: np.ndarray[Any, Any]
+) -> None:
+    """Writers reject, and validation reports, structured array dtypes.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        values: Structured or void values.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    recording = store.recordings.create("rec", sample_shape=(2,))
+    store.update_integrity()
+
+    with pytest.raises(ValueError, match="Structured and void dtypes"):
+        recording.add_extension_array("x/position", values)
+    with pytest.raises(ValueError, match="Structured and void dtypes"):
+        recording.add_index("pos", values, axis="time", field="x:pos")
+    with pytest.raises(ValueError, match="Structured and void dtypes"):
+        store.add_index("pos", values)
+    assert store.verify_integrity() is True
+
+    _raw_group(store_path, "recordings/rec/extensions").create_array(
+        "position", data=values
+    )
+    assert _issues(validate_store(store_path, verify_integrity=False)) == [
+        (
+            "recordings/rec/extensions/position",
+            "structured and void array dtypes are not permitted",
+        )
+    ]
+
+
 def _single_recording(store_path: Path, zarr_format: ZarrFormat) -> None:
     """Create a store with one small unbatched recording.
 
@@ -154,6 +197,37 @@ def test_complex_dtype_with_iq_axis_is_rejected(
     report = validate_store(store_path)
     assert [issue.path for issue in report.issues] == ["recordings/rec"]
     assert message in report.issues[0].message
+
+
+_BAD_NAMES = ["line\nfeed", "escape\x1b[2J", "bell\x07", "surrogate\udc80"]
+"""Names with control characters or a lone surrogate."""
+
+
+@pytest.mark.parametrize("name", _BAD_NAMES)
+def test_writers_reject_names_with_control_characters(
+    tmp_path: Path, name: str
+) -> None:
+    """Resource and array names must be printable Unicode text.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        name: Invalid name.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    recording = store.recordings.create("rec", sample_shape=(4,))
+    message = "must not contain control characters or lone surrogates"
+
+    with pytest.raises(ValueError, match=message):
+        store.recordings.create(name, sample_shape=(4,))
+    with pytest.raises(ValueError, match=message):
+        store.collections.create(name, recording_ids=["rec"])
+    with pytest.raises(ValueError, match=message):
+        recording.add_index(f"q/{name}", np.zeros(4), axis="time", field="x")
+    with pytest.raises(ValueError, match=message):
+        recording.add_extension_array(name, np.zeros(2))
+    with pytest.raises(ValueError, match=message):
+        store.add_index(name, np.zeros(2))
+    assert store.list_recordings() == ("rec",)
 
 
 def _remove_node_document(

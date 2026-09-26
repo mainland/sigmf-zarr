@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import numpy as np
 import pytest
@@ -12,7 +12,7 @@ import zarr
 
 from sigmf_zarr.integrity import INTEGRITY_ATTR
 from sigmf_zarr.json import JSONObject, json_object
-from sigmf_zarr.store import SigMFZarrStore
+from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._common import ZarrFormat
 from sigmf_zarr.validation import (
     ValidationIssue,
@@ -92,6 +92,24 @@ def _validation_store(tmp_path: Path) -> tuple[object, SigMFZarrStore]:
     return store_path, store
 
 
+def test_validate_store_accepts_complete_hashed_store(
+    tmp_path: Path,
+) -> None:
+    """A conforming store with all hashes should pass strict validation.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+
+    report = validate_store(store, require_integrity=True)
+
+    assert report.valid is True
+    assert report.recordings_checked == 1
+    assert report.indexes_checked == 1
+    assert report.issues == ()
+
+
 def test_validate_store_reports_dtype_and_index_corruption(
     tmp_path: Path,
 ) -> None:
@@ -114,6 +132,134 @@ def test_validate_store_reports_dtype_and_index_corruption(
     assert "dtype" in report.format()
 
 
+def test_validation_reports_missing_stale_and_unsupported_integrity(
+    tmp_path: Path,
+) -> None:
+    """Integrity policy failures should produce stable resource issues.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    recording._samples_array[0] = np.float32(99.0)
+
+    stale = validate_store(store, require_integrity=True)
+
+    assert stale.valid is False
+    assert any(
+        issue.path == "recordings/rec" and "do not match" in issue.message
+        for issue in stale.issues
+    )
+    assert stale.as_dict()["valid"] is False
+
+    integrity = dict(recording.integrity)
+    integrity["version"] = 999
+    recording._raw_group.attrs[INTEGRITY_ATTR] = integrity
+
+    unsupported = validate_store(store)
+
+    assert any(
+        issue.path == "recordings/rec" and "unsupported" in issue.message
+        for issue in unsupported.issues
+    )
+
+    recording._raw_group.attrs.pop(INTEGRITY_ATTR)
+    missing = validate_store(store, require_integrity=True)
+
+    assert any(
+        issue.path == "recordings/rec" and "required" in issue.message
+        for issue in missing.issues
+    )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("resource", ["store", "recording", "collection"])
+@pytest.mark.parametrize(
+    "integrity",
+    [
+        {},
+        {"algorithm": "sha512", "version": 1},
+        {"algorithm": "sha512", "version": 1, "metadata_sha512": None},
+    ],
+)
+def test_validation_rejects_present_integrity_without_hashes(
+    tmp_path: Path,
+    zarr_format: ZarrFormat,
+    resource: str,
+    integrity: dict[str, Any],
+) -> None:
+    """Present integrity metadata must declare at least one resource hash.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical storage format.
+        resource: Resource that declares the incomplete object.
+        integrity: Incomplete integrity object.
+    """
+    path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(2,))
+    store.collections.create("col", recording_ids=["rec"])
+    target = {
+        "store": store._refresh_root(),
+        "recording": store.recordings.open("rec")._raw_group,
+        "collection": store.collections.open("col")._raw_group,
+    }[resource]
+    target.attrs[INTEGRITY_ATTR] = integrity
+    expected_path = {
+        "store": "/",
+        "recording": "recordings/rec",
+        "collection": "collections/col",
+    }[resource]
+    for verify in (True, False):
+        report = validate_store(path, verify_integrity=verify)
+        assert any(
+            issue.path == expected_path and "integrity" in issue.message
+            for issue in report.issues
+        )
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("resource", ["store", "recording", "collection"])
+@pytest.mark.parametrize("digest", [123, "0" * 127, "z" * 128])
+def test_validation_rejects_malformed_native_digest_without_verification(
+    tmp_path: Path, zarr_format: ZarrFormat, resource: str, digest: Any
+) -> None:
+    """A declared native digest must have exact SHA-512 hexadecimal syntax.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical storage format.
+        resource: Resource with the malformed digest.
+        digest: Invalid digest value.
+    """
+    path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(path, zarr_format=zarr_format)
+    store.recordings.create("rec", sample_shape=(2,))
+    store.collections.create("col", recording_ids=["rec"])
+    target = {
+        "store": store._refresh_root(),
+        "recording": store.recordings.open("rec")._raw_group,
+        "collection": store.collections.open("col")._raw_group,
+    }[resource]
+    target.attrs[INTEGRITY_ATTR] = {
+        "algorithm": "sha512",
+        "version": 1,
+        "metadata_sha512": digest,
+    }
+    report = validate_store(path, verify_integrity=False)
+    expected_path = {
+        "store": "/",
+        "recording": "recordings/rec",
+        "collection": "collections/col",
+    }[resource]
+    assert any(
+        issue.path == expected_path and "digest" in issue.message
+        for issue in report.issues
+    )
+
+
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_validation_rejects_sha512_with_trailing_text(
     tmp_path: Path, zarr_format: ZarrFormat
@@ -130,7 +276,7 @@ def test_validation_rejects_sha512_with_trailing_text(
     metadata = dict(recording.global_metadata)
     metadata["core:sha512"] = "0" * 128 + "junk"
     recording._raw_group.attrs["global"] = metadata
-    report = validate_store(path)
+    report = validate_store(path, verify_integrity=False)
     assert any("core:sha512" in issue.message for issue in report.issues)
 
 
@@ -150,7 +296,7 @@ def test_reserved_signal_fields_rejected_by_validation(
     recording = store.recordings.create("rec", sample_shape=(2,))
     recording.set_samples(np.arange(2, dtype=np.float32))
     recording._raw_group.attrs[section] = [value]
-    report = validate_store(path)
+    report = validate_store(path, verify_integrity=False)
     assert any("reserved" in issue.message for issue in report.issues)
 
 
@@ -172,6 +318,54 @@ def test_reserved_per_item_signal_fields_rejected(
     value: JSONObject = {"core:sample_start": 0, "sigmf-zarr:unknown": "bad"}
     with pytest.raises(ValueError, match="reserved"):
         recording.set_item_metadata_entry(0, {section: [value]})
+
+
+def _corrupt_first_sample_chunk(store_path: Path) -> None:
+    """Flip one byte in the first stored sample chunk.
+
+    Args:
+        store_path: Local store containing recording `rec`.
+    """
+    samples = store_path / "recordings" / "rec" / "samples"
+    chunk = next(
+        path
+        for path in sorted(samples.rglob("*"))
+        if path.is_file()
+        and path.name not in {".zarray", ".zattrs", "zarr.json"}
+    )
+    data = bytearray(chunk.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    chunk.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_reports_corrupted_sample_chunks(
+    tmp_path: Path, zarr_format: int
+) -> None:
+    """A checksum failure in either format must be reported, not raised.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(
+        store_path, zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    recording = store.recordings.create(
+        "rec", sample_shape=(2, 4096), sample_chunks=(2, 1024)
+    )
+    recording.set_samples(np.ones((2, 4096), dtype=np.float32))
+    store.update_integrity()
+    _corrupt_first_sample_chunk(store_path)
+
+    report = validate_store(store_path)
+
+    assert not report.valid
+    assert any(
+        issue.path == "recordings/rec" and "checksum" in issue.message
+        for issue in report.issues
+    )
 
 
 @pytest.mark.parametrize("field", ["metadata", "recording_ids"])
@@ -295,6 +489,38 @@ def test_validation_reports_reserved_child_names(
     assert report.collections_checked == 2
 
 
+def test_validation_verifies_each_declared_hash(tmp_path: Path) -> None:
+    """A metadata edit leaves the current sample hash verifiable.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    recording.set_global_field("example:name", "edited")
+    assert set(recording.integrity) == {
+        "algorithm",
+        "version",
+        "sample_sha512",
+    }
+
+    assert validate_store(store).valid is True
+    strict = validate_store(store, require_integrity=True)
+    assert {issue.as_dict()["message"] for issue in strict.issues} == {
+        "integrity metadata is required",
+        "integrity hashes are incomplete",
+    }
+
+    recording._samples_array[0] = np.float32(99.0)
+    stale = validate_store(store)
+    assert [issue.as_dict() for issue in stale.issues] == [
+        {
+            "path": "recordings/rec",
+            "message": "integrity hashes do not match current content",
+        }
+    ]
+
+
 def test_report_format_escapes_control_characters() -> None:
     """Formatted issue paths and messages contain no control characters."""
     report = ValidationReport(
@@ -305,6 +531,137 @@ def test_report_format_escapes_control_characters() -> None:
     )
     lines = report.format().split("\n")
     assert lines[1] == "recordings/a\\x1b[2K: bad\\r\\x07\\u202e"
+
+
+def _edit_array_document(
+    array_path: Path, zarr_format: ZarrFormat, **changes: object
+) -> None:
+    """Edit the metadata document of one array as another tool would.
+
+    Args:
+        array_path: Local directory of the array.
+        zarr_format: Physical Zarr format of the array.
+        **changes: Top-level metadata fields to replace.
+    """
+    document = array_path / ("zarr.json" if zarr_format == 3 else ".zarray")
+    metadata = json.loads(document.read_text())
+    metadata.update(changes)
+    document.write_text(json.dumps(metadata))
+
+
+# Zarr format 3 cannot represent a null string fill value.
+
+
+def test_validation_reports_memory_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running out of memory while hashing is an issue, not a crash.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    _, store = _validation_store(tmp_path)
+
+    def exhaust(self: SigMFRecording) -> NoReturn:
+        """Fail as a huge declared array would.
+
+        Args:
+            self: Recording being hashed.
+
+        Raises:
+            MemoryError: Always.
+        """
+        del self
+        raise MemoryError("Unable to allocate 7.28 TiB")
+
+    monkeypatch.setattr(SigMFRecording, "calculate_metadata_sha512", exhaust)
+
+    report = validate_store(store)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        ("recordings/rec", "out of memory: Unable to allocate 7.28 TiB")
+    ]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_limits_hashed_array_size(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Arrays above the size limit are reported instead of hashed.
+
+    An extension array declaring 10**12 elements without stored chunks would
+    otherwise be hashed as fill values for hours.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+    """
+    store_path = tmp_path / "store.zarr"
+    store = SigMFZarrStore.create(store_path, zarr_format=zarr_format)
+    recording = store.recordings.create(
+        "rec",
+        sample_shape=(4,),
+        global_metadata={"core:datatype": "rf32_le"},
+        sample_chunks=(4,),
+    )
+    recording.add_extension_array("ext", np.arange(4))
+    store.add_index("names", np.array(["a", "b"], dtype=object))
+    store.update_integrity()
+    _edit_array_document(
+        store_path / "recordings" / "rec" / "extensions" / "ext",
+        zarr_format,
+        shape=[10**12],
+    )
+
+    report = validate_store(store_path, max_array_bytes=24)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        (
+            "indexes/names",
+            "integrity not verified: the array declares 32 bytes, more than "
+            "max_array_bytes=24",
+        ),
+        (
+            "recordings/rec/extensions/ext",
+            "integrity not verified: the array declares 8000000000000 "
+            "bytes, more than max_array_bytes=24",
+        ),
+    ]
+    # The sample hash is still verified, and nothing else is reported.
+    assert validate_store(
+        store_path, verify_integrity=False, max_array_bytes=24
+    ).valid
+    for limit in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            validate_store(store_path, max_array_bytes=cast(Any, limit))
+
+
+def test_validation_limit_skips_only_oversized_samples(
+    tmp_path: Path,
+) -> None:
+    """A skipped sample hash leaves the metadata hash verified.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _, store = _validation_store(tmp_path)
+    recording = store.recordings.open("rec")
+    recording.update_sha512()
+    store.update_integrity()
+    # Make both stored sample digests stale without changing metadata.
+    recording._samples_array[0] = 99
+
+    report = validate_store(store, max_array_bytes=8)
+
+    assert [(issue.path, issue.message) for issue in report.issues] == [
+        (
+            "recordings/rec/samples",
+            "integrity not verified: the array declares 16 bytes, more than "
+            "max_array_bytes=8",
+        )
+    ]
+    assert not validate_store(store, max_array_bytes=16).valid
 
 
 def test_validation_reports_symbolic_links(tmp_path: Path) -> None:

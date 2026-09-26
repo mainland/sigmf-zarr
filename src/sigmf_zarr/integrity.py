@@ -147,6 +147,29 @@ def _nominal_itemsize(dtype: object) -> int:
     return int(numpy_dtype.itemsize)
 
 
+def _decoded_chunk_nbytes(array: Array[Any] | ReadOnlyArray) -> int:
+    """Return the nominal decoded size of one stored chunk or shard.
+
+    Reading any element decodes at least one whole chunk, and a sharded array
+    can allocate a buffer for a whole shard. A chunk can be much larger than
+    the array, so this size can exceed the logical array size. Variable-length
+    strings and objects count with the nominal element size, so the result
+    bounds the number of decoded elements but not their total length.
+
+    Args:
+        array: Zarr or read-only array.
+
+    Returns:
+        Shard size for a sharded array, otherwise chunk size, in bytes.
+    """
+    # A read-only view types delegated members as `object`.
+    shards = cast(tuple[int, ...] | None, array.shards)
+    shape = shards if shards is not None else array.chunks
+    return math.prod(int(size) for size in shape) * _nominal_itemsize(
+        array.dtype
+    )
+
+
 def array_slab_length(dtype: object, shape: tuple[int, ...], axis: int) -> int:
     """Return the number of slab-axis positions hashed per slab.
 
