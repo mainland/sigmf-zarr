@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from threading import Event, get_ident
+from typing import NoReturn, TypedDict, Unpack
 
 import numpy as np
 import pytest
@@ -17,6 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("matplotlib")
 
+from matplotlib.backend_bases import MouseButton, MouseEvent
 from matplotlib.figure import Figure
 from PySide6.QtWidgets import (
     QApplication,
@@ -86,6 +88,33 @@ def tree_item(
             item = item.child(index)
     assert isinstance(item, QTreeWidgetItem)
     return item
+
+
+def plot_panel(viewer: DatasetViewer, index: int) -> MatplotlibPanel:
+    """Return a viewer tab that must be a Matplotlib panel.
+
+    Args:
+        viewer: Viewer that owns the plot tabs.
+        index: Tab position.
+
+    Returns:
+        The plot panel.
+    """
+    panel = viewer.tabs.widget(index)
+    assert isinstance(panel, MatplotlibPanel)
+    return panel
+
+
+def selected_item(viewer: DatasetViewer) -> int | None:
+    """Return the selected item without narrowing later checks.
+
+    Args:
+        viewer: Viewer whose item selection is inspected.
+
+    Returns:
+        The selected item, or None.
+    """
+    return viewer._item
 
 
 @pytest.fixture
@@ -297,6 +326,102 @@ def test_matplotlib_panel_clear(app: QApplication) -> None:
     panel.close()
 
 
+def test_collection_and_recording_tree(
+    app: QApplication,
+    viewer: DatasetViewer,
+    tmp_path: Path,
+) -> None:
+    """Collections expand to recordings, with no redundant panel entries.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+        tmp_path: Directory receiving the screenshot.
+    """
+    collections = tree_item(viewer.tree, 0)
+    recordings = tree_item(viewer.tree, 1)
+    assert collections.text(0) == "Collections"
+    assert recordings.text(0) == "Recordings"
+    assert collections.childCount() == 3
+    assert recordings.childCount() == 1
+    recording = tree_item(recordings, 0)
+    assert recording.childCount() == 0
+    group = tree_item(collections, 1)
+    group.setExpanded(True)
+    assert group.text(0) == "Group A"
+    assert tree_item(group, 0).text(0) == "rec"
+    assert tree_item(group, 0).childCount() == 0
+    viewer.tree.setCurrentItem(group)
+    wait_for(app, lambda: viewer.status.text() == "Collection: Group A")
+    assert "First group" in viewer.collection_metadata.toPlainText()
+    assert not viewer.item_navigation.isVisible()
+    assert not viewer.controls_scroll.isVisible()
+    assert all(not viewer.tabs.isTabVisible(i) for i in range(4))
+    assert viewer.tabs.currentWidget() is viewer.collection_metadata
+    assert not viewer.item_slider.isEnabled()
+    assert selected_item(viewer) is None
+    assert not viewer.recording_controls.isEnabled()
+    viewer.tree.setCurrentItem(tree_item(group, 0))
+    wait_for(app, lambda: "Item 0 |" in viewer.status.text())
+    assert viewer.item_slider.maximum() == 129
+    assert viewer.item_slider.isEnabled()
+    assert viewer.recording_controls.isEnabled()
+    viewer.step_item(1)
+    wait_for(app, lambda: "Item 1 |" in viewer.status.text())
+    # Another reference to the same recording retains the selected item.
+    viewer.tree.setCurrentItem(recording)
+    viewer.tabs.setCurrentWidget(viewer.recording_metadata)
+    assert viewer.tabs.currentWidget() is viewer.recording_metadata
+    assert viewer._item == 1
+    viewer.tabs.setCurrentIndex(0)
+    assert viewer._item == 1
+    assert tree_item(collections, 2, 1).isDisabled()
+    assert viewer.grab().save(str(tmp_path / "viewer-tree.png"))
+
+
+def test_collection_selection_discards_pending_recording(
+    app: QApplication,
+    viewer: DatasetViewer,
+) -> None:
+    """A late recording read must not replace a collection selection.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    gate = Event()
+    entered = Event()
+    delivered: list[object] = []
+
+    def pending(stop: Event, progress: Callable[[int, int], None]) -> object:
+        """Hold a recording result until the collection has opened.
+
+        Args:
+            stop: Cancellation request.
+            progress: Worker progress callback.
+
+        Returns:
+            Dummy obsolete recording result.
+        """
+        entered.set()
+        gate.wait(5)
+        return "obsolete"
+
+    try:
+        viewer._tasks.submit("window", pending, delivered.append)
+        wait_for(app, entered.is_set)
+        empty = tree_item(viewer.tree, 0, 0)
+        viewer.tree.setCurrentItem(empty)
+        wait_for(app, lambda: viewer.status.text() == "Collection: Empty")
+        gate.set()
+        app.processEvents()
+        viewer._tasks.poll()
+        assert not delivered
+        assert viewer._info is None
+    finally:
+        gate.set()
+
+
 def test_collection_only_catalog(app: QApplication, tmp_path: Path) -> None:
     """A store without recordings still exposes its collection metadata.
 
@@ -307,7 +432,7 @@ def test_collection_only_catalog(app: QApplication, tmp_path: Path) -> None:
     path = tmp_path / "collections.zarr"
     store = SigMFZarrStore.create(path)
     store.collections.create("Empty", recording_ids=[])
-    widget = DatasetViewer(DatasetSource(path))
+    widget = DatasetViewer(DatasetSource(path), default_panels=False)
     try:
         wait_for(
             app, lambda: widget.status.text() == "This store has no recordings"
@@ -321,6 +446,61 @@ def test_collection_only_catalog(app: QApplication, tmp_path: Path) -> None:
     finally:
         widget.close()
         app.processEvents()
+
+
+class WindowRead(TypedDict, total=False):
+    """Keyword arguments accepted by `DatasetSource.read_window`."""
+
+    item: int | None
+    """Selected batch item, when applicable."""
+    start: int
+    """First sample of the requested interval."""
+    count: int
+    """Number of samples requested."""
+    coordinates: Mapping[str, int] | None
+    """Selected coordinates of indexed axes."""
+    indexes: Sequence[str]
+    """Index names requested with the samples."""
+
+
+def test_slider_coalesces_reads(
+    app: QApplication,
+    viewer: DatasetViewer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Rapid slider movement reads only the final requested item.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated item viewer.
+        monkeypatch: Patch fixture.
+        tmp_path: Directory receiving the screenshot.
+    """
+    read = viewer.source.read_window
+    items: list[int | None] = []
+
+    def observed(name: str, **kwargs: Unpack[WindowRead]) -> SampleWindow:
+        """Record the item passed to the worker read.
+
+        Args:
+            name: Recording name.
+            **kwargs: Selected coordinates and item.
+
+        Returns:
+            Selected samples and metadata.
+        """
+        items.append(kwargs.get("item"))
+        return read(name, **kwargs)
+
+    monkeypatch.setattr(viewer.source, "read_window", observed)
+    for position in range(1, 30):
+        viewer.item_slider.setValue(position)
+    assert viewer.metadata.toPlainText() == ""
+    assert viewer.item_position.value() == 30
+    wait_for(app, lambda: "Item 29 |" in viewer.status.text())
+    assert items == [29]
+    assert viewer.grab().save(str(tmp_path / "viewer-slider.png"))
 
 
 def test_metadata_scopes_remain_separate(
@@ -383,7 +563,7 @@ def test_channel_metadata_follows_coordinate(
         channel_metadata=[{"test:receiver": "A"}, {"test:receiver": "B"}],
     )
     rec.set_samples(np.ones((2, 8), dtype=np.complex64))
-    viewer = DatasetViewer(DatasetSource(path))
+    viewer = DatasetViewer(DatasetSource(path), default_panels=False)
     try:
         wait_for(app, lambda: '"A"' in viewer.channel_metadata.toPlainText())
         assert viewer.tabs.isTabVisible(
@@ -399,6 +579,346 @@ def test_channel_metadata_follows_coordinate(
     finally:
         viewer.close()
         app.processEvents()
+
+
+@pytest.mark.parametrize("branch", [0, 1])
+def test_category_selection_clears_waveform(
+    app: QApplication, viewer: DatasetViewer, branch: int
+) -> None:
+    """Category headings must not retain a previous recording's waveform.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+        branch: Collections or Recordings heading.
+    """
+    assert viewer.item_navigation.isVisible()
+    assert viewer.tabs.isTabVisible(0)
+    root = tree_item(viewer.tree, branch)
+    viewer.tree.setCurrentItem(root)
+    assert viewer.status.text() == root.text(0)
+    assert viewer._info is None
+    assert viewer._item is None
+    assert not viewer.item_navigation.isVisible()
+    assert not viewer.controls_scroll.isVisible()
+    assert not viewer.tabs.isVisible()
+    assert all(not viewer.tabs.isTabVisible(i) for i in range(4))
+    app.processEvents()
+    assert not viewer.tabs.isVisible()
+    # Reopening a recording restores controls and plots after its read.
+    viewer.tree.setCurrentItem(tree_item(viewer.tree, 1, 0))
+    wait_for(app, lambda: "Item 0 |" in viewer.status.text())
+    assert viewer.item_navigation.isVisible()
+    assert viewer.tabs.isTabVisible(0)
+    assert viewer.tabs.currentIndex() == 0
+
+
+def test_waveform_tabs_follow_read_availability(
+    app: QApplication, viewer: DatasetViewer
+) -> None:
+    """Pending reads hide plots and preserve the user's explicit tab choice.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    viewer.tabs.setCurrentIndex(2)
+    assert viewer.timeline_controls.isVisible()
+    viewer.step_item(1)
+    assert all(not viewer.tabs.isTabVisible(i) for i in range(4))
+    assert viewer.item_navigation.isVisible()
+    assert viewer.timeline_controls.isVisible()
+    wait_for(app, lambda: "Item 1 |" in viewer.status.text())
+    assert viewer.tabs.currentIndex() == 2
+    viewer.step_item(1)
+    viewer.tabs.setCurrentWidget(viewer.indexes)
+    assert not viewer.timeline_controls.isVisible()
+    wait_for(app, lambda: "Item 2 |" in viewer.status.text())
+    assert viewer.tabs.currentWidget() is viewer.indexes
+    assert all(viewer.tabs.isTabVisible(i) for i in range(4))
+    assert not viewer.timeline_controls.isVisible()
+    for tab in (viewer.recording_metadata, viewer.item_metadata):
+        viewer.tabs.setCurrentWidget(tab)
+        assert not viewer.timeline_controls.isVisible()
+    for index in range(4):
+        viewer.tabs.setCurrentIndex(index)
+        assert viewer.timeline_controls.isVisible()
+
+
+def test_overview_fft_preserves_zoom(
+    app: QApplication, tmp_path: Path
+) -> None:
+    """Background FFT updates retain zoom, while new selections reset it.
+
+    Args:
+        app: Offscreen Qt application.
+        tmp_path: Temporary dataset directory.
+    """
+    from sigmf_zarr.viewer.qt import SpectrogramPanel
+
+    path = tmp_path / "continuous.zarr"
+    store = SigMFZarrStore.create(path)
+    recording = store.recordings.create(
+        "continuous",
+        batched=False,
+        sample_shape=(2, 100000),
+        sample_axes=("iq", "time"),
+    )
+    recording.set_samples(np.ones((2, 100000), dtype=np.float32))
+    widget = DatasetViewer(DatasetSource(path))
+    widget.resize(1200, 850)
+    widget.show()
+    try:
+        wait_for(app, lambda: "Reduced overview" in widget.status.text())
+        panel = widget.tabs.widget(0)
+        assert isinstance(panel, SpectrogramPanel)
+        axes = panel.figure.axes[0]
+        axes.set_ylim(-0.2, 0.2)
+        axes.set_xlim(25000, 75000)
+        panel.fft_size.setCurrentText("512")
+        panel.overlap.setCurrentText("75%")
+        assert panel.figure.axes[0] is axes
+        wait_for(
+            app,
+            lambda: (
+                panel._overview is not None
+                and panel._overview.signal.fft_size == 512
+                and panel._overview.signal.hop == 128
+            ),
+        )
+        assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+        assert panel.figure.axes[0].get_xlim() == (25000, 75000)
+        assert panel.window_function.currentText() == "Hann"
+        assert panel._overview is not None
+        original_power = panel._overview.signal.power.copy()
+        panel.window_function.setCurrentText("Hamming")
+        wait_for(
+            app,
+            lambda: (
+                panel._overview is not None
+                and panel._overview.signal.window_function == "hamming"
+            ),
+        )
+        assert not np.allclose(panel._overview.signal.power, original_power)
+        assert panel.figure.axes[0].get_xlim() == (25000, 75000)
+        assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+        assert "Hamming" in plot_panel(widget, 2).figure.axes[0].get_title()
+        panel.window_function.setCurrentText("Hann")
+        wait_for(
+            app,
+            lambda: (
+                panel._overview is not None
+                and panel._overview.signal.window_function == "hann"
+            ),
+        )
+        panel.toolbar.home()
+        assert panel.figure.axes[0].get_ylim() != (-0.2, 0.2)
+        panel.toolbar.back()
+        assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+        wait_for(app, lambda: panel._window is not None)
+        assert widget.timeline.selection == (25000, 75000)
+        assert panel._window is not None
+        assert panel._window.samples.size == 50000
+        assert panel.figure.axes[0].get_xlim() == (25000, 75000)
+        assert plot_panel(widget, 1).figure.axes[0].get_xlim() == (
+            25000,
+            75000,
+        )
+
+        widget.timeline.fit()
+        wait_for(app, lambda: panel._overview is not None)
+
+        # A selection change during the FFT debounce must discard old zoom.
+        panel.fft_size.setCurrentText("1024")
+        widget.timeline.set_range(0, 1024)
+        assert not panel.figure.axes
+        wait_for(app, lambda: "Samples [0, 1024)" in widget.status.text())
+        assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+        assert panel.figure.axes[0].get_xlim() != (25000, 75000)
+    finally:
+        widget.close()
+        app.processEvents()
+
+
+def test_spectrogram_controls_reuse_samples(
+    app: QApplication, viewer: DatasetViewer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spectrogram settings must redraw cached data without storage reads.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+        monkeypatch: Patch fixture.
+    """
+    from sigmf_zarr.viewer.qt import SpectrogramPanel
+
+    panel = viewer.tabs.widget(0)
+    assert isinstance(panel, SpectrogramPanel)
+    assert [viewer.tabs.tabText(i) for i in range(4)] == [
+        "Spectrogram",
+        "Time",
+        "Frequency",
+        "I/Q",
+    ]
+    viewer.tabs.setCurrentWidget(panel)
+    assert len(panel.figure.axes) == 2
+
+    def no_read(*args: object, **kwargs: object) -> NoReturn:
+        """Reject storage access from display-only settings.
+
+        Args:
+            *args: Positional arguments supplied by the caller.
+            **kwargs: Keyword arguments supplied by the caller.
+
+        Raises:
+            AssertionError: If the operation attempts to read array data.
+        """
+        raise AssertionError("Spectrogram settings reread samples")
+
+    monkeypatch.setattr(viewer.source, "read_window", no_read)
+    panel.figure.axes[0].set_ylim(-0.2, 0.2)
+    panel.figure.axes[0].set_xlim(8, 24)
+    panel.fft_size.setCurrentText("32")
+    panel.overlap.setCurrentText("75%")
+    power = panel.figure.axes[0].images[0].get_array()
+    assert power is not None
+    assert power.shape == (32, 1)
+    assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+    assert panel.figure.axes[0].get_xlim() == (8, 24)
+    panel.window_function.setCurrentText("Rectangular")
+    assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+    assert panel.figure.axes[0].get_xlim() == (8, 24)
+    frequency = plot_panel(viewer, 2).figure.axes[0]
+    assert "Rectangular" in frequency.get_title()
+    assert np.asarray(frequency.lines[0].get_ydata())[15] < -250
+    panel.window_function.setCurrentText("Blackman-Harris")
+    assert panel.analysis_settings()[2] == "blackmanharris"
+    assert "Blackman-Harris" in panel.figure.axes[0].get_title()
+    frequency = plot_panel(viewer, 2).figure.axes[0]
+    assert "Blackman-Harris" in frequency.get_title()
+    assert panel.figure.axes[0].get_xlim() == (8, 24)
+    assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+    panel.window_function.setCurrentText("Hann")
+    frequency = plot_panel(viewer, 2).figure.axes[0]
+    assert np.asarray(frequency.lines[0].get_ydata())[15] == pytest.approx(
+        -6.0206, abs=0.0001
+    )
+    panel.auto_level.setChecked(False)
+    panel.maximum_db.setValue(10)
+    panel.dynamic_range.setValue(40)
+    assert panel.figure.axes[0].images[0].get_clim() == (-30, 10)
+    assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+    assert panel.figure.axes[0].get_xlim() == (8, 24)
+    panel.toolbar.home()
+    assert panel.figure.axes[0].get_ylim() != (-0.2, 0.2)
+    panel.toolbar.back()
+    assert panel.figure.axes[0].get_ylim() == (-0.2, 0.2)
+    axes = panel.figure.axes[0]
+    artist = axes.images[0]
+    axes.set_xlim(-0.1, 0.1)
+    panel.colormap.setCurrentText("viridis")
+    assert axes.images[0] is artist
+    assert artist.get_cmap().name == "viridis"
+    assert artist.get_clim() == (-30, 10)
+    assert axes.get_xlim() == (-0.1, 0.1)
+    viewer.tree.setCurrentItem(tree_item(viewer.tree, 0))
+    assert not viewer.tabs.isTabVisible(3)
+    assert not panel.figure.axes
+    assert panel._window is None
+    panel.fft_size.setCurrentText("64")
+    panel.colormap.setCurrentText("gray")
+    assert not panel.figure.axes
+    app.processEvents()
+
+
+def test_plot_navigation_links_scrubber(
+    app: QApplication, viewer: DatasetViewer
+) -> None:
+    """Actual toolbar zoom and pan must update samples and preserve frequency.
+
+    Args:
+        app: Offscreen Qt application.
+        viewer: Populated record browser.
+    """
+    from sigmf_zarr.viewer.qt import SpectrogramPanel
+
+    panel = viewer.tabs.widget(0)
+    assert isinstance(panel, SpectrogramPanel)
+    panel.canvas.draw()
+    axes = panel.figure.axes[0]
+    initial = viewer.timeline.selection
+    axes.set_ylim(-0.25, 0.25)
+    panel.toolbar.navigated.emit()
+    assert viewer.timeline.selection == initial
+    assert not viewer._window_timer.isActive()
+
+    panel.toolbar.zoom()  # type: ignore[no-untyped-call]
+    x1, y1 = axes.transData.transform((8, -0.2))
+    x2, y2 = axes.transData.transform((24, 0.2))
+    panel.toolbar.press_zoom(
+        MouseEvent(
+            "button_press_event", panel.canvas, x1, y1, button=MouseButton.LEFT
+        )
+    )
+    panel.toolbar.release_zoom(
+        MouseEvent(
+            "button_release_event",
+            panel.canvas,
+            x2,
+            y2,
+            button=MouseButton.LEFT,
+        )
+    )
+    panel.toolbar.zoom()  # type: ignore[no-untyped-call]
+    start, stop = viewer.timeline.selection
+    assert 7 <= start <= 8
+    assert 24 <= stop <= 25
+    wait_for(
+        app,
+        lambda: (
+            panel._window is not None
+            and panel._window.start == start
+            and len(panel._window.samples) == stop - start
+        ),
+    )
+    assert panel.figure.axes[0].get_ylim() == pytest.approx(
+        (-0.2, 0.2), abs=0.003
+    )
+    assert (
+        plot_panel(viewer, 1).figure.axes[0].get_xlim()
+        == panel.figure.axes[0].get_xlim()
+    )
+    panel.toolbar.home()
+    assert viewer.timeline.selection == (0, 32)
+    wait_for(
+        app,
+        lambda: panel._window is not None and len(panel._window.samples) == 32,
+    )
+
+    # Scrubbing keeps frequency limits but resets the visible sample interval.
+    panel.figure.axes[0].set_ylim(-0.1, 0.1)
+    viewer.timeline.set_range(4, 20)
+    wait_for(
+        app, lambda: panel._window is not None and panel._window.start == 4
+    )
+    assert panel.figure.axes[0].get_ylim() == (-0.1, 0.1)
+    assert panel.figure.axes[0].get_xlim() == (4, 20)
+    viewer.timeline.set_visible_range(4, 20)
+    time_panel = plot_panel(viewer, 1)
+    time_panel.figure.axes[0].set_xlim(16, 28)
+    time_panel.toolbar.navigated.emit()
+    assert viewer.timeline.selection == (16, 28)
+    assert viewer.timeline.visible_range == (12, 28)
+    wait_for(
+        app, lambda: panel._window is not None and panel._window.start == 16
+    )
+    assert panel.figure.axes[0].get_xlim() == (16, 28)
+    assert panel.figure.axes[0].get_ylim() == (-0.1, 0.1)
+    viewer.step_item(1)
+    wait_for(
+        app, lambda: panel._window is not None and panel._window.item == 1
+    )
+    assert panel.figure.axes[0].get_ylim() != (-0.1, 0.1)
 
 
 def test_index_names_keep_exact_identity(

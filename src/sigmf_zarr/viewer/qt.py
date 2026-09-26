@@ -10,6 +10,7 @@ import json
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from html import escape
 from threading import Event
 from typing import cast
@@ -76,11 +77,17 @@ from sigmf_zarr.viewer.data import (
 )
 from sigmf_zarr.viewer.overlays import RegionPatch
 from sigmf_zarr.viewer.plots import (
+    constellation,
     mean_power,
+    overview_constellation,
     overview_spectrogram,
+    overview_spectrum,
+    overview_waveform,
     peak_magnitude,
     rms,
     spectrogram,
+    spectrum,
+    waveform,
 )
 from sigmf_zarr.viewer.presentation import (
     PlotOptions,
@@ -88,6 +95,7 @@ from sigmf_zarr.viewer.presentation import (
     ordered_regions,
     pin_layouts,
     prepare_layouts,
+    sample_interval,
     shared_layouts,
     window_regions,
 )
@@ -1078,6 +1086,7 @@ class DatasetViewer(QWidget):
         source: DatasetSource,
         parent: QWidget | None = None,
         *,
+        default_panels: bool = True,
         metrics: Mapping[str, Metric] | None = None,
     ) -> None:
         """Create an embeddable viewer and load recording names asynchronously.
@@ -1085,6 +1094,7 @@ class DatasetViewer(QWidget):
         Args:
             source: Dataset location and read-only access methods.
             parent: Optional Qt parent.
+            default_panels: Whether to install the standard plot panels.
             metrics: Metric functions, replacing defaults when supplied.
                 Functions run in workers and must not access Qt widgets.
         """
@@ -1126,6 +1136,50 @@ class DatasetViewer(QWidget):
         self._window_timer.setSingleShot(True)
         self._window_timer.setInterval(100)
         self._window_timer.timeout.connect(self._load_window)
+        if default_panels:
+            waterfall = SpectrogramPanel(options=self._plot_options)
+            self._default_panels.append(waterfall)
+            self._spectrogram_panel = waterfall
+            waterfall.analysis_changed.connect(self._analysis_requested)
+            waterfall.time_navigated.connect(
+                partial(self._plot_navigated, waterfall)
+            )
+            self._time_panels.append(waterfall)
+            self.add_panel(
+                "Spectrogram",
+                waterfall,
+                waterfall.set_window,
+                overview_update=waterfall.set_overview,
+            )
+            for title, draw, reduced in (
+                ("Time", waveform, overview_waveform),
+                ("Frequency", self._draw_frequency, overview_spectrum),
+                ("I/Q", constellation, overview_constellation),
+            ):
+                panel = MatplotlibPanel(
+                    partial(waveform, options=self._plot_options)
+                    if title == "Time"
+                    else draw,
+                    draw_overview=partial(
+                        overview_waveform, options=self._plot_options
+                    )
+                    if title == "Time"
+                    else reduced,
+                )
+                self._default_panels.append(panel)
+                if title == "Frequency":
+                    self._frequency_panel = panel
+                if title == "Time":
+                    self._time_panels.append(panel)
+                    panel.time_navigated.connect(
+                        partial(self._plot_navigated, panel)
+                    )
+                self.add_panel(
+                    title,
+                    panel,
+                    panel.set_window,
+                    overview_update=panel.set_overview,
+                )
         for attribute, title in (
             ("recording_metadata", "Recording metadata"),
             ("item_metadata", "Item metadata"),
@@ -1596,6 +1650,43 @@ class DatasetViewer(QWidget):
         self._update_range_text()
         self._request_window(clear_display=not self._plot_selecting)
 
+    def _plot_navigated(
+        self, panel: MatplotlibPanel, limits: tuple[float, float]
+    ) -> None:
+        """Map a completed time gesture to the shared sample selection.
+
+        Args:
+            panel: Time or spectrogram panel initiating navigation.
+            limits: Visible horizontal sample or time coordinates.
+        """
+        view = panel._last_view
+        if view is None or self._info is None:
+            return
+        context = view.context if isinstance(view, OverviewWindow) else view
+        count = (
+            view.signal.count
+            if isinstance(view, OverviewWindow)
+            else len(view.samples)
+        )
+        interval = sample_interval(context, count, limits, self._plot_options)
+        if interval is None:
+            panel.redraw()
+            self.status.setText(
+                "The selected time interval contains no samples"
+            )
+            return
+        if interval == self.timeline.selection:
+            return
+        self._navigating_panel = panel
+        # set_range emits synchronously. Preserve the initiating plot while its
+        # finer data loads, and retain its limits for the linked redraw.
+        self._plot_selecting = True
+        try:
+            self.timeline.set_range(*interval)
+            self.timeline.reveal_selection()
+        finally:
+            self._plot_selecting = False
+
     def _update_range_text(self) -> None:
         """Display both source intervals using exclusive stop coordinates."""
         start, stop = self.timeline.selection
@@ -1604,6 +1695,29 @@ class DatasetViewer(QWidget):
             f"Selected [{start:,}, {stop:,}) | {stop - start:,} samples\n"
             f"Overview [{lo:,}, {hi:,}) | {hi - lo:,} samples"
         )
+
+    def _analysis_requested(self) -> None:
+        """Recompute reduced selections after an FFT setting changes."""
+        start, stop = self.timeline.selection
+        if stop - start > 65536:
+            self._request_window(clear_display=False)
+        elif self._frequency_panel is not None:
+            with self._frequency_panel.preserve_view():
+                self._frequency_panel.redraw()
+
+    def _draw_frequency(self, figure: Figure, window: SampleWindow) -> None:
+        """Draw raw bin power using the shared window selection.
+
+        Args:
+            figure: Target figure.
+            window: Cached sample interval.
+        """
+        window_function = (
+            self._spectrogram_panel.analysis_settings()[2]
+            if self._spectrogram_panel is not None
+            else "hann"
+        )
+        spectrum(figure, window, window_function=window_function)
 
     def _presentation_changed(self) -> None:
         """Redraw overlays and coordinate axes without reading samples."""

@@ -6,6 +6,7 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, NoReturn
 
 import numpy as np
 import pytest
@@ -17,10 +18,16 @@ pytest.importorskip("matplotlib")
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QTreeWidget,
+    QTreeWidgetItem,
+)
 
 from sigmf_zarr.store import SigMFZarrStore
-from sigmf_zarr.viewer import DatasetSource
+from sigmf_zarr.viewer import DatasetSource, OverviewWindow, SampleWindow
+from sigmf_zarr.viewer.qt import DatasetViewer, SpectrogramPanel
 from sigmf_zarr.viewer.timeline import RangeSelector
 
 
@@ -51,6 +58,43 @@ def wait_for(app: QApplication, predicate: Callable[[], bool]) -> None:
         app.processEvents()
         time.sleep(0.01)
     assert predicate()
+
+
+def tree_item(
+    parent: QTreeWidget | QTreeWidgetItem, *path: int
+) -> QTreeWidgetItem:
+    """Return a dataset tree item that must exist.
+
+    Args:
+        parent: Tree or item containing the first position.
+        *path: Positions of successive descendants.
+
+    Returns:
+        The selected tree item.
+    """
+    item: QTreeWidget | QTreeWidgetItem | None = parent
+    for index in path:
+        if isinstance(item, QTreeWidget):
+            item = item.topLevelItem(index)
+        else:
+            assert item is not None
+            item = item.child(index)
+    assert isinstance(item, QTreeWidgetItem)
+    return item
+
+
+def spectrogram_panel(viewer: DatasetViewer) -> SpectrogramPanel:
+    """Return the first viewer tab, which must be the spectrogram panel.
+
+    Args:
+        viewer: Viewer that owns the plot tabs.
+
+    Returns:
+        The spectrogram panel.
+    """
+    panel = viewer.tabs.widget(0)
+    assert isinstance(panel, SpectrogramPanel)
+    return panel
 
 
 def test_range_selector_gestures(app: QApplication) -> None:
@@ -289,3 +333,105 @@ def source(tmp_path: Path) -> DatasetSource:
         )
     store.collections.create("Signals", recording_ids=["long", "short"])
     return DatasetSource(path)
+
+
+def test_full_signal_and_selected_range(
+    app: QApplication, source: DatasetSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full overviews and raw intervals must be distinct consumer contracts.
+
+    Args:
+        app: Qt application.
+        source: Long and short test signals.
+        monkeypatch: Read observer.
+    """
+    widget = DatasetViewer(source)
+    raw: list[SampleWindow | None] = []
+    reduced: list[OverviewWindow | None] = []
+    custom = QLabel("Custom raw panel")
+    widget.add_panel("Custom", custom, raw.append)
+    widget.overview_changed.connect(reduced.append)
+    widget.resize(1200, 850)
+    widget.show()
+    try:
+        wait_for(app, lambda: "Reduced overview" in widget.status.text())
+        assert widget.timeline.selection == (0, 131073)
+        for branch in (
+            tree_item(widget.tree, 1),
+            tree_item(widget.tree, 0, 0),
+        ):
+            for index in range(branch.childCount()):
+                node = branch.child(index)
+                assert node is not None
+                assert node.childCount() == 0
+        assert widget.timeline_controls.isVisible()
+        widget.tabs.setCurrentWidget(widget.recording_metadata)
+        assert not widget.timeline_controls.isVisible()
+        widget.tabs.setCurrentIndex(0)
+        assert widget.timeline_controls.isVisible()
+        assert not widget.tabs.isTabVisible(widget.tabs.indexOf(custom))
+        assert raw[-1:] == [None]
+        assert reduced[-1] is not None
+        assert reduced[-1].signal.count == 131073
+        assert all(widget.tabs.isTabVisible(i) for i in range(4))
+        assert spectrogram_panel(widget).figure.axes[0].collections
+        original_peak = widget.timeline._overview.copy()
+        widget.timeline.set_range(100000, 104096)
+        wait_for(
+            app, lambda: "Samples [100000, 104096)" in widget.status.text()
+        )
+        assert widget.tabs.isTabVisible(widget.tabs.indexOf(custom))
+        assert raw[-1] is not None
+        assert raw[-1].start == 100000
+        assert len(raw[-1].samples) == 4096
+        np.testing.assert_array_equal(widget.timeline._overview, original_peak)
+
+        def no_rescan(*args: Any, **kwargs: Any) -> NoReturn:
+            """Fail if Fit signal redundantly scans the full recording.
+
+            Args:
+                *args: Positional arguments supplied by the caller.
+                **kwargs: Keyword arguments supplied by the caller.
+
+            Raises:
+                AssertionError: If fitting the signal triggers another full
+                    scan.
+            """
+            raise AssertionError("Unexpected full scan")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(source, "read_overview", no_rescan)
+            widget.timeline.fit()
+            wait_for(app, lambda: "Reduced overview" in widget.status.text())
+        panel = spectrogram_panel(widget)
+        artist = panel.figure.axes[0].collections[0]
+        with monkeypatch.context() as patch:
+            patch.setattr(source, "read_overview", no_rescan)
+            patch.setattr(source, "read_window", no_rescan)
+            panel.colormap.setCurrentText("inferno")
+            assert panel.figure.axes[0].collections[0] is artist
+            assert artist.get_cmap().name == "inferno"
+        panel.fft_size.setCurrentText("512")
+        wait_for(
+            app,
+            lambda: (
+                "Reduced overview" in widget.status.text()
+                and panel._overview is not None
+                and panel._overview.signal.fft_size == 512
+            ),
+        )
+        assert panel._overview is not None
+        assert panel._overview.signal.hop == 256
+        assert panel.figure.axes[0].collections[0].get_cmap().name == "inferno"
+        # A shorter recording also starts at its entire extent, beyond 1024.
+        widget.tree.setCurrentItem(tree_item(widget.tree, 1, 1))
+        wait_for(
+            app, lambda: "short | Samples [0, 4096)" in widget.status.text()
+        )
+        assert widget.timeline.selection == (0, 4096)
+        widget.tree.setCurrentItem(tree_item(widget.tree, 1))
+        assert not widget.timeline_controls.isVisible()
+        assert widget.timeline.extent == 0
+    finally:
+        widget.close()
+        app.processEvents()
