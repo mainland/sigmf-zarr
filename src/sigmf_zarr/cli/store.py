@@ -238,12 +238,13 @@ class StoreValidateCommand(StoreOutputCommand):
             parser: Argument parser to extend.
         """
         super().add_arguments(parser)
-        parser.add_argument(
+        integrity = parser.add_mutually_exclusive_group()
+        integrity.add_argument(
             "--skip-integrity",
             action="store_true",
             help="Validate structure without checking declared hashes.",
         )
-        parser.add_argument(
+        integrity.add_argument(
             "--require-integrity",
             action="store_true",
             help="Require hashes for the store and every resource.",

@@ -352,3 +352,5 @@ complete.
 - Name command-line options rather than Python parameters in errors, name
   the kind of a missing resource, and print the selected subcommand's usage
   line. Allow `--max-array-bytes` with `--skip-integrity`.
+- Reject `validate --skip-integrity` combined with `--require-integrity` as
+  a usage error, because the combination checked only that hashes exist.
