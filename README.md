@@ -34,18 +34,8 @@ python -m pip install sigmf-zarr
 sigmf-zarr --version
 ```
 
-For development from a checkout, create the environment and run the tests:
-
-```bash
-uv sync
-.venv/bin/python -m pytest
-```
-
-Build the documentation locally:
-
-```bash
-.venv/bin/python -m sphinx -W --keep-going -b html docs docs/_build/html
-```
+For development from a checkout, see the
+[development guide](https://github.com/mainland/sigmf-zarr/blob/main/docs/development.md).
 
 ## Command line
 
