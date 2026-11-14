@@ -302,6 +302,14 @@ local directory. SigMF-Zarr does not parse a local path as a URL, so characters
 such as `#` and `?` are part of the directory name. The command line applies
 the same rule to store arguments.
 
+Zarr opens a `file://` URL at its path as written. It does not decode percent
+escapes, and it drops a fragment or query that `#` or `?` begins. The URL
+`file:///data/my%20store.zarr` therefore names the directory
+`/data/my%20store.zarr`, and `file:///data/run#2.zarr` names `/data/run`.
+`pathlib.Path.as_uri()` percent-encodes spaces, `#`, `%`, and non-ASCII
+characters, so its result names a different directory when the path contains
+any of them. Pass a local directory as a path, not as a `file://` URL.
+
 Create a store with one unbatched real-valued recording:
 
 ```python
