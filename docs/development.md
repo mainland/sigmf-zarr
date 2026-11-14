@@ -90,6 +90,12 @@ Run every hook against the complete repository:
 .venv/bin/pre-commit run --all-files
 ```
 
+Run the test suite:
+
+```bash
+.venv/bin/python -m pytest
+```
+
 Run the test suite with branch coverage:
 
 ```bash
@@ -146,6 +152,14 @@ Build the HTML documentation with Sphinx:
 The build fails on any warning. Nitpicky mode makes every unresolved
 cross-reference a warning. `docs/conf.py` lists the references that cannot
 resolve, grouped by cause.
+
+## Package build
+
+Build the wheel and source distribution into `dist`:
+
+```bash
+uv build
+```
 
 ## Release process
 

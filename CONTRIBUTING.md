@@ -3,23 +3,11 @@
 Contributions are welcome through the repository issue tracker and pull request
 workflow.
 
-Use Python 3.12 or newer and the repository `uv.lock` file:
-
-```bash
-uv sync
-.venv/bin/pre-commit install
-.venv/bin/python -m pytest
-.venv/bin/pre-commit run --all-files
-.venv/bin/python -m sphinx -W --keep-going -b html docs docs/_build/html
-uv build
-```
-
-The pre-commit hooks run Ruff lint and format checks, strict mypy,
-sp-repo-review, codespell, rumdl, zizmor, and basic file checks. CI runs the
-same hooks on every file. The hooks never rewrite files. Run
-`.venv/bin/python -m ruff format` to format Python sources. The
-[development guide](docs/development.md) describes the environment and every
-check.
+Use Python 3.12 or newer and the repository `uv.lock` file. The
+[development guide](docs/development.md) lists the commands that set up the
+environment, run the tests, build the documentation, and run every check. CI
+runs the same pre-commit hooks on every file, so run them before opening a pull
+request.
 
 New Python functions must have type annotations and Google-style docstrings.
 Add tests for behavior changes, including failure paths where data may be
