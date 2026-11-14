@@ -65,6 +65,8 @@ complete.
 - Treat a store location string as a URL only when it starts with an explicit
   scheme, such as `s3://`, `file://`, or `memory://`. Any other string, and
   every path-like object, names a local directory, so `#` and `?` are literal.
+  Document that Zarr opens a `file://` URL at its path without decoding
+  percent escapes.
 - Reserve the Zarr metadata document names `.zarray`, `.zattrs`, `.zgroup`,
   `.zmetadata`, and `zarr.json` in both Zarr formats. Recording and collection
   names and segments of index, split, and extension-array names must not use
