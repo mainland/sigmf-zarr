@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from zarr.storage import LocalStore
+import zarr
+from zarr.core.buffer import default_buffer_prototype
+from zarr.core.sync import sync
+from zarr.storage import LocalStore, MemoryStore, StorePath
 
 from sigmf_zarr.cli.context import StoreContext
 from sigmf_zarr.store import SigMFCollection, SigMFZarrStore, ZarrFormat
 from sigmf_zarr.store._common import is_store_url, store_location
+from sigmf_zarr.store._target import classify_target
 from sigmf_zarr.validation import validate_store
 
 
@@ -26,6 +31,191 @@ def test_create_refuses_existing_store(tmp_path: Path) -> None:
         SigMFZarrStore.create(path)
     assert SigMFZarrStore.open(path).list_collections() == ("kept",)
     assert SigMFZarrStore.create(path, overwrite=True).list_collections() == ()
+
+
+def test_create_refuses_non_empty_directory_without_hierarchy(
+    tmp_path: Path,
+) -> None:
+    """A directory of unrelated files is neither replaced nor adopted.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    precious = tmp_path / "precious.txt"
+    precious.write_text("unrelated data")
+    with pytest.raises(
+        FileExistsError, match="not a SigMF-Zarr store"
+    ) as plain:
+        SigMFZarrStore.create(tmp_path)
+    assert "overwrite=True" not in str(plain.value)
+    with pytest.raises(FileExistsError, match="nothing was changed"):
+        SigMFZarrStore.create(tmp_path, overwrite=True)
+    assert precious.read_text() == "unrelated data"
+    assert [child.name for child in tmp_path.iterdir()] == ["precious.txt"]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_create_refuses_plain_zarr_hierarchy(
+    tmp_path: Path, zarr_format: int
+) -> None:
+    """A Zarr hierarchy without the SigMF-Zarr schema name is not replaced.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical format of the other tool's hierarchy.
+    """
+    path = tmp_path / "other.zarr"
+    root = zarr.open_group(
+        path, mode="w", zarr_format=cast(ZarrFormat, zarr_format)
+    )
+    root.create_array("data", shape=(4,), dtype="int8")
+    before = sorted(str(entry.relative_to(path)) for entry in path.rglob("*"))
+    for overwrite in (False, True):
+        with pytest.raises(FileExistsError, match="not a SigMF-Zarr store"):
+            SigMFZarrStore.create(path, overwrite=overwrite)
+    after = sorted(str(entry.relative_to(path)) for entry in path.rglob("*"))
+    assert after == before
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("requested", [2, 3])
+def test_create_replaces_sigmf_zarr_store_of_either_format(
+    tmp_path: Path, zarr_format: int, requested: int
+) -> None:
+    """An existing SigMF-Zarr store is replaced only with `overwrite=True`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical format of the existing store.
+        requested: Physical format requested for the replacement.
+    """
+    path = tmp_path / "store.zarr"
+    SigMFZarrStore.create(
+        path, zarr_format=cast(ZarrFormat, zarr_format)
+    ).collections.create("old")
+    with pytest.raises(
+        FileExistsError, match="already contains a SigMF-Zarr store"
+    ):
+        SigMFZarrStore.create(path, zarr_format=cast(ZarrFormat, requested))
+    replaced = SigMFZarrStore.create(
+        path, overwrite=True, zarr_format=cast(ZarrFormat, requested)
+    )
+    assert replaced.zarr_format == requested
+    assert replaced.list_collections() == ()
+
+
+def test_create_accepts_absent_directory(tmp_path: Path) -> None:
+    """An absent target is created with or without `overwrite`.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    assert SigMFZarrStore.create(tmp_path / "a.zarr").zarr_format == 3
+    created = SigMFZarrStore.create(tmp_path / "b.zarr", overwrite=True)
+    assert created.zarr_format == 3
+
+
+def test_create_guards_caller_supplied_backend() -> None:
+    """A backend object is classified like a local directory.
+
+    The other entry is a key that is not Zarr root metadata.
+    """
+    backend = MemoryStore()
+    SigMFZarrStore.create(backend)
+    assert (
+        SigMFZarrStore.create(backend, overwrite=True).list_recordings() == ()
+    )
+
+    other = MemoryStore()
+    sync(
+        other.set(
+            "precious.txt", default_buffer_prototype().buffer.from_bytes(b"x")
+        )
+    )
+    with pytest.raises(FileExistsError, match="not a SigMF-Zarr store"):
+        SigMFZarrStore.create(other, overwrite=True)
+    assert sync(other.exists("precious.txt"))
+
+    plain = MemoryStore()
+    zarr.open_group(plain, mode="w")
+    with pytest.raises(FileExistsError, match="not a SigMF-Zarr store"):
+        SigMFZarrStore.create(plain, overwrite=True)
+    assert sync(plain.exists("zarr.json"))
+
+
+def test_create_guards_url_target(tmp_path: Path) -> None:
+    """A `file://` URL is classified like the directory it names.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    url = tmp_path.as_uri()
+    (tmp_path / "precious.txt").write_text("unrelated data")
+    with pytest.raises(FileExistsError, match="not a SigMF-Zarr store"):
+        SigMFZarrStore.create(url, overwrite=True)
+    assert (tmp_path / "precious.txt").exists()
+    target = tmp_path / "store.zarr"
+    SigMFZarrStore.create(target.as_uri()).collections.create("old")
+    assert (
+        SigMFZarrStore.create(
+            target.as_uri(), overwrite=True
+        ).list_collections()
+        == ()
+    )
+
+
+def test_classify_regular_file_through_local_descriptors(
+    tmp_path: Path,
+) -> None:
+    """Recognize a regular file before probing a directory store's keys.
+
+    Args:
+        tmp_path: Temporary directory for a non-store file.
+    """
+    path = tmp_path / "samples"
+    path.write_bytes(b"ordinary file")
+    parent = LocalStore(tmp_path, read_only=True)
+    assert classify_target(path) == "other"
+    assert classify_target(LocalStore(path, read_only=True)) == "other"
+    assert classify_target(StorePath(parent, path.name)) == "other"
+
+
+def test_classify_file_url_uses_zarr_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Classify the same directory Zarr opens for an authority-bearing URL.
+
+    Args:
+        tmp_path: Temporary working directory.
+        monkeypatch: Select the directory for relative store paths.
+    """
+    monkeypatch.chdir(tmp_path)
+    path = Path("samples%20store")
+    with SigMFZarrStore.create(path):
+        pass
+    url = "file://host/samples%20store?query#fragment"
+    with SigMFZarrStore.open(url) as store:
+        assert store.list_recordings() == ()
+    assert classify_target(url) == "sigmf-zarr"
+
+
+def test_create_guards_file_url_without_fsspec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `file://` URL reaches a local store without fsspec.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Module-table fixture.
+    """
+    monkeypatch.setitem(sys.modules, "fsspec", None)
+    url = tmp_path.as_uri()
+    (tmp_path / "precious.txt").write_text("unrelated data")
+    with pytest.raises(FileExistsError, match="not a SigMF-Zarr store"):
+        SigMFZarrStore.create(url)
+    with pytest.raises(FileExistsError, match="not a SigMF-Zarr store"):
+        SigMFZarrStore.create(url, overwrite=True)
+    assert (tmp_path / "precious.txt").exists()
 
 
 def test_create_accepts_empty_directory(tmp_path: Path) -> None:
