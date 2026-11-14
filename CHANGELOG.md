@@ -338,3 +338,19 @@ complete.
 
 - Provide the `sigmf-zarr` command for store inspection, validation, integrity
   updates, SigMF interchange, and dataset import.
+- Exit with status 0 on success, 1 when a validation, integrity, or export
+  plan check fails, and 2 for a usage or input error.
+- Escape nonprintable characters, such as terminal control sequences and
+  undecodable file names, in text output, error messages (including a failed
+  `--log` path), warnings, and log records.
+- Report the `time` axis length as `sample_count` and the number of items as
+  `item_count` in `store STORE recording NAME info --format json`. Print
+  `validate-rfml` results as text unless `--format json` is given.
+- Escape each untrusted field before joining output lines, including
+  `--debug` tracebacks, so names with line feeds cannot forge output lines.
+- Exit with status 2 for backend client, overflow, and memory errors.
+- Name command-line options rather than Python parameters in errors, name
+  the kind of a missing resource, and print the selected subcommand's usage
+  line. Allow `--max-array-bytes` with `--skip-integrity`.
+- Reject `validate --skip-integrity` combined with `--require-integrity` as
+  a usage error, because the combination checked only that hashes exist.

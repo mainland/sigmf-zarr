@@ -239,6 +239,38 @@ def test_validate_skip_integrity_ignores_declared_hashes(
     assert run(["store", str(store_path), "validate", "--skip-integrity"]) == 0
 
 
+def test_validate_integrity_options_cannot_be_combined(
+    store_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Skipping and requiring integrity together is a usage error.
+
+    Args:
+        store_path: Example store path.
+        capsys: Pytest capture fixture.
+    """
+    store = SigMFZarrStore.open(store_path, mode="r+")
+    store.recordings["a"].set_global_field("core:sha512", "0" * 128)
+    with pytest.raises(SystemExit) as exit_info:
+        run(
+            [
+                "store",
+                str(store_path),
+                "validate",
+                "--skip-integrity",
+                "--require-integrity",
+            ]
+        )
+    assert exit_info.value.code == 2
+    usage, message = capsys.readouterr().err.split("sigmf-zarr: error: ")
+    assert usage.startswith("usage: sigmf-zarr store ")
+    assert " validate " in usage
+    assert "--require-integrity" in message
+    assert "--skip-integrity" in message
+    assert (
+        run(["store", str(store_path), "validate", "--require-integrity"]) == 1
+    )
+
+
 def test_archive_import_command_round_trips_collection(
     store_path: Path, tmp_path: Path
 ) -> None:
