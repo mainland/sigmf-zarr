@@ -19,6 +19,9 @@ type ChecksumName = Literal["crc32c"]
 type ZarrFormat = Literal[2, 3]
 """Supported physical Zarr storage formats."""
 
+SCHEMA_NAME = "sigmf-zarr"
+"""Schema name that marks the root group of a SigMF-Zarr store."""
+
 DEFAULT_SAMPLE_CHUNK_BYTES = 1024 * 1024
 """Target logical chunk size for recordings created without explicit chunks."""
 

@@ -348,12 +348,19 @@ store = SigMFZarrStore.create(
 zarr-python 3.2 or newer. It is not compatibility with the old zarr-python 2.x
 package.
 
-`SigMFZarrStore.create` refuses a target that already contains a Zarr
-hierarchy unless `overwrite=True`. `SigMFZarrStore.open` never creates a store.
-It opens read-only by default and accepts `mode="r+"` for writes. The
-`SigMFZarrStore` constructor follows Zarr access modes. Its default mode, `"a"`,
-opens an existing store or initializes an empty target. Requesting a Zarr
-format that differs from an existing store raises `ValueError`.
+`SigMFZarrStore.create` refuses a target that is not empty unless
+`overwrite=True` names a SigMF-Zarr store. A SigMF-Zarr store is a root group
+that carries the SigMF-Zarr schema name, in either Zarr format. Content of
+any other kind, including a Zarr hierarchy from another tool and a directory
+of unrelated files, makes `create` raise `FileExistsError` with or without
+`overwrite=True`, and `create` deletes nothing. The dataset importers apply
+the same rule to `overwrite_store`.
+
+`SigMFZarrStore.open` never creates a store. It opens read-only by default and
+accepts `mode="r+"` for writes. The `SigMFZarrStore` constructor follows Zarr
+access modes. Its default mode, `"a"`, opens an existing store or initializes
+an empty target. Requesting a Zarr format that differs from an existing store
+raises `ValueError`.
 
 Recordings and collections follow the same rule. `store.recordings.open()`
 raises `KeyError` for a missing recording, and `store.recordings.create()`

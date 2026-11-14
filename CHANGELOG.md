@@ -22,6 +22,12 @@ complete.
 - Open stores, recordings, and collections without creating them. Create them
   only through `create()`, which refuses an existing target unless
   `overwrite=True`.
+- Replace an existing target through `create(overwrite=True)` only when it is
+  absent, empty, or a SigMF-Zarr store, the rule that `overwrite_store`
+  already applied. Any other non-empty target, including a Zarr hierarchy
+  without the SigMF-Zarr schema name and a directory of unrelated files,
+  raises `FileExistsError` and keeps its content. Without `overwrite=True`,
+  the error states whether the target is a SigMF-Zarr store or other content.
 - Record `sigmf-zarr:dtype` and create `samples` arrays in little-endian byte
   order in both Zarr formats. Recording creation and every importer convert
   big-endian sample values exactly, `sigmf_dtype_to_zarr()` returns the

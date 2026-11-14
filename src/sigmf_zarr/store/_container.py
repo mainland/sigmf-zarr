@@ -45,6 +45,7 @@ from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._collection import SigMFCollection
 from sigmf_zarr.store._common import (
+    SCHEMA_NAME,
     ChecksumName,
     ZarrFormat,
     _check_array_dtype,
@@ -58,6 +59,7 @@ from sigmf_zarr.store._common import (
     store_location,
 )
 from sigmf_zarr.store._recording import SigMFRecording
+from sigmf_zarr.store._target import classify_target
 from sigmf_zarr.store._transaction import (
     delete_node,
     delete_orphan,
@@ -492,7 +494,7 @@ class SigMFZarrStore:
     application-specific query metadata.
     """
 
-    SCHEMA_NAME: ClassVar[str] = "sigmf-zarr"
+    SCHEMA_NAME: ClassVar[str] = SCHEMA_NAME
     """Schema identifier stored in root metadata."""
 
     SCHEMA_VERSION: ClassVar[int] = 1
@@ -562,17 +564,11 @@ class SigMFZarrStore:
         resolved_mode: AccessModeLiteral = (
             ("w" if overwrite else "a") if mode is None else mode
         )
-        if isinstance(store, str | PathLike):
-            self._store = backend_store(
-                store_location(store),
-                read_only=resolved_mode == "r",
-                storage_options=storage_options,
-            )
-            if not isinstance(self._store, str | Path):
-                # The options configured the backend that was just opened.
-                storage_options = None
-        else:
-            self._store = store
+        self._store, storage_options = type(self)._resolve_backend(
+            store,
+            read_only=resolved_mode == "r",
+            storage_options=storage_options,
+        )
         self._mode = resolved_mode
         resolved_format = zarr_format
         if resolved_mode not in {"w", "w-"}:
@@ -603,6 +599,36 @@ class SigMFZarrStore:
             use_consolidated=False,
         )
         self._initialize_or_validate(mode=resolved_mode)
+
+    @staticmethod
+    def _resolve_backend(
+        store: StoreLike | str | PathLike[str] | None,
+        *,
+        read_only: bool,
+        storage_options: dict[str, Any] | None,
+    ) -> tuple[StoreLike | None, dict[str, Any] | None]:
+        """Resolve a store argument to the backend that Zarr opens.
+
+        Args:
+            store: Zarr store backend, path, or URL.
+            read_only: Whether the backend permits reads only.
+            storage_options: Optional backend-specific storage options.
+
+        Returns:
+            The backend and the storage options that remain to pass to Zarr. A
+            backend that this method opened has consumed the options.
+        """
+        if not isinstance(store, str | PathLike):
+            return store, storage_options
+        backend = backend_store(
+            store_location(store),
+            read_only=read_only,
+            storage_options=storage_options,
+        )
+        if not isinstance(backend, str | Path):
+            # The options configured the backend that was just opened.
+            storage_options = None
+        return backend, storage_options
 
     @staticmethod
     def _existing_zarr_format(
@@ -1667,21 +1693,36 @@ class SigMFZarrStore:
             Created SigMF-Zarr store.
 
         Raises:
-            FileExistsError: If the target already contains a Zarr hierarchy
-                and `overwrite` is false.
+            FileExistsError: If the target is not empty and `overwrite` is
+                false, or if `overwrite` is true and the target is not empty
+                and is not a SigMF-Zarr store. A Zarr hierarchy without the
+                SigMF-Zarr schema name is not a SigMF-Zarr store. The target
+                keeps its content in every case.
         """
-        try:
-            return cls(
-                store=store,
-                mode="w" if overwrite else "w-",
-                storage_options=storage_options,
-                zarr_format=zarr_format,
-            )
-        except FileExistsError as exc:
+        backend, storage_options = cls._resolve_backend(
+            store, read_only=False, storage_options=storage_options
+        )
+        kind = classify_target(backend, storage_options)
+        if kind == "other":
             raise FileExistsError(
-                "Target already contains a Zarr hierarchy. Pass "
+                "Target is not empty and is not a SigMF-Zarr store, so "
+                "nothing was changed. overwrite=True replaces only a "
+                "SigMF-Zarr store or an empty target"
+                if overwrite
+                else "Target is not empty and is not a SigMF-Zarr store. "
+                "Use an empty or absent target"
+            )
+        if kind == "sigmf-zarr" and not overwrite:
+            raise FileExistsError(
+                "Target already contains a SigMF-Zarr store. Pass "
                 "overwrite=True to replace it, or use SigMFZarrStore.open()"
-            ) from exc
+            )
+        return cls(
+            store=backend,
+            mode="w" if overwrite else "w-",
+            storage_options=storage_options,
+            zarr_format=zarr_format,
+        )
 
     def close(self) -> None:
         """Release the backend store.

@@ -11,18 +11,13 @@ from contextvars import ContextVar
 from os import PathLike
 from pathlib import Path
 
-import zarr
-from zarr.abc.store import Store
-from zarr.core.sync import sync
-from zarr.storage import (
-    FsspecStore,
-    StoreLike,
-)
+from zarr.storage import StoreLike
 
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._common import store_location
 from sigmf_zarr.store._local import backend_local_root
+from sigmf_zarr.store._target import classify_target
 
 # Directories that `open_import_store` created during the innermost importer
 # call, with the identity each had when it was created.
@@ -191,21 +186,17 @@ def _store_to_replace(
             a SigMF-Zarr root.
     """
     local = backend_local_root(backend)
-    if local is None:
-        return _url_store_to_replace(backend)
-    _check_local_target(local, sources)
-    if not local.exists():
-        return False
-    with os.scandir(local) as entries:
-        if next(entries, None) is None:
-            return False
-    if not _is_sigmf_zarr_root(backend):
+    if local is not None:
+        _check_local_target(local, sources)
+    kind = classify_target(backend)
+    if kind == "other":
+        empty = "directory" if local is not None else "location"
         raise ValueError(
             f"Target {str(location)!r} is not a SigMF-Zarr store. "
             "overwrite_store replaces only a SigMF-Zarr store or an empty "
-            "directory"
+            f"{empty}"
         )
-    return True
+    return kind == "sigmf-zarr"
 
 
 def _check_local_target(
@@ -243,52 +234,3 @@ def _check_local_target(
                 f"Target store {str(local)!r} contains the import source "
                 f"{os.fspath(source)!r}. overwrite_store would delete it"
             )
-
-
-def _url_store_to_replace(location: StoreLike) -> bool:
-    """Check that `overwrite_store` may replace the content at a store URL.
-
-    Args:
-        location: Store URL.
-
-    Returns:
-        Whether a SigMF-Zarr root exists at the URL. False means that the URL
-        names no content.
-
-    Raises:
-        ValueError: If the URL names content other than a SigMF-Zarr root.
-        TypeError: If the location does not resolve to a URL backend.
-    """
-    if _is_sigmf_zarr_root(location):
-        return True
-    if isinstance(location, Store):
-        target = location
-    elif isinstance(location, str):
-        target = FsspecStore.from_url(location, read_only=True)
-    else:
-        raise TypeError("Expected a resolved URL backend")
-    if not sync(target.is_empty("")):
-        raise ValueError(
-            f"Target {location!r} is not a SigMF-Zarr store. "
-            "overwrite_store replaces only a SigMF-Zarr store or an empty "
-            "location"
-        )
-    return False
-
-
-def _is_sigmf_zarr_root(location: StoreLike) -> bool:
-    """Return whether a location holds a root group marked as SigMF-Zarr.
-
-    Args:
-        location: Local path or store URL.
-
-    Returns:
-        True when the root group has the SigMF-Zarr schema name. A store with
-        an unsupported schema version still counts.
-    """
-    try:
-        group = zarr.open_group(location, mode="r", use_consolidated=False)
-    except (OSError, ValueError, TypeError, KeyError):
-        # A missing, unreadable, or malformed root group is not a store.
-        return False
-    return group.attrs.get("schema_name") == SigMFZarrStore.SCHEMA_NAME
