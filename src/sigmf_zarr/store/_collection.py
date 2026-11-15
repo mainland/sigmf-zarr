@@ -30,6 +30,22 @@ if TYPE_CHECKING:
     from sigmf_zarr.store._container import SigMFZarrStore
 
 
+def _reject_derived_streams(metadata: JSONObject) -> None:
+    """Reject a collection `metadata` object that contains `core:streams`.
+
+    Args:
+        metadata: Candidate collection metadata.
+
+    Raises:
+        ValueError: If `metadata` contains `core:streams`.
+    """
+    if "core:streams" in metadata:
+        raise ValueError(
+            "Collection metadata must not contain 'core:streams'. The store "
+            "derives the field from recording_ids on export"
+        )
+
+
 class SigMFCollection:
     """Thin wrapper around one collection of recording identifiers."""
 
@@ -141,8 +157,9 @@ class SigMFCollection:
         Raises:
             KeyError: If `create` is false and the collection does not exist.
             ValueError: If the collection exists and `overwrite` is false, new
-                metadata is not finite JSON, or a recording identifier is
-                invalid, repeated, or absent from the store.
+                metadata is not finite JSON or contains `core:streams`, or a
+                recording identifier is invalid, repeated, or absent from the
+                store.
         """
         exists = self.name in self._store._collections_group
         if not create:
@@ -157,6 +174,7 @@ class SigMFCollection:
         # Validate before creating the group, using the same rules as the
         # managed setters, so creation cannot produce an invalid store.
         copied = json_object(dict(metadata or {}), name="collection metadata")
+        _reject_derived_streams(copied)
         ids = self._checked_recording_ids(recording_ids)
         self._store._invalidate_metadata_integrity()
         if exists:
@@ -278,13 +296,15 @@ class SigMFCollection:
         """Replace collection metadata through the managed mutation path.
 
         Args:
-            metadata: JSON-compatible collection metadata object.
+            metadata: JSON-compatible collection metadata object. It must not
+                contain `core:streams`.
 
         Raises:
-            ValueError: If the collection metadata contains a nonfinite or
-                non-JSON value.
+            ValueError: If `metadata` is not finite JSON or contains
+                `core:streams`.
         """
         copied = json_object(dict(metadata), name="collection metadata")
+        _reject_derived_streams(copied)
         try:
             json.dumps(copied, allow_nan=False)
         except (TypeError, ValueError) as exc:

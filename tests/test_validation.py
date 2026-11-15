@@ -621,6 +621,38 @@ def test_collection_requires_declared_attributes(
     assert field in report.issues[0].message
 
 
+def test_collection_metadata_rejects_streams(tmp_path: Path) -> None:
+    """Creation and `set_metadata()` reject `core:streams`.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    streams: JSONObject = {"core:streams": []}
+    with pytest.raises(ValueError, match=r"core:streams.*recording_ids"):
+        store.collections.create("bad", metadata=streams)
+    assert "bad" not in store.collections
+    collection = store.collections.create("all", metadata={"core:author": "a"})
+    with pytest.raises(ValueError, match=r"core:streams.*recording_ids"):
+        collection.set_metadata(streams)
+    assert collection.metadata == {"core:author": "a"}
+
+
+def test_validation_reports_stored_collection_streams(tmp_path: Path) -> None:
+    """Report a `core:streams` that another tool wrote into the metadata.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
+    store = SigMFZarrStore.create(tmp_path / "store.zarr")
+    collection = store.collections.create("all")
+    collection._raw_group.attrs["metadata"] = {"core:streams": []}
+    report = validate_store(store)
+    assert not report.valid
+    assert report.issues[0].path == "collections/all"
+    assert "core:streams" in report.issues[0].message
+
+
 def _damage_metadata_document(group_path: Path, damage: str) -> None:
     """Make one group's attribute document unreadable.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import tarfile
 from pathlib import Path
@@ -391,6 +392,35 @@ def test_archive_export_checks_the_collection_schema(
     with pytest.raises(ValueError, match=message):
         export_sigmf_archive(store, tmp_path / "pair", collection_name="pair")
     assert not (tmp_path / "pair.sigmf").exists()
+
+
+def test_archive_export_derives_streams_from_recording_ids(
+    store: SigMFZarrStore, tmp_path: Path
+) -> None:
+    """A stored `core:streams` from another tool does not reach the archive.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+    """
+    collection = store.collections.create("pair", recording_ids=["b", "a"])
+    # The API rejects the field, so write it as another tool could.
+    stored = {"name": "ghost", "hash": "0" * 128}
+    collection._raw_group.attrs["metadata"] = {"core:streams": [stored]}
+    archive = export_sigmf_archive(
+        store, tmp_path / "pair", collection_name="pair"
+    )
+    with tarfile.open(archive) as tar:
+        member = next(
+            name
+            for name in tar.getnames()
+            if name.endswith("pair.sigmf-collection")
+        )
+        handle = tar.extractfile(member)
+        assert handle is not None
+        streams = json.load(handle)["collection"]["core:streams"]
+    assert [stream["name"] for stream in streams] == ["b", "a"]
+    assert all(stream["hash"] != stored["hash"] for stream in streams)
 
 
 def test_replacement_keeps_a_directory_created_during_export(
