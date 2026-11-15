@@ -1294,7 +1294,8 @@ def import_radioml2016_dataset(
         batch_size: Maximum number of sample items copied per write.
             Consecutive source batches share a write when they fit.
         global_metadata: Optional SigMF global metadata to merge.
-        sample_chunks: Optional sample-array chunk shape.
+        sample_chunks: Optional sample-array chunk shape. The three elements
+            cover the item, I/Q component, and time axes, in that order.
         sample_shards: Optional sample-array shard shape.
         automatic_sharding: Whether to derive format-3 shards when explicit
             shards are not supplied.
