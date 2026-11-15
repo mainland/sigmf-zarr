@@ -133,8 +133,8 @@ def validate_sigmf_collection_schema(collection: JSONObject) -> None:
     Archive import and export apply this check. The schema that sigmf-python
     bundles describes each `core:streams` entry as an array, but the SigMF
     specification and sigmf-python itself write objects with `name` and `hash`
-    fields. The check therefore omits `core:streams`, which callers validate
-    separately.
+    fields. The check therefore omits `core:streams`. Archive import validates
+    the field separately, and a store must not contain it.
 
     Args:
         collection: Contents of the `collection` object. It is not modified.

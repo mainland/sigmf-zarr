@@ -179,6 +179,9 @@ complete.
 - Check collection metadata against the SigMF collection schema, apart from
   `core:streams`, and report repeated recording identifiers and names under
   `recordings/` or `collections/` that have keys but no node metadata.
+- Reject `core:streams` in collection metadata at creation and in
+  `set_metadata()`, and report a stored one from `validate_store()`. The store
+  derives the field from `recording_ids` on export.
 - Validate JSON metadata in time linear in its size, and check channel
   groups without building one name per declared channel.
 

@@ -841,10 +841,12 @@ two required attributes and may have the optional `integrity` attribute:
   references.
 
 The `metadata` object must satisfy the SigMF collection schema for every field
-that it contains. Export supplies `core:version` when it is absent and derives
-`core:streams` from `recording_ids`, so the object may omit both.
-`validate_store()` checks the object, except `core:streams`, against the
-collection schema of the installed sigmf package.
+that it contains. Export supplies `core:version` when it is absent, so the
+object may omit it. The object must not contain `core:streams`, because the
+store derives that field from `recording_ids` on export. Writers reject it, and
+`validate_store()` reports one. Export ignores a stored `core:streams`.
+`validate_store()` checks the remaining fields against the collection schema of
+the installed sigmf package.
 
 Each recording identifier must name a recording in the store and must appear at
 most once in `recording_ids`. Writers reject a repeated identifier, and

@@ -439,8 +439,9 @@ class SigMFCollections:
         """Create one collection.
 
         This operation raises `ValueError` if the collection exists and
-        `overwrite` is false, new metadata is not finite JSON, or a recording
-        identifier is invalid, repeated, or absent from the store.
+        `overwrite` is false, new metadata is not finite JSON or contains
+        `core:streams`, or a recording identifier is invalid, repeated, or
+        absent from the store.
 
         Args:
             collection_name: Collection name.

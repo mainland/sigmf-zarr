@@ -44,6 +44,7 @@ from sigmf_zarr.json import JSONObject, JSONValue, json_value
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._backend import backend_store
+from sigmf_zarr.store._collection import _reject_derived_streams
 from sigmf_zarr.store._common import (
     ZARR_METADATA_KEYS,
     has_invalid_name_character,
@@ -1200,11 +1201,13 @@ def _collection_schema_issue(
         metadata: Collection `metadata` attribute.
 
     Returns:
-        Issue for the first schema violation, or None.
+        Issue for a stored `core:streams` or the first schema violation, or
+        None.
     """
-    # The shared check omits `core:streams`, which export derives from
-    # `recording_ids`. Export writes the sigmf-python specification version
-    # when `core:version` is absent.
+    try:
+        _reject_derived_streams(metadata)
+    except ValueError as exc:
+        return ValidationIssue(path, str(exc))
     collection = dict(metadata)
     collection.setdefault("core:version", sigmf.__specification__)
     try:
