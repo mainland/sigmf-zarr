@@ -85,7 +85,7 @@ records its labels, item count, and output start. These hashes identify the
 decoded mapping, not the original pickle bytes.
 
 The equivalent Python API accepts the decoded mapping. Decode it with the
-restricted loader:
+restricted loader, which uses `latin1` unless `encoding` names another codec:
 
 ```python
 from pathlib import Path
