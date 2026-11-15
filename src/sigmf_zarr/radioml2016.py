@@ -1041,8 +1041,8 @@ class _RestrictedUnpickler:
 
 
 def load_radioml2016_pickle(
-    path: str | PathLike[str], *, encoding: str
-) -> object:
+    path: str | PathLike[str], *, encoding: str = "latin1"
+) -> dict[RadioML2016Key, npt.NDArray[Any]]:
     """Load a legacy RadioML 2016 pickle file.
 
     The loader does not use `pickle.load`. It interprets only the opcodes that
@@ -1069,10 +1069,12 @@ def load_radioml2016_pickle(
 
     Args:
         path: Pickle file path.
-        encoding: String encoding for Python 2 pickle compatibility.
+        encoding: String encoding for Python 2 pickle compatibility. The
+            default, `latin1`, decodes Python 2 pickles of NumPy arrays and
+            matches the command-line default.
 
     Returns:
-        Dictionary of NumPy arrays.
+        Dictionary that maps `(modulation, snr)` pairs to NumPy arrays.
 
     Raises:
         ValueError: If the encoding is unknown, or if the pickle is malformed,

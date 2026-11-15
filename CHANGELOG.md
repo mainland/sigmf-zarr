@@ -272,6 +272,9 @@ complete.
   header before reading it.
 - Export `load_radioml2016_pickle()` from `sigmf_zarr`, and accept `str` paths
   as well as path-like objects.
+- Declare the return type of `load_radioml2016_pickle()` as a dictionary from
+  `(modulation, snr)` pairs to NumPy arrays, and default its `encoding`
+  argument to `latin1`, as the command line does.
 - Rename the public Python API parameter `iq_chunks` of
   `import_radioml2016_dataset()` and `import_radioml2018_dataset()` to
   `sample_chunks`, as in the other importers. The old name is not accepted.

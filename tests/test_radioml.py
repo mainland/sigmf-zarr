@@ -559,6 +559,29 @@ def test_pickle_loader_accepts_legacy_numpy_module_names(
     np.testing.assert_array_equal(loaded[("QPSK", 2)], dataset[("QPSK", 2)])
 
 
+def test_load_radioml2016_pickle_encoding_defaults_to_latin1(
+    tmp_path: Path,
+) -> None:
+    """Omitting the encoding decodes a Python 2 pickle as latin1 does.
+
+    Args:
+        tmp_path: Temporary directory for the pickle fixture.
+    """
+    dataset = {("QPSK", 2): np.arange(16, dtype=np.float32).reshape(2, 2, 4)}
+    legacy = pickle.dumps(dataset, protocol=2).replace(
+        b"numpy._core.multiarray", b"numpy.core.multiarray"
+    )
+    path = tmp_path / "legacy.pkl"
+    path.write_bytes(legacy)
+
+    default = radioml2016.load_radioml2016_pickle(path)
+    explicit = radioml2016.load_radioml2016_pickle(path, encoding="latin1")
+
+    assert default.keys() == explicit.keys() == dataset.keys()
+    np.testing.assert_array_equal(default[("QPSK", 2)], explicit[("QPSK", 2)])
+    np.testing.assert_array_equal(default[("QPSK", 2)], dataset[("QPSK", 2)])
+
+
 class _Payload:
     """Object whose pickle would call an arbitrary function."""
 
