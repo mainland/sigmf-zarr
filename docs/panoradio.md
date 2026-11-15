@@ -118,9 +118,10 @@ print(recording.index("mode_id").attrs["labels"])
 ```
 
 The API accepts `sample_chunks`, `sample_shards`, `automatic_sharding`, and
-`sample_compressor` to configure sample storage. Use `global_metadata` to add
-recording metadata. The importer sets the source dataset name, datatype, and
-sample rate independently of `global_metadata`.
+`sample_compressor` to configure sample storage. The three elements of
+`sample_chunks` cover the `item`, `iq`, and `time` axes, in that order. Use
+`global_metadata` to add recording metadata. The importer sets the source
+dataset name, datatype, and sample rate independently of `global_metadata`.
 
 ## Import provenance
 
