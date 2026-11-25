@@ -166,12 +166,12 @@ core schema for every field that they contain. In particular, `core:datatype`,
 `core:version`, `core:sample_rate`, `core:sha512`, `core:sample_start`, and
 `core:sample_count` must have the types and forms that the schema defines, and
 captures and annotations must be sorted by `core:sample_start`. A recording may
-omit `core:datatype` until export. `validate_store()` checks the shared
-recording metadata against the schema of the installed sigmf package, but not
-per-item metadata.
+omit `core:datatype` until export. `validate_store()` checks shared metadata
+and each projected per-item document against the schema of the installed sigmf
+package.
 
-Validation and default export apply the same sample-span checks to the
-supplied metadata. Export also requires a declared datatype and a
+Validation and default export apply the same schema and sample-span checks to
+the supplied metadata. Export also requires a declared datatype and a
 representable signal layout. Its loss policy governs omitted metadata and
 arrays.
 `core:offset`, `core:sample_start`, and `core:sample_count` must be integers.
@@ -182,6 +182,7 @@ when present, must end at the last sample. For a batched recording, shared
 capture starts are item indexes, so validation checks that they are integers
 and checks each item's metadata after projecting it onto the item's time axis.
 Per-item metadata is checked only when it is read within `max_array_bytes`.
+Every per-item capture must declare `core:sample_start`.
 
 SigMF-Zarr-specific recording metadata is represented as a SigMF extension in
 the recording `global` object. A recording must declare exactly one
@@ -448,8 +449,13 @@ within the signal and take precedence over shared captures at duplicate time
 positions. The resolved signal view uses shared capture fields as defaults for
 each per-item capture, except for `core:datetime`, `core:global_index`, and
 `core:sample_start`. Each per-item source anchor must be supplied explicitly.
-Shared and per-item annotations retain time-sample
-coordinates. Stored metadata and the JSON resolution rules remain unchanged.
+Shared and per-item annotations retain time-sample coordinates. Before an
+append writes samples or metadata, it validates the projected SigMF schema
+and sample spans of the new items and any existing items affected by the new
+shared capture. For an unbatched recording, it checks the captures and
+annotations against the proposed time length. If a replacement changes the
+time length, `set_samples()` also checks the recording metadata against the
+proposed length before writing samples.
 
 For independently acquired items, `append_samples(..., item_captures=...)`
 accepts one capture list or `None` per appended item. Each list is stored in
@@ -635,6 +641,16 @@ the layout and byte order declared by `core:datatype`. It does not cover Zarr
 metadata, compressed chunk bytes, or a `.sigmf` archive container. This makes
 the digest independent of whether the physical store uses Zarr format 2 or
 Zarr format 3.
+
+A batch item may declare `core:sha512` in its per-item `global` metadata. The
+digest covers that item's exported SigMF dataset bytes. With integrity
+verification enabled, `validate_store()` checks every declared item digest.
+The `max_array_bytes` limit can prevent this check, in which case validation
+reports an issue. Before granting writable sample access,
+`mutate_samples()` removes all declared item digests. Changing the shared
+`core:datatype` removes digests for items that inherit that field.
+Appending items preserves existing item digests because their sample bytes
+and encoding remain the same.
 
 `core:sha512` is optional because it is an O(N) recording-level check and cannot
 be updated incrementally after arbitrary writes. Managed sample replacement and

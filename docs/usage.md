@@ -46,7 +46,8 @@ with an explicit scheme, such as `s3://` or `file://`. Any other store argument
 names a local directory, including one whose name contains `#` or `?`.
 
 `validate` checks store structure and verifies every declared hash, including
-`core:sha512`. It reads each sample array once for each declared sample hash.
+`core:sha512` declared by a recording or batch item. It reads the covered
+sample data once for each declared digest.
 Pass `--skip-integrity` to check structure only, or `--require-integrity` to
 also require hashes for the store and every recording and collection. The two
 options cannot be combined. For an untrusted store, pass `--max-array-bytes` to
@@ -521,6 +522,10 @@ When the last capture of an unbatched recording has an explicit
 of the last sample. `append_samples()` raises `ValueError` before any write in
 that case, so pass `capture=` to describe the appended segment. `set_samples()`
 raises `ValueError` for the same reason when it changes the time length.
+Before replacing samples at a different time length, `set_samples()` also
+checks the existing metadata against the proposed length. If a capture or
+annotation extends beyond the proposed samples, `set_samples()` raises
+`ValueError` before any write.
 
 `validate_store()` reports a recording whose capture or annotation lies
 outside the samples, whose sample indexes are not integers, or whose last
@@ -529,10 +534,12 @@ applies the same sample-span checks unless `force=True`. Export has additional
 requirements. Declare `core:datatype`, select a layout representable in SigMF,
 and check the export plan for metadata or arrays that the export would omit.
 
-A shared capture must pass the checks that `validate_store()` applies. Its
-`core:sample_start` must be a nonnegative integer that does not precede the
-start of the last stored capture, and the capture must satisfy the SigMF
-schema. `append_samples()` raises `ValueError` before any write otherwise.
+A shared capture's `core:sample_start` must be a nonnegative integer at or
+after the start of the last stored capture. For batched recordings, the
+append checks the projected SigMF schema and sample spans for new items and
+any existing items affected by the new shared capture. For unbatched
+recordings, it checks the metadata against the proposed time length.
+`append_samples()` raises `ValueError` before any write if these checks fail.
 
 For independently acquired items, supply `item_captures` with one capture list
 per appended item. Use multiple captures within a list for transitions or
@@ -830,14 +837,19 @@ recording.set_item_metadata_slice(
 )
 ```
 
+`clear_item_metadata()` checks the projected shared metadata for all items
+before removing the local bundles. It raises `ValueError` and keeps the
+bundles if removing them would make an item's projected metadata invalid.
+
 The low-level `mutate_item_metadata()` context remains available for bulk
-encoded-array changes. On exit it reads and validates complete Zarr chunks,
-not individual scalar entries. Like `mutate_samples()`, it cannot resize the
-array. If the body changes the shape, the context restores the original shape,
-even when the body raises. It then raises `ValueError`, unless the body raised
-its own exception. Entries outside a shrunken extent are lost and become empty
-metadata objects. Values written inside the context remain, and the metadata
-hashes remain absent. `SigMFCollection.mutate()` restores the original
+encoded-array changes. On exit it reads one Zarr chunk at a time and checks
+each bundle and its projected SigMF schema and sample spans. Like
+`mutate_samples()`, it cannot resize the array. If the body changes the
+shape, the context restores the original shape, even when the body raises.
+It then raises `ValueError`, unless the body raised its own exception.
+Entries outside a shrunken extent are lost and become empty metadata objects.
+Written values remain if validation fails, and the metadata hashes remain
+absent. `SigMFCollection.mutate()` restores the original
 collection attributes if the body raises or the result is invalid. All
 `item_metadata` chunks use CRC32C so normal reads detect physical corruption
 before JSON is accepted.
@@ -905,7 +917,8 @@ assert recording.verify_sha512()
 `set_samples()` and `append_samples()` automatically remove a stored digest.
 Public sample views are read-only. They prevent accidental mutation but are not
 a security boundary. Use a mutation context for same-shape value updates. It
-invalidates hashes before granting writable access:
+invalidates hashes before granting writable access, including all declared
+per-item `core:sha512` fields on a batched recording:
 
 ```python
 replacement = np.ones(100, dtype=np.float32)
@@ -959,16 +972,16 @@ affect. `set_global_field()` rejects the `sigmf-zarr` storage fields, which the
 recording maintains from its sample array. It also rejects a value that
 violates the SigMF schema that `validate_store()` applies, such as a string
 `core:sample_rate`. It also rejects a `core:sha512` that is not exactly 128
-hexadecimal digits, and a `core:offset` that leaves a stored capture or
+hexadecimal digits, and a `core:offset` that leaves a projected capture or
 annotation outside the samples. Updates to `core:extensions` retain one
 canonical SigMF-Zarr declaration and preserve other namespace declarations.
 
 Creation applies the SigMF schema and the sample-span checks of
 `validate_store()` to the initial captures, annotations, and global metadata,
 using the initial time length. It reads no samples. Writes of per-item metadata
-reject an item capture or annotation that lies outside the item's samples. The
-setters check only what they write, so `update_sha512()` and `clear_sha512()`
-still work on a recording whose captures are already invalid.
+check the projected SigMF schema and sample spans. Every per-item capture must
+declare `core:sample_start`. The setters check the proposed metadata before
+writing, so a failed write leaves the previous metadata intact.
 
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
@@ -1249,8 +1262,17 @@ is converted to the stored dtype only when the conversion preserves it exactly.
 Overflow, rounding, NaN or infinity stored as an integer, and a nonzero
 imaginary part stored as a real value are rejected. Rejected inputs preserve
 the recording. Writable mutation contexts invalidate affected
-hashes before exposing an array or group. These contexts do not roll back
-partial writes after a storage I/O failure. Index mutation contexts leave
+hashes before exposing an array or group. When `mutate_samples()` clears
+per-item digests, it checks every bundle before writing and restores changed
+chunks and attributes if invalidation fails. A shared datatype change through
+`set_global_field()` uses the same rollback through publication of the new
+datatype. If rollback itself fails, the error identifies the local recovery
+directory containing the original chunk values and attributes. The journal
+covers Python exceptions. It provides no recovery guarantee after a process
+crash.
+
+Writable mutation contexts do not roll back partial writes from the caller
+after a storage I/O failure. Index mutation contexts leave
 incomplete indexes marked invalid until repaired. A context that restores a
 shape or attributes on failure, such as `mutate_samples()`,
 `mutate_item_metadata()`, or `SigMFCollection.mutate()`, first waits for the
