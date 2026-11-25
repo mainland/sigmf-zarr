@@ -13,6 +13,7 @@ from sigmf_zarr.json import json_object
 from sigmf_zarr.radioml2016 import import_radioml2016_dataset
 from sigmf_zarr.sigmf import export_sigmf, import_sigmf
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
+from tests.testdata import plant_metadata
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -238,14 +239,14 @@ def test_preflight_rejects_invalid_core_metadata(tmp_path: Path) -> None:
         tmp_path: Temporary directory.
     """
     with SigMFZarrStore.create(tmp_path / "source.zarr") as store:
-        store.recordings.create(
+        recording = store.recordings.create(
             "rec",
             sample_shape=(2,),
             sample_axes=("time",),
-            global_metadata={
-                "core:datatype": "rf32_le",
-                "core:sample_rate": "unknown",
-            },
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        plant_metadata(
+            recording, global_metadata={"core:sample_rate": "unknown"}
         )
         plan = plan_sigmf_export(store, "rec")
         assert plan.rejected

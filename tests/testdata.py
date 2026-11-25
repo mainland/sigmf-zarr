@@ -8,6 +8,9 @@ from pathlib import Path
 import numpy as np
 from sigmf import SigMFFile, __specification__
 
+from sigmf_zarr.json import JSONObject
+from sigmf_zarr.store import SigMFRecording
+
 TEST_FLOAT32_DATA = np.arange(16, dtype=np.float32)
 TEST_METADATA = {
     SigMFFile.ANNOTATION_KEY: [
@@ -98,3 +101,33 @@ def write_invalid_sigmf_source(directory: Path, kind: str) -> Path:
             TEST_FLOAT32_DATA.tobytes()
         )
     return meta
+
+
+def plant_metadata(
+    recording: SigMFRecording,
+    *,
+    global_metadata: JSONObject | None = None,
+    captures: list[JSONObject] | None = None,
+    annotations: list[JSONObject] | None = None,
+) -> None:
+    """Write metadata attributes as another tool would.
+
+    The managed API rejects metadata that export refuses, so tests of export
+    and display of such metadata write the attributes directly.
+
+    Args:
+        recording: Recording to edit.
+        global_metadata: Fields merged into the global metadata.
+        captures: Replacement captures, if any.
+        annotations: Replacement annotations, if any.
+    """
+    group = recording._raw_group
+    if global_metadata is not None:
+        group.attrs["global"] = {
+            **recording.global_metadata,
+            **global_metadata,
+        }
+    if captures is not None:
+        group.attrs["captures"] = captures
+    if annotations is not None:
+        group.attrs["annotations"] = annotations

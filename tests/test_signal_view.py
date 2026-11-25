@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
+from tests.testdata import plant_metadata
 
 
 @pytest.mark.parametrize("axes", [("iq", "time"), ("time", "iq")])
@@ -88,6 +89,9 @@ def test_signal_view_omits_numbers_outside_float_range(
             sample_dtype="complex64",
             sample_shape=(4,),
             sample_axes=("time",),
+        )
+        plant_metadata(
+            recording,
             global_metadata={"core:sample_rate": 10**400},
             captures=[
                 {"core:sample_start": 0, "core:frequency": 10**400},
