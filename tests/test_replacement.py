@@ -8,6 +8,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 from zarr.abc.store import Store
+from zarr.core.group import Group
 from zarr.core.sync import sync
 from zarr.storage import MemoryStore
 
@@ -871,3 +872,86 @@ def test_replacement_backup_is_outside_store_opened_as_dot(
     assert parents == [tmp_path.resolve()] * 2
     assert not list(root.glob(".sigmf-zarr-backup-*"))
     assert validate_store(store).valid
+
+
+def test_collection_removal_deletes_collection_and_invalidates_hash(
+    store: SigMFZarrStore,
+) -> None:
+    """Removing a collection must keep recordings and drop the store hash.
+
+    Args:
+        store: Hashed example store in either format and backend.
+    """
+    store.collections.remove("group")
+    assert "group" not in store.collections
+    assert store.collections.names() == ()
+    assert "rec" in store.recordings
+    assert store.metadata_sha512 is None
+    assert _keys(store._group.store, "collections/group/") == []
+    assert validate_store(store).valid
+    with pytest.raises(KeyError):
+        store.collections.remove("group")
+
+
+def test_failed_collection_removal_hash_write_restores_collection(
+    store: SigMFZarrStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed root metadata write must leave the collection intact.
+
+    Args:
+        store: Hashed example store in either format and backend.
+        monkeypatch: Failure injection for the store hash write.
+    """
+
+    def fail(self: SigMFZarrStore) -> None:
+        """Simulate a failed root attribute write.
+
+        Args:
+            self: Store whose hash would be invalidated.
+
+        Raises:
+            OSError: Always.
+        """
+        raise OSError("root write failed")
+
+    monkeypatch.setattr(SigMFZarrStore, "_invalidate_metadata_integrity", fail)
+    with pytest.raises(OSError, match="root write failed"):
+        store.collections.remove("group")
+    monkeypatch.undo()
+    assert store.collections["group"].recording_ids == ("rec",)
+    assert store.verify_integrity()
+
+
+def test_collection_removal_finishes_orphan_objects(
+    store: SigMFZarrStore,
+) -> None:
+    """Removal must delete objects left without collection metadata.
+
+    Args:
+        store: Hashed example store.
+    """
+    cast(Group, store._collections_group["group"]).create_group("child")
+    _orphan(store, "collections/group")
+    backend = store._group.store
+    assert _keys(backend, "collections/group/")
+    store.collections.remove("group")
+    assert _keys(backend, "collections/group/") == []
+    with pytest.raises(KeyError):
+        store.collections.remove("group")
+    with pytest.raises(KeyError):
+        store.collections.remove("../indexes")
+    assert store.collections.names() == ()
+
+
+def test_collection_removal_of_missing_name_raises_key_error(
+    store: SigMFZarrStore,
+) -> None:
+    """Removing an absent collection must raise `KeyError` and change nothing.
+
+    Args:
+        store: Hashed example store.
+    """
+    with pytest.raises(KeyError):
+        store.collections.remove("missing")
+    assert store.collections.names() == ("group",)
+    assert store.verify_integrity()

@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 import numpy as np
 from zarr.core.array import Array
 from zarr.core.group import Group
+from zarr.core.sync import sync
 
 from sigmf_zarr._dtype import is_integer_scalar
 
@@ -359,6 +360,66 @@ def _check_array_target(
             f"{kind} {name!r} names an existing group. Overwrite replaces "
             "only an array"
         )
+
+
+DAMAGED_METADATA_ERRORS = (ValueError, TypeError)
+"""Errors that Zarr raises for a metadata document that cannot be decoded."""
+
+
+def child_exists(group: Group, name: str) -> bool:
+    """Return whether a child node exists, including a damaged one.
+
+    A child whose metadata document cannot be decoded is present but damaged,
+    so it counts as existing. Opening it reports the damage.
+
+    Args:
+        group: Parent group.
+        name: Relative child name.
+
+    Returns:
+        True when the child exists or its metadata cannot be decoded.
+    """
+    try:
+        return name in group
+    except DAMAGED_METADATA_ERRORS:
+        return True
+
+
+def child_group_names(group: Group) -> tuple[str, ...]:
+    """List child groups, including children with damaged metadata.
+
+    Zarr decodes every child's metadata document to list child groups, so one
+    damaged document makes the whole listing fail. In that case, the store
+    listing is inspected one child at a time, and a child whose metadata cannot
+    be decoded is listed as present but damaged.
+
+    Args:
+        group: Parent group, such as the recordings or collections group.
+
+    Returns:
+        Child group names in sorted order.
+    """
+    try:
+        return tuple(sorted(group.group_keys()))
+    except DAMAGED_METADATA_ERRORS:
+        pass
+
+    async def collect() -> list[str]:
+        return [key async for key in group.store.list_dir(group.path)]
+
+    names = []
+    for key in sorted(set(sync(collect())) - ZARR_METADATA_KEYS):
+        try:
+            child = group[key]
+        except KeyError:
+            # The key names a stray object rather than a Zarr node.
+            continue
+        except DAMAGED_METADATA_ERRORS:
+            names.append(key)
+            continue
+        if isinstance(child, Group):
+            names.append(key)
+    return tuple(names)
 
 
 __all__ = ["ChecksumName", "ZarrFormat"]

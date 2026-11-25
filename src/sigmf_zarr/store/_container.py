@@ -53,6 +53,8 @@ from sigmf_zarr.store._common import (
     _python_dimensions,
     _require_array,
     _validate_resource_name,
+    child_exists,
+    child_group_names,
     clear_index_markers,
     index_marker_error,
     mark_index_invalid,
@@ -118,7 +120,7 @@ class SigMFRecordings:
             _validate_resource_name(recording_name, kind="Recording")
         except ValueError:
             return False
-        return recording_name in self._store._recordings_group
+        return child_exists(self._store._recordings_group, recording_name)
 
     def __len__(self) -> int:
         """Return the number of recordings in the store.
@@ -261,7 +263,9 @@ class SigMFRecordings:
 
         A failed write can also leave objects under `recordings/<name>/`
         without the recording group's metadata. Such orphan objects form no
-        recording, but `remove()` deletes them when the store can list them.
+        recording, but `remove()` deletes them when the store can list them. A
+        recording whose group metadata cannot be decoded is present but
+        damaged, and `remove()` deletes it.
 
         This operation raises `OSError` if restoring a local recording after a
         failure also fails. The error identifies retained recovery files.
@@ -272,9 +276,10 @@ class SigMFRecordings:
         Raises:
             KeyError: If neither the recording nor orphan objects under its
                 name exist.
-            ValueError: If a collection references the recording, or a local
-                store is read-only. Update referencing collections first so
-                removal cannot leave dangling references.
+            ValueError: If a collection references the recording, a collection
+                has damaged group metadata so that its references cannot be
+                read, or a local store is read-only. Update referencing
+                collections first so removal cannot leave dangling references.
         """
         if recording_name not in self:
             try:
@@ -372,7 +377,7 @@ class SigMFCollections:
             _validate_resource_name(collection_name, kind="Collection")
         except ValueError:
             return False
-        return collection_name in self._store._collections_group
+        return child_exists(self._store._collections_group, collection_name)
 
     def __len__(self) -> int:
         """Return the number of collections in the store.
@@ -461,6 +466,64 @@ class SigMFCollections:
             metadata=metadata,
             recording_ids=recording_ids,
         )
+
+    def remove(self, collection_name: str) -> None:
+        """Remove a collection through the managed mutation boundary.
+
+        Removal follows the rules of :meth:`SigMFRecordings.remove`. In a local
+        directory store, removal is a transaction. The collection moves to a
+        backup on the same filesystem, and a failed store hash update moves it
+        back and restores the hash. Other backends delete the collection
+        directly after removing the store hash. They delete the collection
+        group's own metadata last, so if the deletion fails, the collection
+        remains listed with part of its content. `validate_store()` reports
+        such a partial collection, and calling `remove()` again finishes the
+        removal.
+
+        A failed write can also leave objects under `collections/<name>/`
+        without the collection group's metadata. Such orphan objects form no
+        collection, but `remove()` deletes them when the store can list them. A
+        collection whose group metadata cannot be decoded is present but
+        damaged, and `remove()` deletes it.
+
+        No other resource references a collection, so removal needs no
+        reference check.
+
+        This operation raises `ValueError` if a local store is read-only.
+
+        This operation raises `OSError` if restoring a local collection after a
+        failure also fails. The error identifies retained recovery files.
+
+        Args:
+            collection_name: Collection name to remove.
+
+        Raises:
+            KeyError: If neither the collection nor orphan objects under its
+                name exist.
+        """
+        if collection_name not in self:
+            try:
+                _validate_resource_name(collection_name, kind="Collection")
+            except ValueError:
+                raise KeyError(collection_name) from None
+            if not delete_orphan(
+                self._store._collections_group, collection_name
+            ):
+                raise KeyError(collection_name)
+            return
+        if not isinstance(self._store._group.store, LocalStore):
+            self._store._invalidate_metadata_integrity()
+            delete_node(self._store._collections_group, collection_name)
+            return
+        # The transaction moves the collection away before its body runs. If
+        # the body fails, it moves the collection back and restores the hash.
+        with replacement_transaction(
+            self._store._collections_group,
+            collection_name,
+            overwrite=True,
+            parents=(self._store._refresh_root(),),
+        ):
+            self._store._invalidate_metadata_integrity()
 
 
 class SigMFZarrStore:
@@ -1844,7 +1907,7 @@ class SigMFZarrStore:
         Returns:
             Recording names.
         """
-        return tuple(sorted(self._recordings_group.group_keys()))
+        return child_group_names(self._recordings_group)
 
     def list_collections(self) -> tuple[str, ...]:
         """Return collection identifiers in sorted order.
@@ -1852,7 +1915,7 @@ class SigMFZarrStore:
         Returns:
             Collection names.
         """
-        return tuple(sorted(self._collections_group.group_keys()))
+        return child_group_names(self._collections_group)
 
     def metadata(self) -> dict[str, Any]:
         """Return all root attributes as a plain dictionary.

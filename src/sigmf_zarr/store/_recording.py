@@ -80,6 +80,7 @@ from sigmf_zarr.splits import (
     _validate_assignments,
 )
 from sigmf_zarr.store._common import (
+    DAMAGED_METADATA_ERRORS,
     DEFAULT_SAMPLE_CHUNK_BYTES,
     INDEX_INVALID_REASON_FIELD,
     INDEX_VALID_FIELD,
@@ -91,6 +92,7 @@ from sigmf_zarr.store._common import (
     _require_array,
     _validate_array_name,
     _validate_resource_name,
+    child_exists,
     clear_index_markers,
     index_marker_error,
     mark_index_invalid,
@@ -576,10 +578,17 @@ class SigMFRecording:
             ValueError: If the recording exists and `overwrite` is false, or
                 creation lacks a valid `sample_shape`.
         """
-        exists = self.name in self._store._recordings_group
+        exists = child_exists(self._store._recordings_group, self.name)
         if not create:
             if not exists:
                 raise KeyError(self.name)
+            try:
+                _ = self._raw_group
+            except DAMAGED_METADATA_ERRORS as exc:
+                raise ValueError(
+                    f"Recording {self.name!r} has damaged group metadata: "
+                    f"{exc}"
+                ) from exc
             return
         if exists and not overwrite:
             raise ValueError(

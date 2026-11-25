@@ -21,6 +21,7 @@ from zarr.core.sync import sync
 from zarr.storage import LocalStore
 
 from sigmf_zarr._consolidated import open_group
+from sigmf_zarr.store._common import child_exists
 
 if TYPE_CHECKING:
     from sigmf_zarr.store._container import SigMFZarrStore
@@ -165,7 +166,7 @@ def recording_import_transaction(
 
     with _existing_group_import_transaction(
         store,
-        store._recordings_group[recording_name].path,
+        (store._recordings_group.store_path / recording_name).path,
         backup_name="recording",
     ):
         yield
@@ -202,7 +203,7 @@ def collection_import_transaction(
         return
     with _existing_group_import_transaction(
         store,
-        store._collections_group[collection_name].path,
+        (store._collections_group.store_path / collection_name).path,
         backup_name="collection",
     ):
         yield
@@ -532,7 +533,7 @@ def replacement_transaction(
     Yields:
         Control with the old node absent and its backup retained.
     """
-    exists = name in group
+    exists = child_exists(group, name)
     if exists and not overwrite:
         # The creating operation reports the existing node.
         yield
