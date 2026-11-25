@@ -209,3 +209,78 @@ def test_append_checks_proposed_unbatched_sample_length(
             {"core:sample_start": 8, "core:sample_count": 4}
         ]
         assert validate_store(store).valid
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_mutation_exit_checks_projected_schema(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Mutation exit reports an invalid projection and retains raw writes.
+
+    Args:
+        tmp_path: Temporary directory.
+        zarr_format: Physical Zarr format.
+    """
+    with SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    ) as store:
+        recording = store.recordings.create(
+            "rec", batched=True, sample_shape=(8,), sample_axes=("time",)
+        )
+        recording.append_samples(np.zeros((2, 8)), item_metadata=[None, None])
+        store.update_integrity()
+        invalid = '{"global":{"core:datatype":"not-a-dtype"}}'
+        with (
+            pytest.raises(ValueError, match=r"item 1: .*SigMF schema"),
+            recording.mutate_item_metadata() as array,
+        ):
+            array[1] = invalid
+        assert recording.item_metadata_array[1] == invalid
+        assert recording.metadata_sha512 is None
+        assert not validate_store(store).valid
+
+        with recording.mutate_item_metadata() as array:
+            array[1] = '{"global":{"core:datatype":"rf32_le"}}'
+        assert validate_store(store).valid
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("shared_count", [8, 9])
+def test_clear_item_metadata_checks_remaining_shared_spans(
+    tmp_path: Path, zarr_format: ZarrFormat, shared_count: int
+) -> None:
+    """Removing local overrides can expose a shared count that does not fit.
+
+    Args:
+        tmp_path: Temporary directory.
+        zarr_format: Physical Zarr format.
+        shared_count: Shared capture count that removal would expose.
+    """
+    with SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    ) as store:
+        recording = store.recordings.create(
+            "rec",
+            batched=True,
+            sample_shape=(8,),
+            sample_axes=("time",),
+            captures=[
+                {"core:sample_start": 0, "core:sample_count": shared_count}
+            ],
+        )
+        item: JSONObject = {
+            "captures": [{"core:sample_start": 0, "core:sample_count": 8}]
+        }
+        recording.append_samples(np.zeros((1, 8)), item_metadata=[item])
+        store.update_integrity()
+        assert validate_store(store).valid
+
+        if shared_count == 9:
+            with pytest.raises(ValueError, match=r"item 0: capture 0 ends"):
+                recording.clear_item_metadata()
+            assert recording.get_item_metadata(0) == item
+            assert store.verify_integrity()
+        else:
+            recording.clear_item_metadata()
+            assert not recording.has_item_metadata
+        assert validate_store(store).valid

@@ -138,6 +138,9 @@ complete.
 - Validate capture spans against the proposed time length or absolute item
   positions before an append. Include shared captures supplied by the same
   call and check existing items affected by a backdated shared capture.
+  Check the projected SigMF schema and sample spans on exit from
+  `mutate_item_metadata()`. Reject `clear_item_metadata()` if the remaining
+  shared metadata would make an item's projection invalid.
 - Reject an unbatched `append_samples()` call without `capture` and a
   `set_samples()` call that changes the time length when the last capture has
   an explicit `core:sample_count`, because the count would no longer end at

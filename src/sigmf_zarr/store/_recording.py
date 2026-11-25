@@ -1558,11 +1558,17 @@ class SigMFRecording:
                 f"the empty string, got {fill_value!r}"
             )
 
-    def _validate_item_metadata_array(self, *, entries: bool = True) -> None:
+    def _validate_item_metadata_array(
+        self,
+        *,
+        entries: bool = True,
+        on_entry: Callable[[int, JSONObject], None] | None = None,
+    ) -> None:
         """Validate optional per-item metadata storage.
 
         Args:
             entries: Whether to validate every stored JSON entry as well.
+            on_entry: Optional check for each decoded entry.
 
         Raises:
             ValueError: If the recording layout, array shape, checksum, fill
@@ -1606,7 +1612,7 @@ class SigMFRecording:
         self._validate_item_metadata_fill_value(item_metadata)
 
         if entries:
-            self._validate_item_metadata_entries()
+            self._validate_item_metadata_entries(on_entry=on_entry)
 
     def _validate_item_metadata_entries(
         self,
@@ -2568,10 +2574,11 @@ class SigMFRecording:
 
         Raises:
             ValueError: If the mutation changes the array shape, or the
-                resulting entries are malformed. After a shape change, the
+                resulting entries or their projected SigMF metadata are
+                invalid. Written values remain even when validation fails, and
+                metadata hashes remain absent. After a shape change, the
                 original shape is restored. Entries outside a shrunken extent
-                are lost and become empty metadata objects, and the metadata
-                hashes remain absent.
+                are lost and become empty metadata objects.
         """
         array = self._item_metadata_array
         original_shape = tuple(int(size) for size in array.shape)
@@ -2598,7 +2605,15 @@ class SigMFRecording:
                 "mutate_item_metadata() cannot resize the item metadata "
                 "array. Use set_item_metadata() or append_samples()"
             )
-        self._validate_item_metadata_array()
+        shared = cast(JSONObject, self.metadata())
+        sample_count = self.sample_count
+
+        def check(item: int, entry: JSONObject) -> None:
+            _check_projected_item_metadata(
+                shared, item, entry, sample_count=sample_count
+            )
+
+        self._validate_item_metadata_array(on_entry=check)
 
     @property
     def global_metadata(self) -> JSONObject:
@@ -3178,9 +3193,21 @@ class SigMFRecording:
         self._item_metadata_array[normalized_selection] = encoded
 
     def clear_item_metadata(self) -> None:
-        """Remove optional per-item metadata from this recording."""
+        """Remove optional per-item metadata from this recording.
+
+        This operation raises `ValueError` if the remaining shared metadata
+        projects to invalid SigMF metadata for any item.
+        """
+        present = self.has_item_metadata
+        if present:
+            _check_shared_item_metadata(
+                self.metadata(),
+                start=0,
+                stop=len(self),
+                sample_count=self.sample_count,
+            )
         self._invalidate_integrity(metadata=True)
-        if self.has_item_metadata:
+        if present:
             del self._raw_group["item_metadata"]
 
     def _item_position(self, item_index: object) -> int:

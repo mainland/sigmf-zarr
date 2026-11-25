@@ -837,14 +837,19 @@ recording.set_item_metadata_slice(
 )
 ```
 
+`clear_item_metadata()` checks the projected shared metadata for all items
+before removing the local bundles. It raises `ValueError` and keeps the
+bundles if removing them would make an item's projected metadata invalid.
+
 The low-level `mutate_item_metadata()` context remains available for bulk
-encoded-array changes. On exit it reads and validates complete Zarr chunks,
-not individual scalar entries. Like `mutate_samples()`, it cannot resize the
-array. If the body changes the shape, the context restores the original shape,
-even when the body raises. It then raises `ValueError`, unless the body raised
-its own exception. Entries outside a shrunken extent are lost and become empty
-metadata objects. Values written inside the context remain, and the metadata
-hashes remain absent. `SigMFCollection.mutate()` restores the original
+encoded-array changes. On exit it reads one Zarr chunk at a time and checks
+each bundle and its projected SigMF schema and sample spans. Like
+`mutate_samples()`, it cannot resize the array. If the body changes the
+shape, the context restores the original shape, even when the body raises.
+It then raises `ValueError`, unless the body raised its own exception.
+Entries outside a shrunken extent are lost and become empty metadata objects.
+Written values remain if validation fails, and the metadata hashes remain
+absent. `SigMFCollection.mutate()` restores the original
 collection attributes if the body raises or the result is invalid. All
 `item_metadata` chunks use CRC32C so normal reads detect physical corruption
 before JSON is accepted.
