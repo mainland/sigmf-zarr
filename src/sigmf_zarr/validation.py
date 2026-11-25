@@ -47,7 +47,6 @@ from sigmf_zarr.integrity import (
 )
 from sigmf_zarr.json import JSONObject, JSONValue, json_value
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
-from sigmf_zarr.signals import project_item_metadata, sort_signal_metadata
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._collection import _reject_derived_streams
@@ -833,41 +832,9 @@ def _item_span_check(
     shared = recording.metadata()
 
     def check(item: int, entry: JSONObject) -> None:
-        _check_item_span(recording, shared, item, entry)
+        recording._check_projected_item_metadata(shared, item, entry)
 
     return check
-
-
-def _check_item_span(
-    recording: SigMFRecording,
-    shared: JSONObject,
-    item: int,
-    entry: JSONObject,
-) -> None:
-    """Check one batch item's projected metadata against the time length.
-
-    Args:
-        recording: Opened batched recording.
-        shared: Shared recording metadata.
-        item: Item position.
-        entry: Decoded per-item metadata bundle.
-
-    Raises:
-        ValueError: If export of the item would reject its sample spans.
-    """
-    try:
-        resolved = SigMFRecording._resolve_item_entry(shared, entry)
-        metadata = sort_signal_metadata(
-            project_item_metadata(resolved, shared, entry, item)
-        )
-        _validate_sample_metadata(
-            cast(JSONObject, metadata["global"]),
-            cast(list[JSONObject], metadata["captures"]),
-            cast(list[JSONObject], metadata["annotations"]),
-            sample_count=recording.sample_count,
-        )
-    except ValueError as exc:
-        raise ValueError(f"item {item}: {exc}") from exc
 
 
 def _sample_span_issue(
@@ -908,7 +875,7 @@ def _sample_span_issue(
             }
             for item in sorted(starts):
                 if item < len(recording):
-                    _check_item_span(recording, shared, item, {})
+                    recording._check_projected_item_metadata(shared, item, {})
     except ValueError as exc:
         return ValidationIssue(path, _issue_message(exc))
     return None

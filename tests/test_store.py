@@ -936,8 +936,15 @@ def test_recording_stores_and_resolves_item_metadata(tmp_path: Path) -> None:
             None,
             {
                 "global": {"core:frequency": 915_000_000.0},
-                "captures": [{"core:datetime": "2026-08-19T00:00:00Z"}],
-                "annotations": [{"core:label": "example"}],
+                "captures": [
+                    {
+                        "core:sample_start": 0,
+                        "core:datetime": "2026-08-19T00:00:00Z",
+                    }
+                ],
+                "annotations": [
+                    {"core:sample_start": 0, "core:label": "example"}
+                ],
             },
         ]
     )
@@ -947,8 +954,13 @@ def test_recording_stores_and_resolves_item_metadata(tmp_path: Path) -> None:
     assert recording.get_item_metadata(0) == {}
     assert recording.get_item_metadata(-1) == {
         "global": {"core:frequency": 915_000_000.0},
-        "captures": [{"core:datetime": "2026-08-19T00:00:00Z"}],
-        "annotations": [{"core:label": "example"}],
+        "captures": [
+            {
+                "core:sample_start": 0,
+                "core:datetime": "2026-08-19T00:00:00Z",
+            }
+        ],
+        "annotations": [{"core:sample_start": 0, "core:label": "example"}],
     }
     resolved = recording.resolved_item_metadata(1)
     resolved_global = json_object(resolved["global"], name="global")
@@ -956,9 +968,14 @@ def test_recording_stores_and_resolves_item_metadata(tmp_path: Path) -> None:
     assert resolved_global["core:frequency"] == 915_000_000.0
     assert resolved["captures"] == [
         {"core:sample_start": 0},
-        {"core:datetime": "2026-08-19T00:00:00Z"},
+        {
+            "core:sample_start": 0,
+            "core:datetime": "2026-08-19T00:00:00Z",
+        },
     ]
-    assert resolved["annotations"] == [{"core:label": "example"}]
+    assert resolved["annotations"] == [
+        {"core:sample_start": 0, "core:label": "example"}
+    ]
 
     reopened = SigMFZarrStore.open(store_path).recordings.open("rec")
     assert reopened.get_item_metadata(1) == recording.get_item_metadata(1)

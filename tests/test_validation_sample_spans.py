@@ -277,6 +277,88 @@ def test_batched_item_span_issues(
     assert message in issues[0]
 
 
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_item_schema_checked_by_setter_and_validation(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """Reject invalid projected fields and report externally stored ones.
+
+    Args:
+        tmp_path: Temporary directory.
+        zarr_format: Physical Zarr format.
+    """
+    path = _make_store(tmp_path, batched=True, zarr_format=zarr_format)
+    with SigMFZarrStore.open(path, mode="r+") as store:
+        recording = store.recordings["rec"]
+        recording.set_item_metadata_entry(0, {})
+        with pytest.raises(ValueError, match="not-a-dtype"):
+            recording.set_item_metadata_entry(
+                1, {"global": {"core:datatype": "not-a-dtype"}}
+            )
+        with pytest.raises(ValueError, match="core:sample_start"):
+            recording.set_item_metadata_entry(1, {"captures": [{}]})
+        assert recording.get_item_metadata(1) == {}
+    group = zarr.open_group(path, path="recordings/rec", mode="r+")
+    cast(Any, group["item_metadata"])[1] = json.dumps(
+        {"global": {"core:datatype": "not-a-dtype"}}
+    )
+    issues = _messages(path)
+    assert len(issues) == 1
+    assert "not-a-dtype" in issues[0]
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_offset_changes_check_projected_item_spans(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """A global or per-item offset change cannot strand an annotation.
+
+    Args:
+        tmp_path: Temporary directory.
+        zarr_format: Physical Zarr format.
+    """
+    path = _make_store(tmp_path, batched=True, zarr_format=zarr_format)
+    with SigMFZarrStore.open(path, mode="r+") as store:
+        recording = store.recordings["rec"]
+        recording.set_item_metadata_entry(
+            0, {"annotations": [{"core:sample_start": 2}]}
+        )
+        with pytest.raises(ValueError, match="annotation 0 starts"):
+            recording.set_global_field("core:offset", 4)
+        assert recording.global_metadata.get("core:offset") is None
+
+        recording.set_item_metadata_entry(0, {})
+    group = zarr.open_group(path, path="recordings/rec", mode="r+")
+    group.attrs["annotations"] = [{"core:sample_start": 2}]
+    with SigMFZarrStore.open(path, mode="r+") as store:
+        recording = store.recordings["rec"]
+        with pytest.raises(ValueError, match="annotation 0 starts"):
+            recording.set_item_metadata_entry(
+                0, {"global": {"core:offset": 4}}
+            )
+        assert recording.get_item_metadata(0) == {}
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_shared_offset_checks_annotations_without_item_metadata(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """A batched shared offset change checks shared time annotations.
+
+    Args:
+        tmp_path: Temporary directory.
+        zarr_format: Physical Zarr format.
+    """
+    path = _make_store(tmp_path, batched=True, zarr_format=zarr_format)
+    group = zarr.open_group(path, path="recordings/rec", mode="r+")
+    group.attrs["annotations"] = [{"core:sample_start": 2}]
+    with SigMFZarrStore.open(path, mode="r+") as store:
+        recording = store.recordings["rec"]
+        with pytest.raises(ValueError, match="annotation 0 starts"):
+            recording.set_global_field("core:offset", 4)
+        assert recording.global_metadata.get("core:offset") is None
+
+
 def test_accepted_recordings_export_without_force(tmp_path: Path) -> None:
     """Export every recording that validation accepts.
 

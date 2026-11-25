@@ -159,6 +159,9 @@ complete.
   `extensions/` or `indexes/` group, an array under `recordings/` or
   `collections/`, a non-object `integrity` attribute, a non-string index
   `unit`, and symbolic links below the root of a local store.
+- Check projected per-item metadata against the SigMF schema during managed
+  writes and store validation. Require an explicit start for every per-item
+  capture. Check shared and per-item annotations when `core:offset` changes.
 - Report a non-integer `core:offset`, `core:sample_start`, or
   `core:sample_count`, a capture or annotation outside the samples, and a
   last capture whose `core:sample_count` does not end at the last sample.

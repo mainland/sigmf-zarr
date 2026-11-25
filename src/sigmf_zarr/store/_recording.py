@@ -51,7 +51,6 @@ from sigmf_zarr._dtype import (
 from sigmf_zarr._sample_spans import (
     _validate_batched_shared_spans,
     _validate_sample_metadata,
-    _validate_sample_span,
 )
 from sigmf_zarr.export_plan import validate_sigmf_schema
 from sigmf_zarr.indexes import (
@@ -77,6 +76,7 @@ from sigmf_zarr.json import (
     json_value,
 )
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
+from sigmf_zarr.signals import project_item_metadata, sort_signal_metadata
 from sigmf_zarr.splits import (
     SplitIndex,
     SplitMethod,
@@ -2561,6 +2561,28 @@ class SigMFRecording:
         try:
             if self.batched:
                 _validate_batched_shared_spans(metadata, self.captures)
+                if self.has_item_metadata:
+                    shared = self.metadata()
+                    shared["global"] = metadata
+
+                    def check(item: int, entry: JSONObject) -> None:
+                        self._check_projected_item_metadata(
+                            cast(JSONObject, shared), item, entry
+                        )
+
+                    self._validate_item_metadata_entries(on_entry=check)
+                elif len(self) > 0:
+                    shared = cast(JSONObject, self.metadata())
+                    shared["global"] = metadata
+                    starts = {0} | {
+                        cast(int, capture["core:sample_start"])
+                        for capture in self.captures
+                    }
+                    for item in sorted(starts):
+                        if item < len(self):
+                            self._check_projected_item_metadata(
+                                shared, item, {}
+                            )
             else:
                 _validate_sample_metadata(
                     metadata,
@@ -2709,14 +2731,13 @@ class SigMFRecording:
                 name=f"{name} captures",
             )
             for index, capture in enumerate(captures):
-                if "core:sample_start" in capture:
-                    cls._validate_capture_start(
-                        capture, name=f"{name} captures[{index}]"
-                    )
-                    _check_sample_index(
-                        capture["core:sample_start"],
-                        name=f"{name} captures[{index}] core:sample_start",
-                    )
+                cls._validate_capture_start(
+                    capture, name=f"{name} captures[{index}]"
+                )
+                _check_sample_index(
+                    capture["core:sample_start"],
+                    name=f"{name} captures[{index}] core:sample_start",
+                )
             normalized["captures"] = cast(JSONValue, captures)
         if "annotations" in entry:
             normalized["annotations"] = cast(
@@ -2728,47 +2749,42 @@ class SigMFRecording:
             )
         return normalized
 
-    def _item_spans(self) -> tuple[int, JSONValue]:
-        """Return the time length and shared offset that bound item spans.
-
-        Returns:
-            Time length and shared `core:offset`.
-        """
-        return self.sample_count, self.global_metadata.get("core:offset", 0)
-
-    @staticmethod
-    def _check_item_spans(
-        entry: JSONObject,
-        *,
-        spans: tuple[int, JSONValue],
-        name: str,
+    def _check_projected_item_metadata(
+        self, shared: JSONObject, item: int, entry: JSONObject
     ) -> None:
-        """Check per-item captures and annotations against the time length.
-
-        This operation raises `ValueError` if an item capture or annotation
-        lies outside the item's samples or has a non-integer index or count.
+        """Check one item's resolved SigMF metadata before a write or export.
 
         Args:
-            entry: Normalized per-item metadata bundle.
-            spans: Time length and shared `core:offset` from `_item_spans()`.
-            name: Human-readable bundle name for errors.
+            shared: Shared recording metadata, including proposed changes.
+            item: Item position.
+            entry: Per-item metadata bundle.
+
+        Raises:
+            ValueError: If the projected metadata violates SigMF schema or
+                sample-span requirements.
         """
-        sample_count, shared_offset = spans
-        item_global = cast(JSONObject, entry.get("global", {}))
-        offset = item_global.get("core:offset", shared_offset)
-        if type(offset) is not int:
-            # Validation reports a malformed shared offset.
-            return
-        for kind in ("captures", "annotations"):
-            for index, span in enumerate(
-                cast(list[JSONObject], entry.get(kind, []))
-            ):
-                _validate_sample_span(
-                    span,
-                    sample_count=sample_count,
-                    label=f"{name} {kind[:-1]} {index}",
-                    sample_offset=offset,
-                )
+        try:
+            resolved = type(self)._resolve_item_entry(shared, entry)
+            metadata = sort_signal_metadata(
+                project_item_metadata(resolved, shared, entry, item)
+            )
+            global_info = cast(JSONObject, metadata["global"])
+            captures = cast(list[JSONObject], metadata["captures"])
+            annotations = cast(list[JSONObject], metadata["annotations"])
+            _check_sigmf_schema(
+                global_info,
+                cast(list[JSONValue], captures),
+                name=f"item {item} metadata",
+                annotations=cast(list[JSONValue], annotations),
+            )
+            _validate_sample_metadata(
+                global_info,
+                captures,
+                annotations,
+                sample_count=self.sample_count,
+            )
+        except ValueError as exc:
+            raise ValueError(f"item {item}: {exc}") from exc
 
     def _encode_item_metadata(
         self,
@@ -2810,8 +2826,8 @@ class SigMFRecording:
         """
         name = f"item_metadata[{item_index}]"
         entry = type(self)._normalize_item_metadata_entry(value, name=name)
-        type(self)._check_item_spans(
-            entry, spans=self._item_spans(), name=name
+        self._check_projected_item_metadata(
+            cast(JSONObject, self.metadata()), item_index, entry
         )
         # Canonical JSON prevents insignificant formatting differences from
         # changing logical metadata hashes.

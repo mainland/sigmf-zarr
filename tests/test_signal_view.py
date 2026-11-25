@@ -1,9 +1,11 @@
 """One signal has explicit coordinates and independent acquisition anchors."""
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
+import zarr
 
 from sigmf_zarr.signals import sample_rate
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
@@ -132,18 +134,25 @@ def test_signal_names_per_item_capture_without_start(
         recording = store.recordings.create(
             "rec", batched=True, sample_shape=(4,)
         )
-        recording.append_samples(
-            np.zeros((2, 4), dtype=np.float32),
-            item_metadata=[
-                None,
+        recording.append_samples(np.zeros((2, 4), dtype=np.float32))
+        with pytest.raises(ValueError, match="core:sample_start"):
+            recording.set_item_metadata_entry(
+                1,
                 {"captures": [{"core:datetime": "2026-08-19T00:00:00Z"}]},
-            ],
+            )
+        recording.set_item_metadata_entry(1, {})
+        item_metadata = zarr.open_array(
+            tmp_path / "store.zarr",
+            path="recordings/rec/item_metadata",
+            mode="r+",
+        )
+        item_metadata[1] = json.dumps(
+            {"captures": [{"core:datetime": "2026-08-19T00:00:00Z"}]}
         )
         recording.signal(0)
         with pytest.raises(
             ValueError,
-            match=r"Item 1 capture 0 has no nonnegative integer "
-            r"core:sample_start\. Signal resolution requires an explicit "
-            "start",
+            match=r"stored item_metadata\[1\] captures\[0\] must have a "
+            r"nonnegative integer core:sample_start",
         ):
             recording.signal(1)

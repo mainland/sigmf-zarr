@@ -959,16 +959,16 @@ affect. `set_global_field()` rejects the `sigmf-zarr` storage fields, which the
 recording maintains from its sample array. It also rejects a value that
 violates the SigMF schema that `validate_store()` applies, such as a string
 `core:sample_rate`. It also rejects a `core:sha512` that is not exactly 128
-hexadecimal digits, and a `core:offset` that leaves a stored capture or
+hexadecimal digits, and a `core:offset` that leaves a projected capture or
 annotation outside the samples. Updates to `core:extensions` retain one
 canonical SigMF-Zarr declaration and preserve other namespace declarations.
 
 Creation applies the SigMF schema and the sample-span checks of
 `validate_store()` to the initial captures, annotations, and global metadata,
 using the initial time length. It reads no samples. Writes of per-item metadata
-reject an item capture or annotation that lies outside the item's samples. The
-setters check only what they write, so `update_sha512()` and `clear_sha512()`
-still work on a recording whose captures are already invalid.
+check the projected SigMF schema and sample spans. Every per-item capture must
+declare `core:sample_start`. The setters check the proposed metadata before
+writing, so a failed write leaves the previous metadata intact.
 
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path
