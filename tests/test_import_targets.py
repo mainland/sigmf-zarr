@@ -427,6 +427,39 @@ def test_failed_import_keeps_a_replaced_new_directory(
     assert (target / "results.csv").read_text() == "other process output"
 
 
+def test_import_cleanup_keeps_a_directory_created_during_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A competing target created during cleanup must survive.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    target = tmp_path / "out.zarr"
+    target.mkdir()
+    identity = target.lstat()
+    remove = shutil.rmtree
+
+    def replace_during_removal(path: Path) -> None:
+        """Replace the public target before removing the candidate.
+
+        Args:
+            path: Directory selected for cleanup.
+        """
+        if target.exists():
+            target.rename(tmp_path / "original")
+        target.mkdir()
+        (target / "results.csv").write_text("other process output")
+        remove(path)
+
+    monkeypatch.setattr(shutil, "rmtree", replace_during_removal)
+    failure = RuntimeError("import failed")
+    import_target_module._remove_created_directory(target, identity, failure)
+    assert (target / "results.csv").read_text() == "other process output"
+    assert not getattr(failure, "__notes__", [])
+
+
 def test_failed_import_removes_the_directory_it_created(
     tmp_path: Path,
 ) -> None:

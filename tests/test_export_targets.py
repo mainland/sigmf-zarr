@@ -229,7 +229,7 @@ def test_export_never_replaces_target_created_during_export(
     hard_links: bool,
     planted: str,
 ) -> None:
-    """Publication refuses a file created after the existence check.
+    """Publication keeps a file created after the existence check.
 
     Args:
         store: Source store.
@@ -271,13 +271,104 @@ def test_export_never_replaces_target_created_during_export(
     monkeypatch.setattr(
         sigmf_module, "_write_sigmf_data_file", write_and_plant
     )
-    with pytest.raises(ValueError, match="already exist"):
-        export_sigmf(store, "a", tmp_path / "out")
+    if hard_links:
+        with pytest.raises(ValueError, match="already exist"):
+            export_sigmf(store, "a", tmp_path / "out")
+    else:
+        with pytest.raises(OSError, match="hard-link support"):
+            export_sigmf(store, "a", tmp_path / "out")
     assert (tmp_path / planted).read_text() == "other writer"
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         planted,
         "store.zarr",
     ]
+
+
+def test_export_without_overwrite_requires_hard_links(
+    store: SigMFZarrStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unsupported hard link leaves no incomplete export target.
+
+    Args:
+        store: Source store.
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+
+    def no_link(*args: Any, **kwargs: Any) -> None:
+        """Report an unsupported hard link.
+
+        Args:
+            *args: Ignored positional arguments.
+            **kwargs: Ignored keyword arguments.
+
+        Raises:
+            OSError: Always.
+        """
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_link)
+    with pytest.raises(OSError, match="hard-link support"):
+        export_sigmf(store, "a", tmp_path / "out")
+    assert not (tmp_path / "out.sigmf-data").exists()
+    assert not (tmp_path / "out.sigmf-meta").exists()
+
+
+def test_pair_cleanup_keeps_a_data_file_replaced_during_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pair rollback must preserve a competing data file.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    tmp_data = tmp_path / "tmp-data"
+    tmp_meta = tmp_path / "tmp-meta"
+    data_path = tmp_path / "out.sigmf-data"
+    meta_path = tmp_path / "out.sigmf-meta"
+    tmp_data.write_bytes(b"export data")
+    tmp_meta.write_bytes(b"export meta")
+    meta_path.write_bytes(b"existing meta")
+    original_lstat = Path.lstat
+    replaced = False
+
+    def replace_after_stat(path: Path) -> os.stat_result:
+        """Swap the data path after reporting the publisher's inode.
+
+        Args:
+            path: Path being inspected.
+
+        Returns:
+            The path's original status.
+        """
+        nonlocal replaced
+        status = original_lstat(path)
+        if path == data_path and not replaced:
+            data_path.unlink()
+            data_path.write_bytes(b"other process data")
+            replaced = True
+        return status
+
+    monkeypatch.setattr(Path, "lstat", replace_after_stat)
+    with pytest.raises(FileExistsError) as error:
+        sigmf_module._publish_new_sigmf_pair(
+            tmp_meta=tmp_meta,
+            tmp_data=tmp_data,
+            meta_path=meta_path,
+            data_path=data_path,
+        )
+    assert replaced
+    assert meta_path.read_bytes() == b"existing meta"
+    assert any(
+        "Retained a replacement" in note for note in error.value.__notes__
+    )
+    assert any(
+        path.read_bytes() == b"other process data"
+        for path in tmp_path.rglob("target")
+    )
 
 
 def test_archive_export_never_replaces_target_created_during_export(

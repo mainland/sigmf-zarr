@@ -221,6 +221,11 @@ instead of ignoring it.
 Without `--overwrite`, export refuses a target path that holds any entry,
 including a symbolic link to a missing file. Export publishes its files without
 replacing an entry that another process creates while export runs.
+Atomic no-overwrite publication requires hard links on the target filesystem.
+If hard links are unavailable, export raises `OSError` without creating an
+output file. If a competing process replaces the data file during cleanup
+after a metadata publication failure, export retains the competing file at a
+private recovery path named in the error.
 `--overwrite` replaces existing target files. A target path that holds a
 directory or another non-file object is an error, and export writes nothing.
 A symbolic link at a target path is replaced, and the file that it references
@@ -1271,9 +1276,11 @@ partially created new recording. A failed import of a new recording may leave
 the root integrity hash absent, requiring recalculation. If nothing existed at
 a local target path before a failed import, the importer also removes the
 directory that it created there. It records the device and inode numbers of
-that directory when it creates it, and removes the directory only while the
-path still names the same directory. Import never removes a store or directory
-that existed before the import or that another process created.
+that directory when it creates it. On failure, cleanup moves the target to a
+private directory beside it, then removes it only if the identity matches.
+If another process replaced the target, cleanup retains that directory and
+adds its recovery path to the import error. Import never removes a store or
+directory that existed before the import or that another process created.
 
 Archive import rejects an existing collection with the same name as the archive
 collection unless `overwrite_collection=True` is given. Archive import retains

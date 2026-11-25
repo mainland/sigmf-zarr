@@ -13,6 +13,7 @@ from pathlib import Path
 
 from zarr.storage import StoreLike
 
+from sigmf_zarr._path_ownership import remove_if_same
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._common import store_location
@@ -33,10 +34,12 @@ def remove_new_store_on_failure[**P, R](
 
     The wrapped importer must open its target store with `open_import_store`.
     That function records the device and inode numbers of a directory that it
-    creates. If the import raises, the wrapper removes the directory only while
-    the target path still names that same directory. An existing store or
-    directory is never removed, because recording rollback inside the importer
-    restores it. A store named by a URL is never removed.
+    creates. If the import raises, the wrapper moves the target to a private
+    name and removes it only when its identity matches. A directory created by
+    another process is retained at the private name, which the exception
+    reports. An existing store or directory is never removed, because the
+    importer restores it through recording rollback. A store named by a URL is
+    never removed.
 
     Args:
         importer: Import function that opens its target store with
@@ -65,31 +68,14 @@ def remove_new_store_on_failure[**P, R](
 def _remove_created_directory(
     path: Path, identity: os.stat_result, exc: BaseException
 ) -> None:
-    """Remove a directory while it is the one that the import created.
+    """Remove only the directory identity created by this import.
 
     Args:
         path: Directory that `open_import_store` created.
         identity: `lstat` result recorded when the directory was created.
         exc: Import failure, which receives a note if removal fails.
     """
-    try:
-        current = path.lstat()
-    except FileNotFoundError:
-        return
-    except OSError as cleanup_exc:
-        exc.add_note(
-            f"Could not inspect the new store {str(path)!r}: {cleanup_exc}"
-        )
-        return
-    # Another process may have replaced the directory since its creation.
-    if not os.path.samestat(current, identity):
-        return
-    try:
-        shutil.rmtree(path)
-    except OSError as cleanup_exc:
-        exc.add_note(
-            f"Could not remove the new store {str(path)!r}: {cleanup_exc}"
-        )
+    remove_if_same(path, identity, exc, remove=shutil.rmtree, kind="new store")
 
 
 def open_import_store[T](
