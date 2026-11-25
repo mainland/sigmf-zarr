@@ -53,6 +53,7 @@ from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._collection import _reject_derived_streams
 from sigmf_zarr.store._common import (
     ZARR_METADATA_KEYS,
+    child_group_names,
     has_invalid_name_character,
     store_location,
 )
@@ -294,40 +295,6 @@ async def _collect_keys(keys: AsyncIterator[str]) -> list[str]:
         Listed keys.
     """
     return [key async for key in keys]
-
-
-def _child_group_names(group: Group) -> tuple[str, ...]:
-    """List child groups, including children whose metadata is unreadable.
-
-    Zarr parses every child's metadata document to list child groups, so one
-    damaged document makes the whole listing fail. In that case, children are
-    inspected one at a time. A child whose metadata cannot be read is listed,
-    so that opening it reports the failure at its own path.
-
-    Args:
-        group: Recordings or collections group.
-
-    Returns:
-        Child names in sorted order.
-    """
-    try:
-        return tuple(sorted(group.group_keys()))
-    except _READ_ERRORS:
-        pass
-    keys = sync(_collect_keys(group.store.list_dir(group.path)))
-    names = []
-    for key in sorted(set(keys) - ZARR_METADATA_KEYS):
-        try:
-            child = group[key]
-        except KeyError:
-            # The key names a stray object rather than a Zarr node.
-            continue
-        except _READ_ERRORS:
-            names.append(key)
-            continue
-        if isinstance(child, Group):
-            names.append(key)
-    return tuple(names)
 
 
 def _child_array_names(group: Group) -> tuple[str, ...]:
@@ -1695,7 +1662,9 @@ def validate_store(
             "recordings",
             issues,
             _EMPTY_NAMES,
-            lambda: _child_group_names(store._recordings_group),
+            lambda: child_group_names(
+                store._recordings_group, read_errors=_READ_ERRORS
+            ),
         )
         if name not in ZARR_METADATA_KEYS
     )
@@ -1705,7 +1674,9 @@ def validate_store(
             "collections",
             issues,
             _EMPTY_NAMES,
-            lambda: _child_group_names(store._collections_group),
+            lambda: child_group_names(
+                store._collections_group, read_errors=_READ_ERRORS
+            ),
         )
         if name not in ZARR_METADATA_KEYS
     )

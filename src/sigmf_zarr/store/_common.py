@@ -385,7 +385,11 @@ def child_exists(group: Group, name: str) -> bool:
         return True
 
 
-def child_group_names(group: Group) -> tuple[str, ...]:
+def child_group_names(
+    group: Group,
+    *,
+    read_errors: tuple[type[Exception], ...] = DAMAGED_METADATA_ERRORS,
+) -> tuple[str, ...]:
     """List child groups, including children with damaged metadata.
 
     Zarr decodes every child's metadata document to list child groups, so one
@@ -395,13 +399,14 @@ def child_group_names(group: Group) -> tuple[str, ...]:
 
     Args:
         group: Parent group, such as the recordings or collections group.
+        read_errors: Errors that warrant inspecting children separately.
 
     Returns:
         Child group names in sorted order.
     """
     try:
         return tuple(sorted(group.group_keys()))
-    except DAMAGED_METADATA_ERRORS:
+    except read_errors:
         pass
 
     async def collect() -> list[str]:
@@ -414,7 +419,7 @@ def child_group_names(group: Group) -> tuple[str, ...]:
         except KeyError:
             # The key names a stray object rather than a Zarr node.
             continue
-        except DAMAGED_METADATA_ERRORS:
+        except read_errors:
             names.append(key)
             continue
         if isinstance(child, Group):
