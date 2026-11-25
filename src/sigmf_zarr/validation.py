@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -1041,8 +1043,44 @@ def _integrity_issue(
     return None
 
 
+def _verify_item_sha512(
+    recording: SigMFRecording,
+    item: int,
+    metadata: JSONObject,
+    declared: str,
+) -> None:
+    """Verify a selected item's declared digest with export's byte encoder.
+
+    Args:
+        recording: Batched recording that owns the item.
+        item: Absolute item position.
+        metadata: Projected SigMF metadata for the item.
+        declared: Declared `core:sha512` digest.
+
+    Raises:
+        ValueError: If the digest differs from the selected item's bytes.
+    """
+    from sigmf_zarr.sigmf import _iter_sigmf_data_chunks
+
+    digest = hashlib.sha512()
+    for chunk in _iter_sigmf_data_chunks(
+        recording,
+        item_index=item,
+        global_metadata=cast(JSONObject, metadata["global"]),
+    ):
+        digest.update(chunk.tobytes())
+    if not hmac.compare_digest(declared.lower(), digest.hexdigest()):
+        raise ValueError(
+            f"item {item}: core:sha512 does not match sample data"
+        )
+
+
 def _item_metadata_issues(
-    path: str, recording: SigMFRecording, max_array_bytes: int | None
+    path: str,
+    recording: SigMFRecording,
+    max_array_bytes: int | None,
+    *,
+    verify_integrity: bool,
 ) -> tuple[list[ValidationIssue], bool]:
     """Validate the stored per-item metadata entries of one recording.
 
@@ -1055,6 +1093,7 @@ def _item_metadata_issues(
         recording: Recording opened with structural validation.
         max_array_bytes: Greatest decoded chunk size and total entry text, in
             bytes, to read, or ``None`` for no limit.
+        verify_integrity: Whether to verify declared per-item `core:sha512`.
 
     Returns:
         Issues, and whether every entry was read within the limit.
@@ -1074,18 +1113,46 @@ def _item_metadata_issues(
                 )
             ], False
     on_entry = None
+    hash_issues: list[ValidationIssue] = []
     with suppress(ValueError):
         # Malformed shared metadata is reported by the shared check.
         _validate_batched_shared_spans(
             recording.global_metadata, recording.captures
         )
-        on_entry = _item_span_check(recording)
+        shared = recording.metadata()
+        sample_issues = (
+            _oversized_arrays(
+                [(f"{path}/samples", recording.samples)], max_array_bytes
+            )
+            if verify_integrity
+            else []
+        )
+
+        def check(item: int, entry: JSONObject) -> None:
+            metadata = recording._check_projected_item_metadata(
+                shared, item, entry
+            )
+            local_global = cast(JSONObject, entry.get("global", {}))
+            declared = local_global.get(sigmf.SHA512_KEY)
+            if not verify_integrity or declared is None:
+                return
+            if sample_issues:
+                if (
+                    recording.sample_sha512 is None
+                    and recording.sha512 is None
+                    and not hash_issues
+                ):
+                    hash_issues.extend(sample_issues)
+                return
+            _verify_item_sha512(recording, item, metadata, cast(str, declared))
+
+        on_entry = check
     try:
         complete = recording._validate_item_metadata_entries(
             max_text_bytes=max_array_bytes, on_entry=on_entry
         )
     except ValueError as exc:
-        return [ValidationIssue(path, _issue_message(exc))], True
+        return [*hash_issues, ValidationIssue(path, _issue_message(exc))], True
     if not complete:
         return [
             ValidationIssue(
@@ -1094,7 +1161,7 @@ def _item_metadata_issues(
                 f"max_array_bytes={max_array_bytes} bytes of text",
             )
         ], False
-    return [], True
+    return hash_issues, True
 
 
 def _recording_integrity_issues(
@@ -1248,7 +1315,10 @@ def _recording_issues(
             recording_name, validation="structural"
         )
         entry_issues, item_metadata_read = _item_metadata_issues(
-            path, recording, max_array_bytes
+            path,
+            recording,
+            max_array_bytes,
+            verify_integrity=verify_integrity,
         )
         issues.extend(entry_issues)
         issues.extend(_attribute_issues(path, recording.group))

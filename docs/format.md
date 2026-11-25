@@ -637,6 +637,12 @@ metadata, compressed chunk bytes, or a `.sigmf` archive container. This makes
 the digest independent of whether the physical store uses Zarr format 2 or
 Zarr format 3.
 
+A batch item may declare `core:sha512` in its per-item `global` metadata. The
+digest covers that item's exported SigMF dataset bytes. With integrity
+verification enabled, `validate_store()` checks every declared item digest.
+The `max_array_bytes` limit can prevent this check, in which case validation
+reports an issue.
+
 `core:sha512` is optional because it is an O(N) recording-level check and cannot
 be updated incrementally after arbitrary writes. Managed sample replacement and
 append operations must remove it before changing samples. A writer may then

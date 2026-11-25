@@ -46,7 +46,8 @@ with an explicit scheme, such as `s3://` or `file://`. Any other store argument
 names a local directory, including one whose name contains `#` or `?`.
 
 `validate` checks store structure and verifies every declared hash, including
-`core:sha512`. It reads each sample array once for each declared sample hash.
+`core:sha512` declared by a recording or batch item. It reads the covered
+sample data once for each declared digest.
 Pass `--skip-integrity` to check structure only, or `--require-integrity` to
 also require hashes for the store and every recording and collection. The two
 options cannot be combined. For an untrusted store, pass `--max-array-bytes` to

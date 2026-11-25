@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -841,6 +842,52 @@ def test_validation_limit_skips_only_oversized_samples(
         )
     ]
     assert not validate_store(store, max_array_bytes=16).valid
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_validation_verifies_per_item_sha512(
+    tmp_path: Path, zarr_format: ZarrFormat
+) -> None:
+    """A declared item digest receives the same check as item export.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format.
+    """
+    with SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    ) as store:
+        recording = store.recordings.create(
+            "rec",
+            batched=True,
+            sample_shape=(4,),
+            sample_axes=("time",),
+            global_metadata={"core:datatype": "rf32_le"},
+        )
+        samples = np.zeros((1, 4), dtype=np.float32)
+        recording.append_samples(samples)
+        recording.set_item_metadata_entry(
+            0, {"global": {"core:sha512": "0" * 128}}
+        )
+        store.update_integrity()
+
+        report = validate_store(store)
+        assert [issue.message for issue in report.issues] == [
+            "item 0: core:sha512 does not match sample data"
+        ]
+        assert validate_store(store, verify_integrity=False).valid
+        assert not validate_store(store, max_array_bytes=1).valid
+
+        expected = hashlib.sha512(samples[0].tobytes()).hexdigest()
+        recording.set_item_metadata_entry(
+            0, {"global": {"core:sha512": expected}}
+        )
+        store.update_integrity()
+        assert validate_store(store).valid
+        with pytest.raises(ValueError, match="128 hexadecimal digits"):
+            recording.set_item_metadata_entry(
+                0, {"global": {"core:sha512": expected + "0"}}
+            )
 
 
 def test_validate_command_accepts_array_size_limit(

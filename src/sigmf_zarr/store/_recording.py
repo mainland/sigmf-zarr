@@ -2724,6 +2724,8 @@ class SigMFRecording:
                 item_global.get("core:offset", 0),
                 name=f"{name} global metadata core:offset",
             )
+            if SHA512_KEY in item_global:
+                _check_sha512_digest(item_global[SHA512_KEY])
             normalized["global"] = dict(item_global)
         if "captures" in entry:
             captures = json_object_list(
@@ -2751,13 +2753,16 @@ class SigMFRecording:
 
     def _check_projected_item_metadata(
         self, shared: JSONObject, item: int, entry: JSONObject
-    ) -> None:
+    ) -> JSONObject:
         """Check one item's resolved SigMF metadata before a write or export.
 
         Args:
             shared: Shared recording metadata, including proposed changes.
             item: Item position.
             entry: Per-item metadata bundle.
+
+        Returns:
+            Projected metadata checked against the SigMF schema and spans.
 
         Raises:
             ValueError: If the projected metadata violates SigMF schema or
@@ -2783,6 +2788,7 @@ class SigMFRecording:
                 annotations,
                 sample_count=self.sample_count,
             )
+            return metadata
         except ValueError as exc:
             raise ValueError(f"item {item}: {exc}") from exc
 
