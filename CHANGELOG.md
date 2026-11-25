@@ -94,6 +94,11 @@ complete.
   store hash update restores the recording and the store hash. Other
   backends delete directly, and a failed deletion can leave a partial
   recording that validation reports.
+- Treat a recording or collection whose group metadata cannot be decoded as
+  present but damaged. Membership tests, `names()`, and `len()` include it,
+  `open()` and iteration raise `ValueError` that names the damage, `remove()`
+  deletes a recording, and `create()` refuses it unless `overwrite=True`
+  replaces it. Previously each of these raised `JSONDecodeError`.
 - Restore the `item_metadata` shape when `mutate_item_metadata()` resizes it,
   as `mutate_samples()` does for samples.
 - Require the empty string as the `item_metadata` fill value, and reject any

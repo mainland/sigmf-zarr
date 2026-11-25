@@ -20,7 +20,11 @@ from sigmf_zarr.integrity import (
 )
 from sigmf_zarr.json import JSONObject, json_object
 from sigmf_zarr.readonly import ReadOnlyGroup
-from sigmf_zarr.store._common import _validate_resource_name
+from sigmf_zarr.store._common import (
+    DAMAGED_METADATA_ERRORS,
+    _validate_resource_name,
+    child_exists,
+)
 from sigmf_zarr.store._transaction import (
     _settled_on_failure,
     replacement_transaction,
@@ -161,10 +165,17 @@ class SigMFCollection:
                 recording identifier is invalid, repeated, or absent from the
                 store.
         """
-        exists = self.name in self._store._collections_group
+        exists = child_exists(self._store._collections_group, self.name)
         if not create:
             if not exists:
                 raise KeyError(self.name)
+            try:
+                _ = self._raw_group
+            except DAMAGED_METADATA_ERRORS as exc:
+                raise ValueError(
+                    f"Collection {self.name!r} has damaged group metadata: "
+                    f"{exc}"
+                ) from exc
             return
         if exists and not overwrite:
             raise ValueError(

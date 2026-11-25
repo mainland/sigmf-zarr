@@ -1185,6 +1185,17 @@ metadata. Such orphan objects form no resource. Opening the name raises
 `KeyError` and never writes or deletes anything. `store.recordings.remove()`
 deletes orphan objects under a recording name when the store can list them.
 
+A recording or collection whose group metadata cannot be decoded is present
+but damaged. The group metadata is `zarr.json` in Zarr format 3, and `.zgroup`
+and `.zattrs` in Zarr format 2. For such a name, `in`, `names()`, and `len()`
+include it, and `open()` and iteration raise `ValueError` that names the
+resource and the damage. `remove()` deletes it. `create()` refuses it as an
+existing resource unless `overwrite=True`, which replaces it.
+`store.recordings.remove()` raises `ValueError` while a collection is damaged,
+because the references of that collection cannot be read. Remove or replace the
+damaged collection first. Metadata that decodes but describes an array
+leaves the name outside the view, as for orphan objects.
+
 Creating a recording, collection, index, extension array, or item metadata
 array follows the same boundary. If creation fails, the operation removes the
 partial resource and restores any ancestor hashes it invalidated, so the name
