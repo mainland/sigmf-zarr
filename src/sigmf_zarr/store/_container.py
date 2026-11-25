@@ -467,6 +467,64 @@ class SigMFCollections:
             recording_ids=recording_ids,
         )
 
+    def remove(self, collection_name: str) -> None:
+        """Remove a collection through the managed mutation boundary.
+
+        Removal follows the rules of :meth:`SigMFRecordings.remove`. In a local
+        directory store, removal is a transaction. The collection moves to a
+        backup on the same filesystem, and a failed store hash update moves it
+        back and restores the hash. Other backends delete the collection
+        directly after removing the store hash. They delete the collection
+        group's own metadata last, so if the deletion fails, the collection
+        remains listed with part of its content. `validate_store()` reports
+        such a partial collection, and calling `remove()` again finishes the
+        removal.
+
+        A failed write can also leave objects under `collections/<name>/`
+        without the collection group's metadata. Such orphan objects form no
+        collection, but `remove()` deletes them when the store can list them. A
+        collection whose group metadata cannot be decoded is present but
+        damaged, and `remove()` deletes it.
+
+        No other resource references a collection, so removal needs no
+        reference check.
+
+        This operation raises `ValueError` if a local store is read-only.
+
+        This operation raises `OSError` if restoring a local collection after a
+        failure also fails. The error identifies retained recovery files.
+
+        Args:
+            collection_name: Collection name to remove.
+
+        Raises:
+            KeyError: If neither the collection nor orphan objects under its
+                name exist.
+        """
+        if collection_name not in self:
+            try:
+                _validate_resource_name(collection_name, kind="Collection")
+            except ValueError:
+                raise KeyError(collection_name) from None
+            if not delete_orphan(
+                self._store._collections_group, collection_name
+            ):
+                raise KeyError(collection_name)
+            return
+        if not isinstance(self._store._group.store, LocalStore):
+            self._store._invalidate_metadata_integrity()
+            delete_node(self._store._collections_group, collection_name)
+            return
+        # The transaction moves the collection away before its body runs. If
+        # the body fails, it moves the collection back and restores the hash.
+        with replacement_transaction(
+            self._store._collections_group,
+            collection_name,
+            overwrite=True,
+            parents=(self._store._refresh_root(),),
+        ):
+            self._store._invalidate_metadata_integrity()
+
 
 class SigMFZarrStore:
     """Container for multiple SigMF-Zarr recordings and collections.

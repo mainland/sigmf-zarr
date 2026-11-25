@@ -211,3 +211,21 @@ def test_damaged_collection_blocks_recording_removal(
     with pytest.raises(ValueError, match=r"Collection 'bad'.*damaged"):
         store.recordings.remove("ok")
     assert "ok" in store.recordings
+
+
+def test_damaged_collection_can_be_removed(
+    damaged: tuple[SigMFZarrStore, str],
+) -> None:
+    """Removal must delete the damaged collection and keep the others.
+
+    Args:
+        damaged: Store and the document to damage.
+    """
+    store, document = damaged
+    _damage(store, "collections", document)
+    store.collections.remove("bad")
+    assert "bad" not in store.collections
+    assert store.collections.names() == ("ok",)
+    assert validate_store(store).valid
+    with pytest.raises(KeyError):
+        store.collections.remove("bad")
