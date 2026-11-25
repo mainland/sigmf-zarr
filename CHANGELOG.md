@@ -135,6 +135,9 @@ complete.
   validation issue, and continue validating. A write through `local://` or
   `simplecache::file://` changes such a file in place, including its other
   names outside the store.
+- Validate capture spans against the proposed time length or absolute item
+  positions before an append. Include shared captures supplied by the same
+  call and check existing items affected by a backdated shared capture.
 - Reject an unbatched `append_samples()` call without `capture` and a
   `set_samples()` call that changes the time length when the last capture has
   an explicit `core:sample_count`, because the count would no longer end at

@@ -530,10 +530,12 @@ applies the same sample-span checks unless `force=True`. Export has additional
 requirements. Declare `core:datatype`, select a layout representable in SigMF,
 and check the export plan for metadata or arrays that the export would omit.
 
-A shared capture must pass the checks that `validate_store()` applies. Its
-`core:sample_start` must be a nonnegative integer that does not precede the
-start of the last stored capture, and the capture must satisfy the SigMF
-schema. `append_samples()` raises `ValueError` before any write otherwise.
+A shared capture's `core:sample_start` must be a nonnegative integer at or
+after the start of the last stored capture. For batched recordings, the
+append checks the projected SigMF schema and sample spans for new items and
+any existing items affected by the new shared capture. For unbatched
+recordings, it checks the metadata against the proposed time length.
+`append_samples()` raises `ValueError` before any write if these checks fail.
 
 For independently acquired items, supply `item_captures` with one capture list
 per appended item. Use multiple captures within a list for transitions or

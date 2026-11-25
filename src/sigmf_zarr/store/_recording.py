@@ -280,6 +280,119 @@ def _check_sigmf_schema(
             raise ValueError(f"Invalid {name}: {exc}") from exc
 
 
+def _resolve_item_entry(shared: JSONObject, entry: JSONObject) -> JSONObject:
+    """Resolve shared metadata and one decoded per-item bundle.
+
+    Args:
+        shared: Shared recording metadata.
+        entry: Decoded per-item metadata bundle.
+
+    Returns:
+        Resolved `global`, `captures`, and `annotations`. The result shares
+        nested objects with the arguments, so callers must not modify it.
+    """
+    metadata: JSONObject = {
+        "global": {
+            **cast(JSONObject, shared.get("global", {})),
+            **cast(JSONObject, entry.get("global", {})),
+        }
+    }
+    for key in ("captures", "annotations"):
+        common = cast(list[JSONValue], shared.get(key, []))
+        local = cast(list[JSONValue], entry.get(key, []))
+        # Reuse the shared list when the item adds nothing, so the cost per
+        # item does not grow with shared annotations.
+        metadata[key] = [*common, *local] if local else common
+    return metadata
+
+
+def _check_signal_metadata(
+    document: JSONObject, *, name: str, sample_count: int
+) -> None:
+    """Check a proposed SigMF document in time-sample coordinates.
+
+    This operation raises `ValueError` if the metadata violates the SigMF
+    schema or sample spans.
+
+    Args:
+        document: Globals, captures, and annotations to check.
+        name: Metadata name for errors.
+        sample_count: Proposed length of the time axis.
+    """
+    global_info = cast(JSONObject, document.get("global", {}))
+    captures = cast(list[JSONObject], document.get("captures", []))
+    annotations = cast(list[JSONObject], document.get("annotations", []))
+    _check_sigmf_schema(
+        global_info,
+        cast(list[JSONValue], captures),
+        name=name,
+        annotations=cast(list[JSONValue], annotations),
+    )
+    _validate_sample_metadata(
+        global_info, captures, annotations, sample_count=sample_count
+    )
+
+
+def _check_shared_item_metadata(
+    shared: JSONObject, *, start: int, stop: int, sample_count: int
+) -> None:
+    """Check projections when a range of items has no local metadata.
+
+    This operation raises `ValueError` if a projection violates the schema or
+    sample spans.
+
+    Args:
+        shared: Proposed shared recording metadata.
+        start: First affected item position.
+        stop: Exclusive end of the affected range.
+        sample_count: Proposed time length of each item.
+    """
+    # Between shared capture starts, only source anchors can differ. The
+    # projection retains anchors at the capture start and omits them later.
+    if start >= stop:
+        return
+    positions = {start}
+    for capture in cast(list[JSONObject], shared.get("captures", [])):
+        position = capture.get("core:sample_start")
+        if type(position) is int and start <= position < stop:
+            positions.add(position)
+    for item in sorted(positions):
+        _check_projected_item_metadata(
+            shared, item, {}, sample_count=sample_count
+        )
+
+
+def _check_projected_item_metadata(
+    shared: JSONObject, item: int, entry: JSONObject, *, sample_count: int
+) -> JSONObject:
+    """Check one item's resolved SigMF metadata before a write or export.
+
+    Args:
+        shared: Shared recording metadata, including proposed changes.
+        item: Item position.
+        entry: Per-item metadata bundle.
+        sample_count: Proposed time length of the item.
+
+    Returns:
+        Projected metadata checked against the SigMF schema and spans.
+
+    Raises:
+        ValueError: If the projected metadata violates SigMF schema or
+            sample-span requirements.
+    """
+    try:
+        resolved = _resolve_item_entry(shared, entry)
+        metadata = sort_signal_metadata(
+            project_item_metadata(resolved, shared, entry, item)
+        )
+        _check_signal_metadata(
+            metadata, name=f"item {item} metadata", sample_count=sample_count
+        )
+        return metadata
+    except ValueError as exc:
+        raise ValueError(f"item {item}: {exc}") from exc
+
+
 def _check_sha512_digest(value: object) -> None:
     """Require `core:sha512` to be exactly 128 hexadecimal digits.
 
@@ -1498,6 +1611,7 @@ class SigMFRecording:
     def _validate_item_metadata_entries(
         self,
         *,
+        start_item: int = 0,
         max_text_bytes: int | None = None,
         on_entry: Callable[[int, JSONObject], None] | None = None,
     ) -> bool:
@@ -1511,6 +1625,7 @@ class SigMFRecording:
         a valid metadata bundle.
 
         Args:
+            start_item: First item position to check.
             max_text_bytes: Greatest total UTF-8 size of the entries to decode,
                 or ``None`` for no limit.
             on_entry: Optional check called with each item position and its
@@ -1526,8 +1641,11 @@ class SigMFRecording:
         item_metadata = self._item_metadata_array
         chunk_length = max(int(item_metadata.chunks[0]), 1)
         text_bytes = 0
-        for start in range(0, len(self), chunk_length):
-            stop = min(start + chunk_length, len(self))
+        item_count = len(self)
+        first_chunk = start_item // chunk_length * chunk_length
+        for chunk_start in range(first_chunk, item_count, chunk_length):
+            start = max(chunk_start, start_item)
+            stop = min(chunk_start + chunk_length, item_count)
             encoded_entries = np.asarray(
                 item_metadata[start:stop], dtype=object
             )
@@ -2559,8 +2677,8 @@ class SigMFRecording:
     def _check_offset_change(self, offset: JSONValue) -> None:
         """Check the stored spans against a new `core:offset`.
 
-        Only the spans are checked, not the whole document, so a recording that
-        is already invalid elsewhere stays editable.
+        For batched recordings, check the schema and spans of each projected
+        item. For unbatched recordings, check the stored spans.
 
         Args:
             offset: Proposed `core:offset`.
@@ -2573,28 +2691,9 @@ class SigMFRecording:
         try:
             if self.batched:
                 _validate_batched_shared_spans(metadata, self.captures)
-                if self.has_item_metadata:
-                    shared = self.metadata()
-                    shared["global"] = metadata
-
-                    def check(item: int, entry: JSONObject) -> None:
-                        self._check_projected_item_metadata(
-                            cast(JSONObject, shared), item, entry
-                        )
-
-                    self._validate_item_metadata_entries(on_entry=check)
-                elif len(self) > 0:
-                    shared = cast(JSONObject, self.metadata())
-                    shared["global"] = metadata
-                    starts = {0} | {
-                        cast(int, capture["core:sample_start"])
-                        for capture in self.captures
-                    }
-                    for item in sorted(starts):
-                        if item < len(self):
-                            self._check_projected_item_metadata(
-                                shared, item, {}
-                            )
+                shared = cast(JSONObject, self.metadata())
+                shared["global"] = metadata
+                self._check_stored_item_projections(shared, start=0)
             else:
                 _validate_sample_metadata(
                     metadata,
@@ -2606,6 +2705,32 @@ class SigMFRecording:
             raise ValueError(
                 f"Invalid global metadata 'core:offset': {exc}"
             ) from exc
+
+    def _check_stored_item_projections(
+        self, shared: JSONObject, *, start: int
+    ) -> None:
+        """Check affected existing items against proposed shared metadata.
+
+        This operation raises `ValueError` if an affected item fails projected
+        validation.
+
+        Args:
+            shared: Proposed recording metadata.
+            start: First affected item position.
+        """
+        sample_count = self.sample_count
+        if not self.has_item_metadata:
+            _check_shared_item_metadata(
+                shared, start=start, stop=len(self), sample_count=sample_count
+            )
+            return
+
+        def check(item: int, entry: JSONObject) -> None:
+            _check_projected_item_metadata(
+                shared, item, entry, sample_count=sample_count
+            )
+
+        self._validate_item_metadata_entries(start_item=start, on_entry=check)
 
     def clear_sha512(self) -> None:
         """Remove ``core:sha512`` after unmanaged sample data changes."""
@@ -2768,89 +2893,30 @@ class SigMFRecording:
             )
         return normalized
 
-    def _check_projected_item_metadata(
-        self, shared: JSONObject, item: int, entry: JSONObject
-    ) -> JSONObject:
-        """Check one item's resolved SigMF metadata before a write or export.
-
-        Args:
-            shared: Shared recording metadata, including proposed changes.
-            item: Item position.
-            entry: Per-item metadata bundle.
-
-        Returns:
-            Projected metadata checked against the SigMF schema and spans.
-
-        Raises:
-            ValueError: If the projected metadata violates SigMF schema or
-                sample-span requirements.
-        """
-        try:
-            resolved = type(self)._resolve_item_entry(shared, entry)
-            metadata = sort_signal_metadata(
-                project_item_metadata(resolved, shared, entry, item)
-            )
-            global_info = cast(JSONObject, metadata["global"])
-            captures = cast(list[JSONObject], metadata["captures"])
-            annotations = cast(list[JSONObject], metadata["annotations"])
-            _check_sigmf_schema(
-                global_info,
-                cast(list[JSONValue], captures),
-                name=f"item {item} metadata",
-                annotations=cast(list[JSONValue], annotations),
-            )
-            _validate_sample_metadata(
-                global_info,
-                captures,
-                annotations,
-                sample_count=self.sample_count,
-            )
-            return metadata
-        except ValueError as exc:
-            raise ValueError(f"item {item}: {exc}") from exc
-
-    def _encode_item_metadata(
-        self,
-        values: Sequence[JSONObject | None],
-    ) -> list[str]:
-        """Encode per-item metadata bundles as canonical JSON strings.
-
-        This operation raises `ValueError` if a bundle is invalid or has a span
-        outside the item's samples.
-
-        Args:
-            values: Item metadata bundles.
-
-        Returns:
-            Compact JSON object strings in item order.
-        """
-        return [
-            self._encode_item_metadata_entry(
-                value,
-                item_index=index,
-            )
-            for index, value in enumerate(values)
-        ]
-
+    @staticmethod
     def _encode_item_metadata_entry(
-        self,
-        value: JSONObject | None,
+        entry: JSONObject,
         *,
+        shared: JSONObject,
         item_index: int,
+        sample_count: int,
     ) -> str:
-        """Validate and encode one per-item metadata bundle.
+        """Check a normalized bundle against the proposed state and encode it.
+
+        This operation raises `ValueError` if the projected metadata is
+        invalid.
 
         Args:
-            value: Metadata bundle or `None` for an empty bundle.
-            item_index: Item-axis index used in validation errors.
+            entry: Normalized metadata bundle.
+            shared: Proposed shared recording metadata.
+            item_index: Absolute position along the item axis.
+            sample_count: Proposed time length of the item.
 
         Returns:
             Canonical compact JSON object string.
         """
-        name = f"item_metadata[{item_index}]"
-        entry = type(self)._normalize_item_metadata_entry(value, name=name)
-        self._check_projected_item_metadata(
-            cast(JSONObject, self.metadata()), item_index, entry
+        _check_projected_item_metadata(
+            shared, item_index, entry, sample_count=sample_count
         )
         # Canonical JSON prevents insignificant formatting differences from
         # changing logical metadata hashes.
@@ -2860,6 +2926,35 @@ class SigMFRecording:
             sort_keys=True,
             separators=(",", ":"),
         )
+
+    def _encode_item_metadata(
+        self, values: Sequence[JSONObject | None], *, start: int
+    ) -> list[str]:
+        """Encode bundles for a contiguous range of existing items.
+
+        This operation raises `ValueError` if a bundle or its projected
+        metadata is invalid.
+
+        Args:
+            values: Item metadata bundles.
+            start: First item position.
+
+        Returns:
+            Compact JSON object strings in item order.
+        """
+        shared = cast(JSONObject, self.metadata())
+        sample_count = self.sample_count
+        return [
+            self._encode_item_metadata_entry(
+                self._normalize_item_metadata_entry(
+                    value, name=f"item_metadata[{item}]"
+                ),
+                shared=shared,
+                item_index=item,
+                sample_count=sample_count,
+            )
+            for item, value in enumerate(values, start=start)
+        ]
 
     @classmethod
     def _decode_item_metadata_entry(
@@ -2984,7 +3079,7 @@ class SigMFRecording:
                 f"Expected metadata for {len(self)} items, got {len(values)}"
             )
         encoded = np.asarray(
-            self._encode_item_metadata(values),
+            self._encode_item_metadata(values, start=0),
             dtype=object,
         )
         array = self._create_item_metadata_array(
@@ -3021,9 +3116,8 @@ class SigMFRecording:
                 "item_metadata is only supported for batched recordings"
             )
         normalized_index = self._item_position(item_index)
-        encoded = self._encode_item_metadata_entry(
-            value,
-            item_index=normalized_index,
+        (encoded,) = self._encode_item_metadata(
+            (value,), start=normalized_index
         )
         if not self.has_item_metadata:
             entries = np.full(len(self), "{}", dtype=object)
@@ -3063,25 +3157,14 @@ class SigMFRecording:
         start, stop, step = selection.indices(len(self))
         if step != 1:
             raise ValueError("item metadata slices must use a step of 1")
-        item_indexes = range(start, stop)
-        if len(values) != len(item_indexes):
+        count = len(range(start, stop))
+        if len(values) != count:
             raise ValueError(
-                f"Expected metadata for {len(item_indexes)} selected items, "
+                f"Expected metadata for {count} selected items, "
                 f"got {len(values)}"
             )
         encoded = np.asarray(
-            [
-                self._encode_item_metadata_entry(
-                    value,
-                    item_index=item_index,
-                )
-                for item_index, value in zip(
-                    item_indexes,
-                    values,
-                    strict=True,
-                )
-            ],
-            dtype=object,
+            self._encode_item_metadata(values, start=start), dtype=object
         )
         if not len(encoded):
             return
@@ -3253,35 +3336,7 @@ class SigMFRecording:
             entry = type(self)._decode_item_metadata_entry(
                 raw, item_index=item
             )
-            yield item, self._resolve_item_entry(shared, entry)
-
-    @staticmethod
-    def _resolve_item_entry(
-        shared: JSONObject, entry: JSONObject
-    ) -> JSONObject:
-        """Resolve shared metadata and one decoded per-item bundle.
-
-        Args:
-            shared: Shared recording metadata.
-            entry: Decoded per-item metadata bundle.
-
-        Returns:
-            Resolved `global`, `captures`, and `annotations`. The result shares
-            nested objects with the arguments, so callers must not modify it.
-        """
-        metadata: JSONObject = {
-            "global": {
-                **cast(JSONObject, shared.get("global", {})),
-                **cast(JSONObject, entry.get("global", {})),
-            }
-        }
-        for key in ("captures", "annotations"):
-            common = cast(list[JSONValue], shared.get(key, []))
-            local = cast(list[JSONValue], entry.get(key, []))
-            # Reuse the shared list when the item adds nothing, so the cost per
-            # item does not grow with shared annotations.
-            metadata[key] = [*common, *local] if local else common
-        return metadata
+            yield item, _resolve_item_entry(shared, entry)
 
     def channel_metadata(
         self, channel_index: int | np.integer[Any]
@@ -3478,15 +3533,19 @@ class SigMFRecording:
 
     def _encode_append_metadata(
         self,
-        count: int,
+        start: int,
+        stop: int,
         *,
+        shared: JSONObject,
         item_metadata: Sequence[JSONObject | None] | None,
         item_captures: Sequence[Sequence[JSONObject] | None] | None,
     ) -> list[str] | None:
         """Prepare aligned item metadata before an append changes storage.
 
         Args:
-            count: Number of appended items.
+            start: First appended item position.
+            stop: Exclusive end of the appended items.
+            shared: Proposed shared recording metadata.
             item_metadata: Optional metadata bundles for the appended items.
             item_captures: Optional capture lists for the appended items.
 
@@ -3505,6 +3564,7 @@ class SigMFRecording:
             or isinstance(item_captures, str | bytes)  # type: ignore[unreachable]
         ):
             raise ValueError("Expected item_captures to be a sequence")
+        count = stop - start
         for name, values in (
             ("metadata", item_metadata),
             ("captures", item_captures),
@@ -3514,19 +3574,22 @@ class SigMFRecording:
                     f"Expected {name} for {count} appended items, "
                     f"got {len(values)}"
                 )
-        if item_captures is None:
-            return (
-                None
-                if item_metadata is None
-                else self._encode_item_metadata(item_metadata)
+        sample_count = self.sample_count
+        if item_metadata is None and item_captures is None:
+            _check_shared_item_metadata(
+                shared, start=start, stop=stop, sample_count=sample_count
             )
-        shared_offset = self.global_metadata.get("core:offset", 0)
+            return None
+
+        shared_global = cast(JSONObject, shared["global"])
+        shared_offset = shared_global.get("core:offset", 0)
         encoded = []
-        for index, captures in enumerate(item_captures):
+        for index, item in enumerate(range(start, stop)):
             entry = self._normalize_item_metadata_entry(
                 None if item_metadata is None else item_metadata[index],
-                name=f"item_metadata[{index}]",
+                name=f"item_metadata[{item}]",
             )
+            captures = None if item_captures is None else item_captures[index]
             if captures is not None:
                 if "captures" in entry:
                     raise ValueError(
@@ -3539,8 +3602,16 @@ class SigMFRecording:
                     offset=item_global.get("core:offset", shared_offset),
                     name=f"item_captures[{index}]",
                 )
+                entry = self._normalize_item_metadata_entry(
+                    entry, name=f"item_metadata[{item}]"
+                )
             encoded.append(
-                self._encode_item_metadata_entry(entry, item_index=index)
+                self._encode_item_metadata_entry(
+                    entry,
+                    shared=shared,
+                    item_index=item,
+                    sample_count=sample_count,
+                )
             )
         return encoded
 
@@ -3645,28 +3716,37 @@ class SigMFRecording:
             )
 
         append_count = int(sample_array.shape[0])
+        if append_count == 0 and capture is not None:
+            raise ValueError(
+                "A capture must describe at least one item, but the "
+                "append has no items"
+            )
+        start = len(self)
+        stop = start + append_count
+        shared = cast(JSONObject, self.metadata())
+        shared_capture = self._shared_capture(capture, sample_start=start)
+        if shared_capture is not None:
+            shared["captures"] = [*self.captures, shared_capture]
+            capture_start = cast(int, shared_capture["core:sample_start"])
+            if capture_start < start:
+                self._check_stored_item_projections(
+                    shared, start=capture_start
+                )
         encoded_item_metadata = self._encode_append_metadata(
-            append_count,
+            start,
+            stop,
+            shared=shared,
             item_metadata=item_metadata,
             item_captures=item_captures,
         )
         if append_count == 0:
-            if capture is not None:
-                raise ValueError(
-                    "A capture must describe at least one item, but the "
-                    "append has no items"
-                )
             # Nothing changes, so every hash remains current.
             return
 
-        start = len(self)
-        stop = start + append_count
         sample_shape = self.sample_shape
-        shared_capture = self._shared_capture(capture, sample_start=start)
         with self._length_change_rollback():
-            if append_count:
-                # Existing item indexes no longer align after the axis grows.
-                self._invalidate_axis_indexes("item")
+            # Existing item indexes no longer align after the axis grows.
+            self._invalidate_axis_indexes("item")
             with self._mutation(metadata=True, samples=True):
                 samples = self._samples_array
                 samples.resize((stop, *sample_shape))
@@ -3782,10 +3862,15 @@ class SigMFRecording:
         shared_capture = self._shared_capture(
             capture, sample_start=capture_start
         )
+        shared = cast(JSONObject, self.metadata())
+        if shared_capture is not None:
+            shared["captures"] = [*self.captures, shared_capture]
+        _check_signal_metadata(
+            shared, name="append metadata", sample_count=stop
+        )
         with self._length_change_rollback():
-            if stop != start:
-                # A longer time axis invalidates every time-aligned index.
-                self._invalidate_axis_indexes("time")
+            # A longer time axis invalidates every time-aligned index.
+            self._invalidate_axis_indexes("time")
             with self._mutation(metadata=True, samples=True):
                 samples = self._samples_array
                 samples.resize(tuple(shape))
@@ -3815,6 +3900,9 @@ class SigMFRecording:
         recordings append along the explicit `time` axis. An append of zero
         items or samples validates its arguments and changes nothing. It must
         not supply `capture`, because a capture describes at least one sample.
+        Before writing, batched appends check the projected metadata of all new
+        items and any existing items affected by a new shared capture.
+        Unbatched appends check metadata against the proposed time length.
 
         Args:
             samples: Samples to append.

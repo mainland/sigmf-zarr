@@ -61,7 +61,11 @@ from sigmf_zarr.store._common import (
     store_location,
 )
 from sigmf_zarr.store._local import backend_local_root
-from sigmf_zarr.store._recording import _check_sha512_digest
+from sigmf_zarr.store._recording import (
+    _check_projected_item_metadata,
+    _check_sha512_digest,
+    _check_shared_item_metadata,
+)
 
 
 @dataclass(frozen=True)
@@ -862,15 +866,13 @@ def _sample_span_issue(
         _validate_batched_shared_spans(
             recording.global_metadata, recording.captures
         )
-        if not recording.has_item_metadata and len(recording) > 0:
-            shared = recording.metadata()
-            starts = {0} | {
-                cast(int, capture["core:sample_start"])
-                for capture in recording.captures
-            }
-            for item in sorted(starts):
-                if item < len(recording):
-                    recording._check_projected_item_metadata(shared, item, {})
+        if not recording.has_item_metadata:
+            _check_shared_item_metadata(
+                recording.metadata(),
+                start=0,
+                stop=len(recording),
+                sample_count=recording.sample_count,
+            )
     except ValueError as exc:
         return ValidationIssue(path, _issue_message(exc))
     return None
@@ -1134,9 +1136,11 @@ def _item_metadata_issues(
             else []
         )
 
+        sample_count = recording.sample_count
+
         def check(item: int, entry: JSONObject) -> None:
-            metadata = recording._check_projected_item_metadata(
-                shared, item, entry
+            metadata = _check_projected_item_metadata(
+                shared, item, entry, sample_count=sample_count
             )
             local_global = cast(JSONObject, entry.get("global", {}))
             declared = local_global.get(sigmf.SHA512_KEY)
