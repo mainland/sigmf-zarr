@@ -646,7 +646,11 @@ A batch item may declare `core:sha512` in its per-item `global` metadata. The
 digest covers that item's exported SigMF dataset bytes. With integrity
 verification enabled, `validate_store()` checks every declared item digest.
 The `max_array_bytes` limit can prevent this check, in which case validation
-reports an issue.
+reports an issue. Before granting writable sample access,
+`mutate_samples()` removes all declared item digests. Changing the shared
+`core:datatype` removes digests for items that inherit that field.
+Appending items preserves existing item digests because their sample bytes
+and encoding remain the same.
 
 `core:sha512` is optional because it is an O(N) recording-level check and cannot
 be updated incrementally after arbitrary writes. Managed sample replacement and

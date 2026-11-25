@@ -917,7 +917,8 @@ assert recording.verify_sha512()
 `set_samples()` and `append_samples()` automatically remove a stored digest.
 Public sample views are read-only. They prevent accidental mutation but are not
 a security boundary. Use a mutation context for same-shape value updates. It
-invalidates hashes before granting writable access:
+invalidates hashes before granting writable access, including all declared
+per-item `core:sha512` fields on a batched recording:
 
 ```python
 replacement = np.ones(100, dtype=np.float32)
@@ -1261,8 +1262,17 @@ is converted to the stored dtype only when the conversion preserves it exactly.
 Overflow, rounding, NaN or infinity stored as an integer, and a nonzero
 imaginary part stored as a real value are rejected. Rejected inputs preserve
 the recording. Writable mutation contexts invalidate affected
-hashes before exposing an array or group. These contexts do not roll back
-partial writes after a storage I/O failure. Index mutation contexts leave
+hashes before exposing an array or group. When `mutate_samples()` clears
+per-item digests, it checks every bundle before writing and restores changed
+chunks and attributes if invalidation fails. A shared datatype change through
+`set_global_field()` uses the same rollback through publication of the new
+datatype. If rollback itself fails, the error identifies the local recovery
+directory containing the original chunk values and attributes. The journal
+covers Python exceptions. It provides no recovery guarantee after a process
+crash.
+
+Writable mutation contexts do not roll back partial writes from the caller
+after a storage I/O failure. Index mutation contexts leave
 incomplete indexes marked invalid until repaired. A context that restores a
 shape or attributes on failure, such as `mutate_samples()`,
 `mutate_item_metadata()`, or `SigMFCollection.mutate()`, first waits for the
