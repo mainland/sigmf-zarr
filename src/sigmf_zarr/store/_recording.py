@@ -3460,6 +3460,38 @@ class SigMFRecording:
                 )
             self._append_capture(shared_capture)
 
+    def _reject_stale_capture_count(
+        self,
+        operation: str,
+        *,
+        capture: JSONObject | None = None,
+        remedy: str = "",
+    ) -> None:
+        """Reject a length change that would stale the last capture count.
+
+        Args:
+            operation: Operation name that starts the error message.
+            capture: Capture that the operation appends, which describes the
+                new samples and so keeps the count current.
+            remedy: Sentence appended to the error message, naming what the
+                caller can do instead.
+
+        Raises:
+            ValueError: If `capture` is `None` and the last capture has an
+                explicit `core:sample_count`, because the count would no longer
+                end at the last sample.
+        """
+        captures = self.captures
+        if (
+            capture is None
+            and captures
+            and "core:sample_count" in captures[-1]
+        ):
+            raise ValueError(
+                f"{operation} would leave the last capture's "
+                f"core:sample_count short of the last sample.{remedy}"
+            )
+
     def _append_unbatched_samples(
         self,
         sample_array: npt.NDArray[Any],
@@ -3474,8 +3506,9 @@ class SigMFRecording:
 
         Raises:
             ValueError: If rank differs from the sample array rank, any
-                non-time axis changes size, or `capture` is supplied with zero
-                samples.
+                non-time axis changes size, `capture` is supplied with zero
+                samples, or the last stored capture has an explicit
+                `core:sample_count` and `capture` is `None`.
         """
         if sample_array.ndim != self.samples.ndim:
             raise ValueError(
@@ -3511,6 +3544,11 @@ class SigMFRecording:
                 )
             # Nothing changes, so every hash remains current.
             return
+        self._reject_stale_capture_count(
+            "An append",
+            capture=capture,
+            remedy=" Pass capture= to describe the appended samples.",
+        )
         shape = [int(dim) for dim in self._samples_array.shape]
         shape[time_axis] = stop
         shared_capture = self._shared_capture(
@@ -3574,7 +3612,9 @@ class SigMFRecording:
                 axis changes size, the samples are not numeric or cannot be
                 stored in the sample dtype without changing a value, metadata
                 is invalid, or `capture` is supplied with zero items or
-                samples.
+                samples. An unbatched recording whose last capture has an
+                explicit `core:sample_count` also requires `capture`, because
+                the count would otherwise end before the last sample.
         """
         # Conversion and metadata validation must finish before any shape,
         # index validity, or integrity state changes.
@@ -3605,8 +3645,10 @@ class SigMFRecording:
         Raises:
             ValueError: If the recording is batched, rank differs from the
                 sample array rank, any non-time axis changes size, the time
-                axis is empty, or the samples are not numeric or cannot be
-                stored in the sample dtype without changing a value.
+                axis is empty, the samples are not numeric or cannot be stored
+                in the sample dtype without changing a value, or the time
+                length changes while the last capture has an explicit
+                `core:sample_count`.
         """
         if self.batched:
             raise ValueError(
@@ -3637,6 +3679,8 @@ class SigMFRecording:
         new_time_length = int(sample_shape[self.axis_index("time")])
         if new_time_length == 0:
             raise ValueError("The time axis must contain at least one sample")
+        if new_time_length != old_time_length:
+            self._reject_stale_capture_count("Changing the time length")
         sample_array = _exact_samples(sample_array, self._samples_array.dtype)
         with self._length_change_rollback(values_replaced=True):
             if new_time_length != old_time_length:
