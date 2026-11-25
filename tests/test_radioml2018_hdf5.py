@@ -44,6 +44,25 @@ def _write_source(
         source.create_dataset("Z", data=snr, **label_options)
 
 
+def _create_allocated(
+    source: h5py.File, name: str, shape: tuple[int, ...], dtype: Any
+) -> None:
+    """Create a zero-filled dataset whose storage HDF5 allocates early.
+
+    Args:
+        source: Open HDF5 file.
+        name: Dataset name.
+        shape: Dataset shape.
+        dtype: Element type, including array types.
+    """
+    h5type = h5py.h5t.py_create(np.dtype(dtype), logical=True)
+    plist = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    plist.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
+    plist.set_fill_time(h5py.h5d.FILL_TIME_ALLOC)
+    space = h5py.h5s.create_simple(shape)
+    h5py.h5d.create(source.id, name.encode(), h5type, space, plist)
+
+
 def _forbid_hdf5_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail the test if anything reads HDF5 data through slicing.
 
@@ -337,7 +356,7 @@ def test_radioml2018_checks_label_types_before_reading(
     with h5py.File(source_path, "a") as source:
         shape = source[dataset].shape
         del source[dataset]
-        source.create_dataset(dataset, shape=shape, dtype=dtype)
+        _create_allocated(source, dataset, shape, dtype)
     store_path = tmp_path / "store.zarr"
     _forbid_hdf5_reads(monkeypatch)
 
@@ -350,10 +369,9 @@ def test_radioml2018_checks_label_types_before_reading(
 
 
 def test_radioml2018_reports_unallocatable_item_counts(tmp_path: Path) -> None:
-    """Report a declared item count too large for memory as `ValueError`.
+    """Reject a declared item count whose storage is not written.
 
-    The file declares 2**48 items, whose two `int16` label arrays exceed any
-    64-bit address space.
+    The file declares 2**48 items and stores none of them.
 
     Args:
         tmp_path: Pytest temporary path fixture.
@@ -366,12 +384,157 @@ def test_radioml2018_reports_unallocatable_item_counts(tmp_path: Path) -> None:
         source.create_dataset("Z", shape=(count,), dtype=np.int16)
     store_path = tmp_path / "store.zarr"
 
+    with pytest.raises(ValueError, match="requires fully written storage"):
+        import_radioml2018_dataset(
+            store_path, source_path, modulation_classes=("A", "B")
+        )
+
+    assert not store_path.exists()
+
+
+def test_radioml2018_reports_unholdable_label_arrays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report label arrays that exceed memory as `ValueError`.
+
+    The patched allocation fails as a declared count of 2**48 items would on a
+    64-bit address space.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest patch fixture.
+    """
+    source_path = tmp_path / "input.h5"
+    _write_source(source_path, np.ones((2, 16, 2), dtype=np.float32))
+    store_path = tmp_path / "store.zarr"
+    empty = np.empty
+
+    def fail(shape: Any, dtype: Any = None, **options: Any) -> Any:
+        """Fail an `int16` allocation as an oversized one would.
+
+        Args:
+            shape: Array shape.
+            dtype: Element type.
+            **options: Other `numpy.empty` options.
+
+        Returns:
+            New array for any other allocation.
+
+        Raises:
+            MemoryError: If the requested allocation exhausts memory.
+        """
+        if dtype is np.int16:
+            raise MemoryError
+        return empty(shape, dtype, **options)
+
+    monkeypatch.setattr(np, "empty", fail)
+
     with pytest.raises(ValueError, match="too many"):
         import_radioml2018_dataset(
             store_path, source_path, modulation_classes=("A", "B")
         )
 
     assert not store_path.exists()
+
+
+def _drop_chunks(path: Path, keep: int) -> None:
+    """Rewrite `X` as a chunked dataset with only its first chunks written.
+
+    Args:
+        path: HDF5 file whose `X` holds 8 items.
+        keep: Number of 2-item chunks to write.
+    """
+    with h5py.File(path, "a") as source:
+        del source["X"]
+        samples = source.create_dataset(
+            "X", shape=(8, 16, 2), dtype=np.float32, chunks=(2, 16, 2)
+        )
+        for index in range(keep):
+            samples[2 * index : 2 * index + 2] = 1
+
+
+@pytest.mark.parametrize(
+    "case", ["contiguous", "no-chunks", "one-missing", "snr"]
+)
+def test_radioml2018_rejects_unwritten_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Reject a dataset whose storage is not fully written.
+
+    HDF5 reads unwritten storage as the fill value, so a small file could
+    otherwise declare any number of items.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        monkeypatch: Pytest patch fixture.
+        case: Which dataset lacks storage.
+    """
+    source_path = tmp_path / "input.h5"
+    _write_source(source_path, np.ones((8, 16, 2), dtype=np.float32))
+    with h5py.File(source_path, "a") as source:
+        if case == "contiguous":
+            del source["X"]
+            source.create_dataset("X", shape=(8, 16, 2), dtype=np.float32)
+        elif case == "snr":
+            del source["Z"]
+            source.create_dataset("Z", shape=(8, 1), dtype=np.int64)
+    if case == "no-chunks":
+        _drop_chunks(source_path, 0)
+    elif case == "one-missing":
+        _drop_chunks(source_path, 3)
+    store_path = tmp_path / "store.zarr"
+    _forbid_hdf5_reads(monkeypatch)
+
+    with pytest.raises(ValueError, match="requires fully written storage"):
+        import_radioml2018_dataset(
+            store_path, source_path, modulation_classes=("A", "B")
+        )
+
+    assert not store_path.exists()
+
+
+def test_radioml2018_imports_early_allocated_datasets(tmp_path: Path) -> None:
+    """Import a dataset that HDF5 allocated early and filled.
+
+    Early allocation reports full storage, so the file is complete.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    source_path = tmp_path / "input.h5"
+    _write_source(source_path, np.ones((4, 16, 2), dtype=np.float32))
+    with h5py.File(source_path, "a") as source:
+        del source["X"]
+        _create_allocated(source, "X", (4, 16, 2), np.float32)
+    store_path = tmp_path / "store.zarr"
+
+    import_radioml2018_dataset(
+        store_path, source_path, modulation_classes=("A", "B")
+    )
+
+    assert store_path.exists()
+
+
+def test_hdf5_row_reader_rejects_missing_chunk(tmp_path: Path) -> None:
+    """Reject a read of a chunk that the file does not store.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    with h5py.File(tmp_path / "input.h5", "w") as source:
+        dataset = source.create_dataset(
+            "X",
+            shape=(4, 8),
+            dtype=np.float32,
+            chunks=(2, 8),
+            compression="gzip",
+        )
+        dataset[0:2] = 1
+        reader = hdf5.HDF5RowReader(dataset, description="test dataset")
+
+        assert reader.read(0, 2).shape == (2, 8)
+        with pytest.raises(ValueError, match="no stored HDF5 chunk"):
+            reader.read(2, 4)
 
 
 def test_radioml2018_bounds_class_count_by_identifier_type(

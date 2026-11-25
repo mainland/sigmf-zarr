@@ -297,6 +297,11 @@ complete.
   files, inflate gzip chunks with a bound, verify Fletcher-32 checksums, and
   disable HDF5 plugin loading during import. Require scalar numeric label
   and SNR elements, and at most 32,768 classes.
+- Reject RadioML 2018 datasets whose HDF5 storage is not fully written, and
+  datasets whose stored bytes together exceed the file size. HDF5 reads
+  unwritten storage as the fill value, so a small file could declare any
+  number of items. Decoded output is bounded by the gzip ratio to the file
+  size.
 
 ### Indexes, splits, and queries
 

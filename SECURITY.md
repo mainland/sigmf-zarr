@@ -73,10 +73,11 @@ in a fresh process without preloaded filter plugins. HDF5's own gzip filter
 inflates a chunk until its compressed stream ends, so the importer reads each
 gzip chunk raw, inflates it at most one byte past the chunk's declared size,
 and rejects a chunk that is larger, truncated, or fails its Fletcher-32
-checksum. Label and SNR elements must be scalar numbers. The declared item
-count can still exceed the file size when datasets hold only fill values. The
-label arrays then use 4 bytes per declared item, and the import reads every
-declared item.
+checksum. Label and SNR elements must be scalar numbers. The importer rejects
+a dataset whose storage is not fully written, because HDF5 reads unwritten
+storage as the fill value, and rejects datasets whose stored bytes together
+exceed the file size. The decoded output is therefore bounded by the gzip
+ratio to the file size. The label arrays use 4 bytes per item.
 
 CSPB directory import rejects symbolic links anywhere in the source tree, so
 an extracted dataset cannot pull other local files into a store. A source

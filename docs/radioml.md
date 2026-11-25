@@ -133,8 +133,12 @@ larger than 64 MiB, because a read decodes a whole chunk to read any part of
 it. Label and SNR elements must be scalar integers or floating-point numbers,
 not HDF5 array, compound, or string types. The modulation-class and SNR arrays
 remain in memory, at 4 bytes per item. The item count comes from the declared
-HDF5 shape, which can be much larger than the file when a dataset holds only
-fill values. An item count too large to hold these arrays is rejected.
+HDF5 shape. The importer rejects a dataset whose storage is not fully written,
+because HDF5 reads unwritten storage as the fill value. A chunked dataset must
+store every chunk, and a contiguous dataset must have storage for its whole
+extent. The importer also rejects datasets whose stored bytes together exceed
+the file size. The decoded output is therefore bounded by the gzip ratio to the
+file size. An item count too large to hold the label arrays is rejected.
 
 Datasets may use only the HDF5 gzip, shuffle, and fletcher32 filters, each at
 most once. The importer rejects any other filter, such as LZF, SZIP, or a

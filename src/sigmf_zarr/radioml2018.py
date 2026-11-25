@@ -18,6 +18,7 @@ from zarr.core.array import CompressorLike, ShardsLike
 from sigmf_zarr._dtype import logical_sample_dtype
 from sigmf_zarr._hdf5 import (
     HDF5RowReader,
+    check_fully_stored,
     dataset_filters,
     hdf5_plugins_disabled,
 )
@@ -302,7 +303,8 @@ def _hdf5_dataset(
             f"HDF5 {label} dataset {path!r} uses external raw storage. "
             "RadioML 2018 import reads only data stored in the input file"
         )
-    dataset_filters(dataset, description=f"HDF5 {label} dataset {path!r}")
+    description = f"HDF5 {label} dataset {path!r}"
+    dataset_filters(dataset, description=description)
     if dataset.chunks is not None:
         # A read decodes whole chunks, so the chunk size bounds the memory of
         # even a one-item read. HDF5RowReader inflates gzip chunks no further.
@@ -313,6 +315,7 @@ def _hdf5_dataset(
                 f"chunks, more than the importer limit of "
                 f"{MAX_IMPORT_ITEM_BYTES} bytes"
             )
+    check_fully_stored(dataset, description=description)
     return dataset
 
 
@@ -530,6 +533,17 @@ def import_radioml2018_dataset(
         samples = _hdf5_dataset(source, samples_dataset, label="sample")
         labels = _hdf5_dataset(source, labels_dataset, label="label")
         snr = _hdf5_dataset(source, snr_dataset, label="SNR")
+        # Chunk entries may alias one stored chunk, so the stored bytes must
+        # also fit in the file.
+        stored = sum(
+            dataset.id.get_storage_size() for dataset in (samples, labels, snr)
+        )
+        file_size = Path(source_path).stat().st_size
+        if stored > file_size:
+            raise ValueError(
+                f"RadioML 2018 datasets claim {stored} stored bytes in a "
+                f"{file_size}-byte file"
+            )
         if samples.dtype.kind != "f" or samples.dtype.itemsize not in {4, 8}:
             raise ValueError(
                 "RadioML 2018 components must be float32 or float64"

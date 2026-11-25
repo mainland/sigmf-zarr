@@ -131,6 +131,47 @@ def dataset_filters(
     return tuple(filters)
 
 
+def check_fully_stored(dataset: h5py.Dataset, *, description: str) -> None:
+    """Reject a dataset whose storage is not fully written.
+
+    HDF5 reads unwritten storage as the fill value, so a small file can declare
+    far more data than it holds. A chunked dataset must have every chunk of its
+    grid written. A contiguous dataset must have storage for its whole extent.
+    Compact storage is always written.
+
+    Args:
+        dataset: HDF5 dataset to inspect.
+        description: Dataset description for error messages.
+
+    Raises:
+        ValueError: If the dataset has missing chunks or unallocated contiguous
+            storage.
+    """
+    if dataset.size == 0:
+        return
+    layout = dataset.id.get_create_plist().get_layout()
+    if layout == h5py.h5d.CHUNKED:
+        chunks = dataset.chunks
+        assert chunks is not None  # Guaranteed by the chunked layout.
+        expected = math.prod(
+            -(-length // size)
+            for length, size in zip(dataset.shape, chunks, strict=True)
+        )
+        stored = dataset.id.get_num_chunks()
+        if stored != expected:
+            raise ValueError(
+                f"{description} stores {stored} of {expected} HDF5 chunks. "
+                "Import requires fully written storage"
+            )
+    elif layout == h5py.h5d.CONTIGUOUS:
+        stored = dataset.id.get_storage_size()
+        if stored != dataset.nbytes:
+            raise ValueError(
+                f"{description} stores {stored} of {dataset.nbytes} bytes. "
+                "Import requires fully written storage"
+            )
+
+
 def _fold_checksum(total: int, *, positive: bool) -> int:
     """Reduce a Fletcher-32 sum to HDF5's 16-bit representation.
 
@@ -373,8 +414,7 @@ class HDF5RowReader:
             Decoded chunk with the full chunk shape.
 
         Raises:
-            ValueError: If the stored chunk exceeds the size bound for its
-                decoded shape.
+            ValueError: If the chunk is not stored or fails to decode.
         """
         if offset == self._cached_offset and self._cached_chunk is not None:
             return self._cached_chunk
@@ -383,8 +423,10 @@ class HDF5RowReader:
         assert chunks is not None  # Guaranteed by dataset_filters.
         info = dataset.id.get_chunk_info_by_coord(offset)
         if info.byte_offset is None:
-            # HDF5 reads an unwritten chunk as the fill value.
-            chunk = np.full(chunks, dataset.fillvalue, dtype=dataset.dtype)
+            raise ValueError(
+                f"{self._description} has no stored HDF5 chunk at offset "
+                f"{offset}"
+            )
         else:
             chunk_bytes = math.prod(chunks) * dataset.dtype.itemsize
             if info.size > _max_stored_bytes(chunk_bytes):

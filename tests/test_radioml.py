@@ -386,6 +386,11 @@ def test_radioml2018_rejects_large_items_before_reading(
         raise AssertionError("HDF5 data was read")
 
     monkeypatch.setattr(h5py.Dataset, "__getitem__", read)
+    # The file stores no samples, and storing 128 MiB per item would make the
+    # test slow. Skip the storage check to reach the size checks.
+    monkeypatch.setattr(
+        radioml2018, "check_fully_stored", lambda *_a, **_k: None
+    )
     with pytest.raises(ValueError, match=message):
         radioml2018.import_radioml2018_dataset(
             store_path, source_path, modulation_classes=("A", "B")
