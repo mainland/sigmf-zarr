@@ -24,7 +24,7 @@ from sigmf_zarr.viewer.windows import WindowFunction
 
 
 @pytest.mark.parametrize(
-    "sample_rate", [None, 8000, 0, -1, True, float("nan")]
+    "sample_rate", [None, 8000, 0, -1, True, float("nan"), 10**13]
 )
 def test_time_and_frequency_units(sample_rate: Any) -> None:
     """Time and frequency views should use the same explicit sample rate.

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 
+from sigmf_zarr.signals import sample_rate
 from sigmf_zarr.viewer.data import OverviewWindow, SampleWindow
 from sigmf_zarr.viewer.overview import summarize_signal
 from sigmf_zarr.viewer.presentation import (
@@ -23,29 +24,8 @@ if TYPE_CHECKING:
     from matplotlib.colors import Colormap
     from matplotlib.figure import Figure
 
-
-def _sample_rate(window: SampleWindow) -> float | None:
-    """Read a valid sample rate from the selected metadata.
-
-    Args:
-        window: Selected source window.
-
-    Returns:
-        Sample rate in Hz, or None when unavailable or invalid.
-    """
-    metadata = window.metadata.get("global", {})
-    rate = (
-        metadata.get("core:sample_rate")
-        if isinstance(metadata, dict)
-        else None
-    )
-    if (
-        isinstance(rate, int | float)
-        and not isinstance(rate, bool)
-        and 0 < rate <= 1e12
-    ):
-        return float(rate)
-    return None
+MAX_PLOT_SAMPLE_RATE = 1e12
+"""SigMF schema maximum in samples per second for physical plot units."""
 
 
 @shared_layouts()
@@ -162,14 +142,14 @@ def spectrum(
         )
         axes.set_title(f"{WINDOW_LABELS[window_function]} window")
         frequency = np.fft.fftshift(np.fft.fftfreq(len(samples)))
-    sample_rate = _sample_rate(window)
-    if sample_rate is not None:
-        frequency *= sample_rate
+    rate = sample_rate(window.metadata, max_rate=MAX_PLOT_SAMPLE_RATE)
+    if rate is not None:
+        frequency *= rate
     axes.plot(frequency, 10 * np.log10(np.maximum(power, 1e-30)))
     axes.set(
         xlabel=(
             "Frequency offset (Hz)"
-            if sample_rate is not None
+            if rate is not None
             else "Frequency (cycles/sample)"
         ),
         ylabel="Bin power (dB re 1 stored unit squared)",
@@ -315,7 +295,7 @@ def spectrogram(
     length = min(fft_size, len(samples))
     hop = max(1, length - int(length * overlap))
     options = options or PlotOptions()
-    rate = _sample_rate(window)
+    rate = sample_rate(window.metadata, max_rate=MAX_PLOT_SAMPLE_RATE)
     scale = rate if rate is not None else 1.0
     frequencies = np.fft.fftshift(np.fft.fftfreq(length)) * scale
     spacing = scale / length
@@ -458,7 +438,7 @@ def overview_spectrum(figure: Figure, window: OverviewWindow) -> None:
         figure: Figure cleared by its owner.
         window: Reduced interval and metadata.
     """
-    rate = _sample_rate(window.context)
+    rate = sample_rate(window.context.metadata, max_rate=MAX_PLOT_SAMPLE_RATE)
     frequency = np.fft.fftshift(np.fft.fftfreq(window.signal.fft_size)) * (
         rate if rate is not None else 1
     )
@@ -521,7 +501,7 @@ def overview_spectrogram(
         return
     peak = float(finite.max())
     top = (0.0 if peak <= -300 else peak) if maximum_db is None else maximum_db
-    rate = _sample_rate(context)
+    rate = sample_rate(context.metadata, max_rate=MAX_PLOT_SAMPLE_RATE)
     scale = rate if rate is not None else 1.0
     frequencies = np.fft.fftshift(np.fft.fftfreq(signal.fft_size)) * scale
     spacing = scale / signal.fft_size

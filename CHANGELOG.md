@@ -403,6 +403,9 @@ complete.
   constellations, spectra, and spectrograms with capture-aware overlays.
 - Interpret shared and per-item captures, including independent and
   fractional timestamps, when computing plot time coordinates.
+- Use one sample-rate parser for signal views and viewer plots. Limit physical
+  plot units to the SigMF schema maximum of 1 THz, while retaining finite
+  positive rates for time navigation and region overlays.
 - Display names and other text from the store as plain text, without Qt rich
   text or Matplotlib mathtext.
 - Draw at most 500 region overlays in each Time and Spectrogram plot, in order
