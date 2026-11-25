@@ -166,12 +166,12 @@ core schema for every field that they contain. In particular, `core:datatype`,
 `core:version`, `core:sample_rate`, `core:sha512`, `core:sample_start`, and
 `core:sample_count` must have the types and forms that the schema defines, and
 captures and annotations must be sorted by `core:sample_start`. A recording may
-omit `core:datatype` until export. `validate_store()` checks the shared
-recording metadata against the schema of the installed sigmf package, but not
-per-item metadata.
+omit `core:datatype` until export. `validate_store()` checks shared metadata
+and each projected per-item document against the schema of the installed sigmf
+package.
 
-Validation and default export apply the same sample-span checks to the
-supplied metadata. Export also requires a declared datatype and a
+Validation and default export apply the same schema and sample-span checks to
+the supplied metadata. Export also requires a declared datatype and a
 representable signal layout. Its loss policy governs omitted metadata and
 arrays.
 `core:offset`, `core:sample_start`, and `core:sample_count` must be integers.
@@ -182,6 +182,7 @@ when present, must end at the last sample. For a batched recording, shared
 capture starts are item indexes, so validation checks that they are integers
 and checks each item's metadata after projecting it onto the item's time axis.
 Per-item metadata is checked only when it is read within `max_array_bytes`.
+Every per-item capture must declare `core:sample_start`.
 
 SigMF-Zarr-specific recording metadata is represented as a SigMF extension in
 the recording `global` object. A recording must declare exactly one
