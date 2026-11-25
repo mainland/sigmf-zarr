@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import math
 import re
+import tempfile
 import warnings
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TextIO, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -106,6 +108,7 @@ from sigmf_zarr.store._common import (
 from sigmf_zarr.store._transaction import (
     _settled_on_failure,
     replacement_transaction,
+    retained_backup_directory,
 )
 
 if TYPE_CHECKING:
@@ -1632,17 +1635,10 @@ class SigMFRecording:
         """
         if not self.has_item_metadata:
             return True
-        item_metadata = self._item_metadata_array
-        chunk_length = max(int(item_metadata.chunks[0]), 1)
         text_bytes = 0
-        item_count = len(self)
-        first_chunk = start_item // chunk_length * chunk_length
-        for chunk_start in range(first_chunk, item_count, chunk_length):
-            start = max(chunk_start, start_item)
-            stop = min(chunk_start + chunk_length, item_count)
-            encoded_entries = np.asarray(
-                item_metadata[start:stop], dtype=object
-            )
+        for start, encoded_entries in self._item_metadata_chunks(
+            self._item_metadata_array, start_item=start_item
+        ):
             for offset, raw in enumerate(encoded_entries):
                 if max_text_bytes is not None:
                     text = str(raw)
@@ -1660,6 +1656,27 @@ class SigMFRecording:
                 if on_entry is not None:
                     on_entry(start + offset, entry)
         return True
+
+    @staticmethod
+    def _item_metadata_chunks(
+        array: Array[Any], *, start_item: int = 0
+    ) -> Generator[tuple[int, npt.NDArray[np.object_]], None, None]:
+        """Read encoded item entries in physical chunk order.
+
+        Args:
+            array: Aligned one-dimensional item metadata array.
+            start_item: First item position to read.
+
+        Yields:
+            Absolute first item position and encoded entries in each slice.
+        """
+        chunk_length = max(int(array.chunks[0]), 1)
+        item_count = int(array.shape[0])
+        first_chunk = start_item // chunk_length * chunk_length
+        for chunk_start in range(first_chunk, item_count, chunk_length):
+            start = max(chunk_start, start_item)
+            stop = min(chunk_start + chunk_length, item_count)
+            yield start, np.asarray(array[start:stop], dtype=object)
 
     def _validate_channel_metadata_groups(self) -> None:
         """Validate channel count metadata and channel subgroups.
@@ -2327,7 +2344,8 @@ class SigMFRecording:
             Writable backing Zarr sample array.
 
         Raises:
-            ValueError: If the mutation changes the sample array shape. The
+            ValueError: If an item metadata bundle is invalid or the mutation
+                changes the sample array shape. After a shape change, the
                 original shape is restored. Values outside a shrunken extent
                 may be lost, and the sample hashes remain absent.
         """
@@ -2336,10 +2354,9 @@ class SigMFRecording:
         try:
             # Restore the shape only after any failed or interrupted write
             # finishes, so a late write cannot undo the restoration.
-            with (
-                _settled_on_failure(),
-                self._mutation(metadata=True, samples=True),
-            ):
+            with _settled_on_failure():
+                with self._item_digest_invalidation(samples=True):
+                    pass
                 yield samples
         finally:
             # Restore the shape even when the caller raises. The stored sample
@@ -2352,6 +2369,113 @@ class SigMFRecording:
                 "mutate_samples() cannot resize the sample array. Use "
                 "set_samples() or append_samples()"
             )
+
+    @contextmanager
+    def _item_digest_invalidation(
+        self, *, samples: bool = False, encoding_field: str | None = None
+    ) -> Generator[None, None, None]:
+        """Clear item digests and roll back any failure before publication.
+
+        Args:
+            samples: Whether arbitrary item sample values may change.
+            encoding_field: Changed shared encoding field, if any. Items with a
+                local override retain their digest.
+
+        Yields:
+            Control after hash invalidation so a shared encoding change can use
+            the same rollback boundary.
+
+        Raises:
+            BaseException: If the protected operation fails. The original
+                exception propagates after cleanup.
+        """
+        if not self.has_item_metadata:
+            with self._mutation(metadata=True, samples=samples):
+                yield
+            return
+        array = self._item_metadata_array
+        with retained_backup_directory(Path(tempfile.gettempdir())) as backup:
+            chunks_path = backup / "item-metadata.jsonl"
+            attrs_path = backup / "parent-attributes.json"
+            try:
+                with chunks_path.open("w", encoding="ascii") as journal:
+                    self._stage_item_digest_removal(
+                        array, journal, encoding_field=encoding_field
+                    )
+                recording_attrs = self._raw_group.attrs.asdict()
+                root_attrs = self._store._refresh_root().attrs.asdict()
+                attrs_path.write_text(
+                    json.dumps(
+                        {self._raw_group.path: recording_attrs, "": root_attrs}
+                    ),
+                    encoding="ascii",
+                )
+            except BaseException:
+                # No storage writes occurred during preflight.
+                chunks_path.unlink(missing_ok=True)
+                attrs_path.unlink(missing_ok=True)
+                raise
+
+            attempted = 0
+            try:
+                with (
+                    _settled_on_failure(),
+                    self._mutation(metadata=True, samples=samples),
+                    chunks_path.open(encoding="ascii") as journal,
+                ):
+                    for line in journal:
+                        start, _, replacement = json.loads(line)
+                        attempted += 1
+                        array[start : start + len(replacement)] = replacement
+                    yield
+            except BaseException:
+                # Include the failed chunk. A backend can write it and then
+                # report an error, or finish the write after an interrupt.
+                with (
+                    _settled_on_failure(),
+                    chunks_path.open(encoding="ascii") as journal,
+                ):
+                    for _ in range(attempted):
+                        start, original, _ = json.loads(next(journal))
+                        array[start : start + len(original)] = original
+                    recording = self._raw_group
+                    root = self._store._refresh_root()
+                    if recording.attrs.asdict() != recording_attrs:
+                        recording.attrs.put(recording_attrs)
+                    if root.attrs.asdict() != root_attrs:
+                        root.attrs.put(root_attrs)
+                chunks_path.unlink()
+                attrs_path.unlink()
+                raise
+
+    def _stage_item_digest_removal(
+        self, array: Array[Any], journal: TextIO, *, encoding_field: str | None
+    ) -> None:
+        """Validate every chunk and save originals and planned replacements.
+
+        Args:
+            array: Aligned per-item metadata array.
+            journal: Local JSON Lines file for chunks that will change.
+            encoding_field: Changed shared encoding field, if any.
+        """
+        for start, entries in self._item_metadata_chunks(array):
+            original = [str(raw) for raw in entries]
+            replacement = original.copy()
+            for offset, raw in enumerate(original):
+                entry = self._decode_item_metadata_entry(
+                    raw, item_index=start + offset
+                )
+                global_info = cast(JSONObject, entry.get("global", {}))
+                if SHA512_KEY in global_info and (
+                    encoding_field is None or encoding_field not in global_info
+                ):
+                    del global_info[SHA512_KEY]
+                    replacement[offset] = self._serialize_item_metadata_entry(
+                        entry
+                    )
+            if original != replacement:
+                json.dump((start, original, replacement), journal)
+                journal.write("\n")
 
     @contextmanager
     def mutate_extensions(self) -> Generator[Group, None, None]:
@@ -2670,12 +2794,18 @@ class SigMFRecording:
             _check_sha512_digest(normalized_value)
         if key == "core:offset":
             self._check_offset_change(normalized_value)
-        self._invalidate_integrity(metadata=True)
         metadata = dict(self.global_metadata)
-        if key in self._SHA512_ENCODING_FIELDS:
-            metadata.pop(SHA512_KEY, None)
-        metadata[key] = normalized_value
-        self._raw_group.attrs["global"] = metadata
+        encoding_field = key in self._SHA512_ENCODING_FIELDS
+        mutation = (
+            self._item_digest_invalidation(encoding_field=key)
+            if encoding_field and metadata.get(key) != normalized_value
+            else self._mutation(metadata=True)
+        )
+        with mutation:
+            if encoding_field:
+                metadata.pop(SHA512_KEY, None)
+            metadata[key] = normalized_value
+            self._raw_group.attrs["global"] = metadata
 
     def _check_offset_change(self, offset: JSONValue) -> None:
         """Check the stored spans against a new `core:offset`.
@@ -2916,8 +3046,18 @@ class SigMFRecording:
         _check_projected_item_metadata(
             shared, item_index, entry, sample_count=sample_count
         )
-        # Canonical JSON prevents insignificant formatting differences from
-        # changing logical metadata hashes.
+        return SigMFRecording._serialize_item_metadata_entry(entry)
+
+    @staticmethod
+    def _serialize_item_metadata_entry(entry: JSONObject) -> str:
+        """Encode a normalized item bundle in canonical storage form.
+
+        Args:
+            entry: Normalized metadata bundle.
+
+        Returns:
+            Compact JSON object string with sorted keys.
+        """
         return json.dumps(
             entry,
             allow_nan=False,
