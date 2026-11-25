@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from sigmf_zarr.signals import sample_rate
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
 from tests.testdata import plant_metadata
 
@@ -103,6 +104,16 @@ def test_signal_view_omits_numbers_outside_float_range(
         assert [s.frequency for s in view.segments] == [None, 2.0**64]
         recording.set_global_field("core:sample_rate", 10**12)
         assert recording.signal().sample_rate == 1e12
+
+
+def test_sample_rate_accepts_finite_values_with_optional_bound() -> None:
+    """Callers can apply the SigMF schema bound when needed."""
+    assert sample_rate({"global": {"core:sample_rate": 10**12}}) == 1e12
+    assert sample_rate({"global": {"core:sample_rate": 10**13}}) == 1e13
+    assert (
+        sample_rate({"global": {"core:sample_rate": 10**13}}, max_rate=1e12)
+        is None
+    )
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])

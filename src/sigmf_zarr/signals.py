@@ -43,11 +43,14 @@ def _finite_float(value: object) -> float | None:
     return result if math.isfinite(result) else None
 
 
-def sample_rate(metadata: Mapping[str, object]) -> float | None:
+def sample_rate(
+    metadata: Mapping[str, object], *, max_rate: float | None = None
+) -> float | None:
     """Read a finite positive sample rate.
 
     Args:
         metadata: SigMF metadata bundle.
+        max_rate: Optional greatest accepted rate in samples per second.
 
     Returns:
         Samples per second, or None when unavailable.
@@ -58,7 +61,13 @@ def sample_rate(metadata: Mapping[str, object]) -> float | None:
         if isinstance(global_info, dict)
         else None
     )
-    return value if value is not None and value > 0 else None
+    return (
+        value
+        if value is not None
+        and value > 0
+        and (max_rate is None or value <= max_rate)
+        else None
+    )
 
 
 def _offset(metadata: Mapping[str, object]) -> int:
