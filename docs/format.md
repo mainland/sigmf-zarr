@@ -51,6 +51,9 @@ could modify or delete files outside it, and a read of a FIFO or device could
 block or exhaust memory. Validation lists the store without following links
 and reports each symbolic link, each other non-regular entry, and each
 directory that it cannot list. If it finds one, it reads no store content.
+A store should not contain a regular file with more than one hard link. A
+write through an fsspec local file system changes such a file in place, and
+validation reports each one without stopping.
 
 A store must not contain consolidated metadata. In Zarr format 2, consolidated
 metadata is a `.zmetadata` document. In Zarr format 3, it is the

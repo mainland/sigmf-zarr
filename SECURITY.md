@@ -100,6 +100,10 @@ reading a local store, `validate_store()` lists it without following links.
 It reports every symbolic link, every FIFO, socket, or device, and every
 directory that it cannot list, and then reads no store content. A FIFO or
 device in a store can make any other read block or exhaust memory.
+Plain paths and `file://` URLs replace a file on write, but `local://` and
+`simplecache::file://` write in place, so a hard link in a store opened that
+way lets a write change a file outside the store. `validate_store()` reports
+each regular file with more than one hard link and still reads the store.
 
 SigMF-Zarr never reads Zarr consolidated metadata, so a consolidated copy
 cannot change what SigMF-Zarr reads, hashes, or writes. Other Zarr readers use
