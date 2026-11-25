@@ -99,6 +99,9 @@ complete.
   `open()` and iteration raise `ValueError` that names the damage, `remove()`
   deletes a recording, and `create()` refuses it unless `overwrite=True`
   replaces it. Previously each of these raised `JSONDecodeError`.
+- Add `store.collections.remove()`, with the transaction, backend, and orphan
+  object behavior of `store.recordings.remove()` and no reference check,
+  because no resource references a collection.
 - Restore the `item_metadata` shape when `mutate_item_metadata()` resizes it,
   as `mutate_samples()` does for samples.
 - Require the empty string as the `item_metadata` fill value, and reject any

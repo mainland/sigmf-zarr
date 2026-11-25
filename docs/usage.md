@@ -1170,20 +1170,23 @@ step needs free disk space. Other writable, listable backends copy
 encoded objects to temporary disk storage, using memory proportional to one
 encoded object.
 
-In a local directory store, `store.recordings.remove()` follows the same
-boundary. If the store hash update fails, the recording moves back and the
-store hash is restored. Other backends remove the store hash and then delete
-the recording directly, without a backup, so removal does not copy the
-recording. They delete the recording group's own metadata last. If the
-deletion fails, the recording remains listed with part of its content.
-`validate_store()` reports such a partial recording. Call `remove()` again to
-finish the removal.
+In a local directory store, `store.recordings.remove()` and
+`store.collections.remove()` follow the same boundary. If the store hash
+update fails, the resource moves back and the store hash is restored. Other
+backends remove the store hash and then delete the recording directly, without
+a backup, so removal does not copy the recording. They delete the recording
+group's own metadata last. If the deletion fails, the recording remains listed
+with part of its content. `validate_store()` reports such a partial recording.
+Call `remove()` again to finish the removal. Collection removal behaves the
+same way. No other resource references a collection, so
+`store.collections.remove()` makes no reference check.
 
 A failed write outside these boundaries, or another tool, can leave objects
 under `recordings/<name>/` or `collections/<name>/` without the group's
 metadata. Such orphan objects form no resource. Opening the name raises
 `KeyError` and never writes or deletes anything. `store.recordings.remove()`
-deletes orphan objects under a recording name when the store can list them.
+and `store.collections.remove()` delete orphan objects under a recording or
+collection name when the store can list them.
 
 A recording or collection whose group metadata cannot be decoded is present
 but damaged. The group metadata is `zarr.json` in Zarr format 3, and `.zgroup`
