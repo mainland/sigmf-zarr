@@ -323,6 +323,74 @@ def _sample_start(entry: JSONObject, *, name: str | None = None) -> int:
     return value
 
 
+def project_item_metadata(
+    resolved: JSONObject,
+    shared: JSONObject,
+    local: JSONObject,
+    item: int,
+) -> JSONObject:
+    """Express one batch item's resolved metadata in signal coordinates.
+
+    This operation raises `ValueError` if a shared or per-item capture has no
+    nonnegative integer `core:sample_start`.
+
+    Args:
+        resolved: Resolved global metadata, captures, and annotations of the
+            item.
+        shared: Shared recording metadata with the original capture list.
+        local: Per-item metadata bundle.
+        item: Item position.
+
+    Returns:
+        Metadata whose captures use the item's time coordinates.
+    """
+    for index, entry in enumerate(
+        json_object_list(shared.get("captures", []), name="captures")
+    ):
+        _sample_start(entry, name=f"Shared capture {index}")
+    for index, entry in enumerate(
+        json_object_list(local.get("captures", []), name="item captures")
+    ):
+        _sample_start(entry, name=f"Item {item} capture {index}")
+    metadata = json_object(
+        item_capture_metadata(resolved, shared, local, item),
+        name="resolved signal metadata",
+    )
+    global_info = json_object(metadata["global"], name="global")
+    local_global = json_object(local.get("global", {}), name="global")
+    if "core:sha512" not in local_global:
+        global_info.pop("core:sha512", None)
+    metadata["global"] = global_info
+    return metadata
+
+
+def sort_signal_metadata(metadata: JSONObject) -> JSONObject:
+    """Sort captures and annotations by start and check the offset.
+
+    Args:
+        metadata: Resolved global metadata, captures, and annotations.
+
+    Returns:
+        The metadata with sorted capture and annotation lists.
+
+    Raises:
+        ValueError: If `core:offset` or a start is malformed.
+    """
+    global_info = json_object(metadata["global"], name="global")
+    offset = global_info.get("core:offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("core:offset must be a nonnegative integer")
+    captures = {
+        _sample_start(entry): entry
+        for entry in json_object_list(metadata["captures"], name="captures")
+    }
+    metadata["captures"] = [captures[start] for start in sorted(captures)]
+    annotations = json_object_list(metadata["annotations"], name="annotations")
+    annotations.sort(key=_sample_start)
+    metadata["annotations"] = list(annotations)
+    return json_object(metadata, name="signal metadata")
+
+
 class SignalView:
     """One signal with detached metadata and bounded access to stored samples.
 
@@ -370,11 +438,11 @@ class SignalView:
     def _resolve_metadata(self) -> JSONObject:
         """Resolve scopes without interpreting unknown extension fields.
 
+        This operation raises `ValueError` if metadata coordinates are
+        malformed.
+
         Returns:
             Detached metadata with sorted absolute capture coordinates.
-
-        Raises:
-            ValueError: If metadata coordinates are malformed.
         """
         recording = self._recording
         if self.item_index is None:
@@ -384,46 +452,13 @@ class SignalView:
                 "annotations": list(recording.annotations),
             }
         else:
-            metadata = recording.resolved_item_metadata(self.item_index)
-            local = recording.get_item_metadata(self.item_index)
-            for index, entry in enumerate(recording.captures):
-                _sample_start(entry, name=f"Shared capture {index}")
-            for index, entry in enumerate(
-                json_object_list(
-                    local.get("captures", []), name="item captures"
-                )
-            ):
-                _sample_start(
-                    entry, name=f"Item {self.item_index} capture {index}"
-                )
-            metadata = json_object(
-                item_capture_metadata(
-                    metadata, recording.metadata(), local, self.item_index
-                ),
-                name="resolved signal metadata",
+            metadata = project_item_metadata(
+                recording.resolved_item_metadata(self.item_index),
+                recording.metadata(),
+                recording.get_item_metadata(self.item_index),
+                self.item_index,
             )
-            global_info = json_object(metadata["global"], name="global")
-            local_global = json_object(local.get("global", {}), name="global")
-            if "core:sha512" not in local_global:
-                global_info.pop("core:sha512", None)
-            metadata["global"] = global_info
-        global_info = json_object(metadata["global"], name="global")
-        offset = global_info.get("core:offset", 0)
-        if type(offset) is not int or offset < 0:
-            raise ValueError("core:offset must be a nonnegative integer")
-        captures = {
-            _sample_start(entry): entry
-            for entry in json_object_list(
-                metadata["captures"], name="captures"
-            )
-        }
-        metadata["captures"] = [captures[start] for start in sorted(captures)]
-        annotations = json_object_list(
-            metadata["annotations"], name="annotations"
-        )
-        annotations.sort(key=_sample_start)
-        metadata["annotations"] = list(annotations)
-        return json_object(metadata, name="signal metadata")
+        return sort_signal_metadata(metadata)
 
     @property
     def metadata(self) -> JSONObject:

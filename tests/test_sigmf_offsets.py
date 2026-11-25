@@ -8,6 +8,7 @@ import pytest
 
 from sigmf_zarr.sigmf import export_sigmf, import_sigmf
 from sigmf_zarr.store import SigMFZarrStore
+from tests.testdata import plant_metadata
 
 
 @pytest.mark.parametrize(("start", "count"), [(1000, 4), (1003, 1), (1004, 0)])
@@ -64,11 +65,14 @@ def test_export_rejects_absolute_spans_outside_dataset(
         count: Annotation length.
     """
     with SigMFZarrStore.create(tmp_path / "store.zarr") as store:
-        store.recordings.create(
+        recording = store.recordings.create(
             "rec",
             sample_shape=(4,),
             sample_axes=("time",),
             global_metadata={"core:datatype": "rf32_le", "core:offset": 1000},
+        )
+        plant_metadata(
+            recording,
             annotations=[
                 {"core:sample_start": start, "core:sample_count": count}
             ],
@@ -89,10 +93,13 @@ def test_export_rejects_schema_violations_before_writing(
         tmp_path: Temporary directory fixture.
     """
     store = SigMFZarrStore.create(tmp_path / "store.zarr")
-    store.recordings.create(
+    recording = store.recordings.create(
         "rec",
         sample_shape=(100,),
         global_metadata={"core:datatype": "rf32_le", "core:version": "1.2.0"},
+    )
+    plant_metadata(
+        recording,
         annotations=[
             {"core:sample_start": 50, "core:sample_count": 1},
             {"core:sample_start": 10, "core:sample_count": 1},

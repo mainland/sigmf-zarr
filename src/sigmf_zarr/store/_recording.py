@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import warnings
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -46,6 +47,11 @@ from sigmf_zarr._dtype import (
     is_logical_sample_dtype,
     is_numeric_sample_dtype,
     logical_sample_dtype,
+)
+from sigmf_zarr._sample_spans import (
+    _validate_batched_shared_spans,
+    _validate_sample_metadata,
+    _validate_sample_span,
 )
 from sigmf_zarr.export_plan import validate_sigmf_schema
 from sigmf_zarr.indexes import (
@@ -234,6 +240,7 @@ def _check_sigmf_schema(
     captures: list[JSONValue],
     *,
     name: str,
+    annotations: list[JSONValue] | None = None,
 ) -> None:
     """Check metadata fields against the schema that validation applies.
 
@@ -246,6 +253,7 @@ def _check_sigmf_schema(
         global_fields: Global fields to check.
         captures: Ordered capture records to check.
         name: Metadata name for error messages.
+        annotations: Annotation records to check, or `None` for none.
 
     Raises:
         ValueError: If the fields violate the SigMF schema.
@@ -253,7 +261,7 @@ def _check_sigmf_schema(
     document: JSONObject = {
         "global": {"core:datatype": "rf32_le", **global_fields},
         "captures": captures,
-        "annotations": [],
+        "annotations": annotations or [],
     }
     with warnings.catch_warnings():
         # sigmf warns about undeclared namespaces, which SigMF-Zarr permits.
@@ -262,6 +270,28 @@ def _check_sigmf_schema(
             validate_sigmf_schema(document)
         except ValueError as exc:
             raise ValueError(f"Invalid {name}: {exc}") from exc
+
+
+_SHA512_DIGEST = re.compile(r"[0-9a-fA-F]{128}")
+"""Exactly 128 hexadecimal digits, which the schema pattern does not anchor."""
+
+
+def _check_sha512_digest(value: object) -> None:
+    """Require `core:sha512` to be exactly 128 hexadecimal digits.
+
+    The SigMF schema pattern has no end anchor, so it accepts trailing text.
+
+    Args:
+        value: Proposed `core:sha512` value.
+
+    Raises:
+        ValueError: If `value` is a string that is not exactly 128 hexadecimal
+            digits. Other types are left to the schema.
+    """
+    if isinstance(value, str) and _SHA512_DIGEST.fullmatch(value) is None:
+        raise ValueError(
+            f"{SHA512_KEY!r} must be exactly 128 hexadecimal digits"
+        )
 
 
 class SigMFRecording:
@@ -704,6 +734,13 @@ class SigMFRecording:
         recording_annotations = json_object_list(
             annotations or [], name="annotations"
         )
+        type(self)._check_creation_metadata(
+            global_metadata or {},
+            recording_captures,
+            recording_annotations,
+            batched=batched,
+            sample_count=sample_shape[normalized_axes.index("time")],
+        )
         group = self._store._recordings_group.create_group(self.name)
         chunk_shape = sample_chunks or type(self)._default_creation_chunks(
             sample_dtype,
@@ -755,6 +792,58 @@ class SigMFRecording:
                 "annotations": recording_annotations,
             }
         )
+
+    @classmethod
+    def _check_creation_metadata(
+        cls,
+        global_metadata: JSONObject,
+        captures: list[JSONObject],
+        annotations: list[JSONObject],
+        *,
+        batched: bool,
+        sample_count: int,
+    ) -> None:
+        """Apply the schema and sample-span checks of validation.
+
+        Args:
+            global_metadata: Caller global metadata.
+            captures: Caller captures.
+            annotations: Caller annotations.
+            batched: Whether the recording has an item axis.
+            sample_count: Initial time length. A batched recording starts with
+                no items, so only its shared fields are checked.
+
+        Raises:
+            ValueError: If the metadata violates the SigMF schema, or a span
+                lies outside the samples. Export would refuse such a recording.
+        """
+        fields = {
+            key: value
+            for key, value in global_metadata.items()
+            if key != "core:extensions"
+            and not key.startswith(
+                f"{SigMFRecording.ZARR_EXTENSION_NAMESPACE}:"
+            )
+        }
+        _check_sigmf_schema(
+            fields,
+            cast(list[JSONValue], captures),
+            name="creation metadata",
+            annotations=cast(list[JSONValue], annotations),
+        )
+        _check_sha512_digest(fields.get(SHA512_KEY))
+        try:
+            if batched:
+                _validate_batched_shared_spans(global_metadata, captures)
+            else:
+                _validate_sample_metadata(
+                    global_metadata,
+                    captures,
+                    annotations,
+                    sample_count=sample_count,
+                )
+        except ValueError as exc:
+            raise ValueError(f"Invalid creation metadata: {exc}") from exc
 
     @staticmethod
     def _largest_divisor_at_most(value: int, limit: int) -> int:
@@ -1395,7 +1484,10 @@ class SigMFRecording:
             self._validate_item_metadata_entries()
 
     def _validate_item_metadata_entries(
-        self, *, max_text_bytes: int | None = None
+        self,
+        *,
+        max_text_bytes: int | None = None,
+        on_entry: Callable[[int, JSONObject], None] | None = None,
     ) -> bool:
         """Validate stored per-item JSON entries in item order.
 
@@ -1409,6 +1501,8 @@ class SigMFRecording:
         Args:
             max_text_bytes: Greatest total UTF-8 size of the entries to decode,
                 or ``None`` for no limit.
+            on_entry: Optional check called with each item position and its
+                decoded entry. It may raise `ValueError`.
 
         Returns:
             True if every entry was validated, or False if the entries hold
@@ -1435,10 +1529,12 @@ class SigMFRecording:
                     )
                     if text_bytes > max_text_bytes:
                         return False
-                type(self)._decode_item_metadata_entry(
+                entry = type(self)._decode_item_metadata_entry(
                     raw,
                     item_index=start + offset,
                 )
+                if on_entry is not None:
+                    on_entry(start + offset, entry)
         return True
 
     def _validate_channel_metadata_groups(self) -> None:
@@ -2437,12 +2533,45 @@ class SigMFRecording:
         _check_sigmf_schema(
             {key: normalized_value}, [], name=f"global metadata {key!r}"
         )
+        if key == SHA512_KEY:
+            _check_sha512_digest(normalized_value)
+        if key == "core:offset":
+            self._check_offset_change(normalized_value)
         self._invalidate_integrity(metadata=True)
         metadata = dict(self.global_metadata)
         if key in self._SHA512_ENCODING_FIELDS:
             metadata.pop(SHA512_KEY, None)
         metadata[key] = normalized_value
         self._raw_group.attrs["global"] = metadata
+
+    def _check_offset_change(self, offset: JSONValue) -> None:
+        """Check the stored spans against a new `core:offset`.
+
+        Only the spans are checked, not the whole document, so a recording that
+        is already invalid elsewhere stays editable.
+
+        Args:
+            offset: Proposed `core:offset`.
+
+        Raises:
+            ValueError: If the stored captures or annotations no longer lie
+                within the samples at the new offset.
+        """
+        metadata = {**self.global_metadata, "core:offset": offset}
+        try:
+            if self.batched:
+                _validate_batched_shared_spans(metadata, self.captures)
+            else:
+                _validate_sample_metadata(
+                    metadata,
+                    self.captures,
+                    self.annotations,
+                    sample_count=self.sample_count,
+                )
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid global metadata 'core:offset': {exc}"
+            ) from exc
 
     def clear_sha512(self) -> None:
         """Remove ``core:sha512`` after unmanaged sample data changes."""
@@ -2599,12 +2728,56 @@ class SigMFRecording:
             )
         return normalized
 
-    @classmethod
+    def _item_spans(self) -> tuple[int, JSONValue]:
+        """Return the time length and shared offset that bound item spans.
+
+        Returns:
+            Time length and shared `core:offset`.
+        """
+        return self.sample_count, self.global_metadata.get("core:offset", 0)
+
+    @staticmethod
+    def _check_item_spans(
+        entry: JSONObject,
+        *,
+        spans: tuple[int, JSONValue],
+        name: str,
+    ) -> None:
+        """Check per-item captures and annotations against the time length.
+
+        This operation raises `ValueError` if an item capture or annotation
+        lies outside the item's samples or has a non-integer index or count.
+
+        Args:
+            entry: Normalized per-item metadata bundle.
+            spans: Time length and shared `core:offset` from `_item_spans()`.
+            name: Human-readable bundle name for errors.
+        """
+        sample_count, shared_offset = spans
+        item_global = cast(JSONObject, entry.get("global", {}))
+        offset = item_global.get("core:offset", shared_offset)
+        if type(offset) is not int:
+            # Validation reports a malformed shared offset.
+            return
+        for kind in ("captures", "annotations"):
+            for index, span in enumerate(
+                cast(list[JSONObject], entry.get(kind, []))
+            ):
+                _validate_sample_span(
+                    span,
+                    sample_count=sample_count,
+                    label=f"{name} {kind[:-1]} {index}",
+                    sample_offset=offset,
+                )
+
     def _encode_item_metadata(
-        cls,
+        self,
         values: Sequence[JSONObject | None],
     ) -> list[str]:
         """Encode per-item metadata bundles as canonical JSON strings.
+
+        This operation raises `ValueError` if a bundle is invalid or has a span
+        outside the item's samples.
 
         Args:
             values: Item metadata bundles.
@@ -2613,16 +2786,15 @@ class SigMFRecording:
             Compact JSON object strings in item order.
         """
         return [
-            cls._encode_item_metadata_entry(
+            self._encode_item_metadata_entry(
                 value,
                 item_index=index,
             )
             for index, value in enumerate(values)
         ]
 
-    @classmethod
     def _encode_item_metadata_entry(
-        cls,
+        self,
         value: JSONObject | None,
         *,
         item_index: int,
@@ -2636,13 +2808,15 @@ class SigMFRecording:
         Returns:
             Canonical compact JSON object string.
         """
+        name = f"item_metadata[{item_index}]"
+        entry = type(self)._normalize_item_metadata_entry(value, name=name)
+        type(self)._check_item_spans(
+            entry, spans=self._item_spans(), name=name
+        )
         # Canonical JSON prevents insignificant formatting differences from
         # changing logical metadata hashes.
         return json.dumps(
-            cls._normalize_item_metadata_entry(
-                value,
-                name=f"item_metadata[{item_index}]",
-            ),
+            entry,
             allow_nan=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -2771,7 +2945,7 @@ class SigMFRecording:
                 f"Expected metadata for {len(self)} items, got {len(values)}"
             )
         encoded = np.asarray(
-            type(self)._encode_item_metadata(values),
+            self._encode_item_metadata(values),
             dtype=object,
         )
         array = self._create_item_metadata_array(
@@ -2808,7 +2982,7 @@ class SigMFRecording:
                 "item_metadata is only supported for batched recordings"
             )
         normalized_index = self._item_position(item_index)
-        encoded = type(self)._encode_item_metadata_entry(
+        encoded = self._encode_item_metadata_entry(
             value,
             item_index=normalized_index,
         )
@@ -2858,7 +3032,7 @@ class SigMFRecording:
             )
         encoded = np.asarray(
             [
-                type(self)._encode_item_metadata_entry(
+                self._encode_item_metadata_entry(
                     value,
                     item_index=item_index,
                 )
@@ -3036,24 +3210,39 @@ class SigMFRecording:
             else ["{}"] * len(positions)
         )
         shared = self.metadata()
-        shared_global = cast(JSONObject, shared.get("global", {}))
         for item, raw in zip(positions, encoded, strict=True):
             entry = type(self)._decode_item_metadata_entry(
                 raw, item_index=item
             )
-            metadata: JSONObject = {
-                "global": {
-                    **shared_global,
-                    **cast(JSONObject, entry.get("global", {})),
-                }
+            yield item, self._resolve_item_entry(shared, entry)
+
+    @staticmethod
+    def _resolve_item_entry(
+        shared: JSONObject, entry: JSONObject
+    ) -> JSONObject:
+        """Resolve shared metadata and one decoded per-item bundle.
+
+        Args:
+            shared: Shared recording metadata.
+            entry: Decoded per-item metadata bundle.
+
+        Returns:
+            Resolved `global`, `captures`, and `annotations`. The result shares
+            nested objects with the arguments, so callers must not modify it.
+        """
+        metadata: JSONObject = {
+            "global": {
+                **cast(JSONObject, shared.get("global", {})),
+                **cast(JSONObject, entry.get("global", {})),
             }
-            for key in ("captures", "annotations"):
-                common = cast(list[JSONValue], shared.get(key, []))
-                local = cast(list[JSONValue], entry.get(key, []))
-                # Reuse the shared list when the item adds nothing, so the cost
-                # per item does not grow with shared annotations.
-                metadata[key] = [*common, *local] if local else common
-            yield item, metadata
+        }
+        for key in ("captures", "annotations"):
+            common = cast(list[JSONValue], shared.get(key, []))
+            local = cast(list[JSONValue], entry.get(key, []))
+            # Reuse the shared list when the item adds nothing, so the cost per
+            # item does not grow with shared annotations.
+            metadata[key] = [*common, *local] if local else common
+        return metadata
 
     def channel_metadata(
         self, channel_index: int | np.integer[Any]
@@ -3290,7 +3479,7 @@ class SigMFRecording:
             return (
                 None
                 if item_metadata is None
-                else type(self)._encode_item_metadata(item_metadata)
+                else self._encode_item_metadata(item_metadata)
             )
         shared_offset = self.global_metadata.get("core:offset", 0)
         encoded = []
@@ -3460,6 +3649,38 @@ class SigMFRecording:
                 )
             self._append_capture(shared_capture)
 
+    def _reject_stale_capture_count(
+        self,
+        operation: str,
+        *,
+        capture: JSONObject | None = None,
+        remedy: str = "",
+    ) -> None:
+        """Reject a length change that would stale the last capture count.
+
+        Args:
+            operation: Operation name that starts the error message.
+            capture: Capture that the operation appends, which describes the
+                new samples and so keeps the count current.
+            remedy: Sentence appended to the error message, naming what the
+                caller can do instead.
+
+        Raises:
+            ValueError: If `capture` is `None` and the last capture has an
+                explicit `core:sample_count`, because the count would no longer
+                end at the last sample.
+        """
+        captures = self.captures
+        if (
+            capture is None
+            and captures
+            and "core:sample_count" in captures[-1]
+        ):
+            raise ValueError(
+                f"{operation} would leave the last capture's "
+                f"core:sample_count short of the last sample.{remedy}"
+            )
+
     def _append_unbatched_samples(
         self,
         sample_array: npt.NDArray[Any],
@@ -3474,8 +3695,9 @@ class SigMFRecording:
 
         Raises:
             ValueError: If rank differs from the sample array rank, any
-                non-time axis changes size, or `capture` is supplied with zero
-                samples.
+                non-time axis changes size, `capture` is supplied with zero
+                samples, or the last stored capture has an explicit
+                `core:sample_count` and `capture` is `None`.
         """
         if sample_array.ndim != self.samples.ndim:
             raise ValueError(
@@ -3511,6 +3733,11 @@ class SigMFRecording:
                 )
             # Nothing changes, so every hash remains current.
             return
+        self._reject_stale_capture_count(
+            "An append",
+            capture=capture,
+            remedy=" Pass capture= to describe the appended samples.",
+        )
         shape = [int(dim) for dim in self._samples_array.shape]
         shape[time_axis] = stop
         shared_capture = self._shared_capture(
@@ -3574,7 +3801,9 @@ class SigMFRecording:
                 axis changes size, the samples are not numeric or cannot be
                 stored in the sample dtype without changing a value, metadata
                 is invalid, or `capture` is supplied with zero items or
-                samples.
+                samples. An unbatched recording whose last capture has an
+                explicit `core:sample_count` also requires `capture`, because
+                the count would otherwise end before the last sample.
         """
         # Conversion and metadata validation must finish before any shape,
         # index validity, or integrity state changes.
@@ -3605,8 +3834,10 @@ class SigMFRecording:
         Raises:
             ValueError: If the recording is batched, rank differs from the
                 sample array rank, any non-time axis changes size, the time
-                axis is empty, or the samples are not numeric or cannot be
-                stored in the sample dtype without changing a value.
+                axis is empty, the samples are not numeric or cannot be stored
+                in the sample dtype without changing a value, or the time
+                length changes while the last capture has an explicit
+                `core:sample_count`.
         """
         if self.batched:
             raise ValueError(
@@ -3637,6 +3868,8 @@ class SigMFRecording:
         new_time_length = int(sample_shape[self.axis_index("time")])
         if new_time_length == 0:
             raise ValueError("The time axis must contain at least one sample")
+        if new_time_length != old_time_length:
+            self._reject_stale_capture_count("Changing the time length")
         sample_array = _exact_samples(sample_array, self._samples_array.dtype)
         with self._length_change_rollback(values_replaced=True):
             if new_time_length != old_time_length:
