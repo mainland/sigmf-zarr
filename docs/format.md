@@ -170,6 +170,19 @@ omit `core:datatype` until export. `validate_store()` checks the shared
 recording metadata against the schema of the installed sigmf package, but not
 per-item metadata.
 
+Validation and default export apply the same sample-span checks to the
+supplied metadata. Export also requires a declared datatype and a
+representable signal layout. Its loss policy governs omitted metadata and
+arrays.
+`core:offset`, `core:sample_start`, and `core:sample_count` must be integers.
+Both checks reject floating-point values such as `0.0`.
+A capture or annotation must lie within the time axis, starting at
+`core:offset`. The last capture's `core:sample_count`,
+when present, must end at the last sample. For a batched recording, shared
+capture starts are item indexes, so validation checks that they are integers
+and checks each item's metadata after projecting it onto the item's time axis.
+Per-item metadata is checked only when it is read within `max_array_bytes`.
+
 SigMF-Zarr-specific recording metadata is represented as a SigMF extension in
 the recording `global` object. A recording must declare exactly one
 `sigmf-zarr` extension in `global["core:extensions"]`, with the version and
