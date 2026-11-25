@@ -17,19 +17,26 @@ if TYPE_CHECKING:
     from zarr.abc.store import ByteRequest
     from zarr.core.buffer import BufferPrototype
 
-try:
-    from aiohttp import (  # type: ignore[import-not-found, unused-ignore]
-        ClientError as _ClientError,
-    )
-except ImportError:  # pragma: no cover - fsspec[http] installs aiohttp.
-    _BACKEND_ERRORS: tuple[type[Exception], ...] = ()
-else:
-    _BACKEND_ERRORS = (_ClientError,)
-"""Remote library failures that are not already `OSError`.
+_PASS_THROUGH: tuple[type[Exception], ...] = (
+    OSError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+    NameError,
+    ArithmeticError,
+    RuntimeError,
+    MemoryError,
+    AssertionError,
+)
+"""Built-in error classes that cross the backend boundary unchanged.
 
-Fsspec reports most failures as `OSError` subclasses, such as
-`FileNotFoundError`, but its HTTP file system passes `aiohttp` failures
-through, such as a truncated response body.
+`OSError` is the boundary's own result. The other classes indicate a
+programming error or a condition that callers already handle, such as a
+`ValueError` for an invalid request. `RuntimeError` includes
+`NotImplementedError` and `RecursionError`. Every other `Exception` is a
+library-specific failure, such as an `aiohttp` response error or a missing
+credential, and becomes `OSError`.
 """
 
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
@@ -40,16 +47,55 @@ _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 def _translated() -> Iterator[None]:
     """Re-raise a remote library failure as `OSError`.
 
+    An exception of a class in `_PASS_THROUGH` propagates unchanged. Any other
+    `Exception` becomes an `OSError` that chains it. Exceptions that do not
+    derive from `Exception`, such as `KeyboardInterrupt` and
+    `asyncio.CancelledError`, are not caught.
+
     Yields:
         Nothing.
 
     Raises:
         OSError: If the body raises a remote library failure.
-    """
+    """  # pydoclint noqa: DOC503
     try:
         yield
-    except _BACKEND_ERRORS as exc:
+    except _PASS_THROUGH:
+        raise
+    except Exception as exc:
         raise OSError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _require_protocols(location: str) -> None:
+    """Check that the backend package of every chained protocol imports.
+
+    Args:
+        location: Store URL, possibly a chain such as
+            `simplecache::s3://bucket/store.zarr`.
+
+    Raises:
+        OSError: If fsspec cannot import the package for a protocol.
+    """
+    try:
+        import fsspec
+    except ImportError:
+        # Zarr reports the missing package when it opens the backend.
+        return
+
+    for segment in location.split("::"):
+        protocol = segment.split("://", 1)[0].strip()
+        if not protocol:
+            continue
+        try:
+            fsspec.get_filesystem_class(protocol)
+        except ImportError as exc:
+            raise OSError(
+                f"store backend for {protocol!r} is unavailable: {exc}"
+            ) from exc
+        except ValueError:
+            # An unknown protocol is the caller's input error. Zarr and fsspec
+            # report it with their own message.
+            return
 
 
 async def _translated_keys(keys: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -267,7 +313,11 @@ def backend_store(
     Zarr opens a local path or `file` URL as a `LocalStore`, whose failures are
     already `OSError`, and a `memory` URL in memory. Every other URL uses an
     fsspec backend, which is wrapped so that remote library failures raise
-    `OSError`.
+    `OSError`. Opening the backend is wrapped the same way, and a backend
+    package that is not installed raises `OSError`.
+
+    This operation raises `OSError` if the backend package is unavailable or
+    opening the backend fails with a remote library failure.
 
     Args:
         location: Local path or store URL.
@@ -283,8 +333,9 @@ def backend_store(
     scheme = _SCHEME.match(location)
     if scheme is None or scheme.group().lower() in {"file", "memory"}:
         return location
-    return OSErrorStore(
-        FsspecStore.from_url(
+    _require_protocols(location)
+    with _translated():
+        store = FsspecStore.from_url(
             location, storage_options=storage_options, read_only=read_only
         )
-    )
+    return OSErrorStore(store)

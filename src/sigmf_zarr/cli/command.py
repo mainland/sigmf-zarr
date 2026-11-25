@@ -140,10 +140,10 @@ def _input_errors() -> tuple[type[BaseException], ...]:
     """Return the exception types that a command reports as input errors.
 
     Returns:
-        Exception types. Backend client errors are included only when the
-        backend is already loaded, so this check imports no backend.
+        Exception types. Remote store backends translate their own errors to
+        `OSError`, so no backend library appears here.
     """
-    errors: tuple[type[BaseException], ...] = (
+    return (
         KeyError,
         MemoryError,
         OSError,
@@ -151,12 +151,6 @@ def _input_errors() -> tuple[type[BaseException], ...]:
         RuntimeError,
         ValueError,
     )
-    # Remote stores should translate backend errors to OSError. These types
-    # cover any that still escape, such as a truncated HTTP body.
-    aiohttp = sys.modules.get("aiohttp")
-    if aiohttp is not None:
-        errors += (aiohttp.ClientError,)
-    return errors
 
 
 class EscapingFormatter(logging.Formatter):

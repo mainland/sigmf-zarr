@@ -296,22 +296,6 @@ def test_input_errors_exit_with_status_two(
     assert f": error: {message}" in capsys.readouterr().err
 
 
-def test_http_client_errors_exit_with_status_two(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """An HTTP client error that escapes the store is an input error.
-
-    Args:
-        capsys: Pytest output capture fixture.
-    """
-    aiohttp = pytest.importorskip("aiohttp")
-    error = aiohttp.ClientPayloadError("Response payload is not completed")
-    with pytest.raises(SystemExit) as exit_info:
-        RaisingCommand(error).run([])
-    assert exit_info.value.code == 2
-    assert "payload is not completed" in capsys.readouterr().err
-
-
 def test_help_text_has_no_markdown() -> None:
     """Help strings and descriptions do not contain Markdown backticks."""
     texts: list[str] = []

@@ -172,6 +172,8 @@ untyped_calls_exclude = ["matplotlib"]
 [[tool.mypy.overrides]]
 module = [
   "h5py",
+  "fsspec",
+  "fsspec.*",
   "jsonschema",
   "numcodecs",
   "numcodecs.*",
