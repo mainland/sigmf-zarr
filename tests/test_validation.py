@@ -352,7 +352,7 @@ def test_validation_rejects_sha512_with_trailing_text(
 
 
 @pytest.mark.parametrize("section", ["captures", "annotations"])
-def test_reserved_signal_fields_rejected_by_validation(
+def test_reserved_signal_fields_rejected_by_writer_and_validation(
     tmp_path: Path, section: str
 ) -> None:
     """The extension namespace is reserved in both signal metadata sections.
@@ -364,6 +364,13 @@ def test_reserved_signal_fields_rejected_by_validation(
     path = tmp_path / "store.zarr"
     store = SigMFZarrStore.create(path)
     value: JSONObject = {"core:sample_start": 0, "sigmf-zarr:unknown": "bad"}
+    with pytest.raises(ValueError, match="reserved"):
+        store.recordings.create(
+            "bad",
+            sample_shape=(2,),
+            captures=[value] if section == "captures" else None,
+            annotations=[value] if section == "annotations" else None,
+        )
     recording = store.recordings.create("rec", sample_shape=(2,))
     recording.set_samples(np.arange(2, dtype=np.float32))
     recording._raw_group.attrs[section] = [value]

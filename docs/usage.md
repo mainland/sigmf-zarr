@@ -511,6 +511,19 @@ leading `item` axis and `core:sample_start` defaults to the old item count.
 A shared capture timestamp applies only to the item at that offset. It does
 not establish timestamps for later items.
 
+When the last capture of an unbatched recording has an explicit
+`core:sample_count`, an append without `capture` would leave that count short
+of the last sample. `append_samples()` raises `ValueError` before any write in
+that case, so pass `capture=` to describe the appended segment. `set_samples()`
+raises `ValueError` for the same reason when it changes the time length.
+
+`validate_store()` reports a recording whose capture or annotation lies
+outside the samples, whose sample indexes are not integers, or whose last
+capture has a `core:sample_count` that does not end at the last sample. Export
+applies the same sample-span checks unless `force=True`. Export has additional
+requirements. Declare `core:datatype`, select a layout representable in SigMF,
+and check the export plan for metadata or arrays that the export would omit.
+
 A shared capture must pass the checks that `validate_store()` applies. Its
 `core:sample_start` must be a nonnegative integer that does not precede the
 start of the last stored capture, and the capture must satisfy the SigMF
@@ -940,8 +953,17 @@ JSON metadata and invalidate the recording, collection, and root digests they
 affect. `set_global_field()` rejects the `sigmf-zarr` storage fields, which the
 recording maintains from its sample array. It also rejects a value that
 violates the SigMF schema that `validate_store()` applies, such as a string
-`core:sample_rate`. Updates to `core:extensions` retain one canonical
-SigMF-Zarr declaration and preserve other namespace declarations.
+`core:sample_rate`. It also rejects a `core:sha512` that is not exactly 128
+hexadecimal digits, and a `core:offset` that leaves a stored capture or
+annotation outside the samples. Updates to `core:extensions` retain one
+canonical SigMF-Zarr declaration and preserve other namespace declarations.
+
+Creation applies the SigMF schema and the sample-span checks of
+`validate_store()` to the initial captures, annotations, and global metadata,
+using the initial time length. It reads no samples. Writes of per-item metadata
+reject an item capture or annotation that lies outside the item's samples. The
+setters check only what they write, so `update_sha512()` and `clear_sha512()`
+still work on a recording whose captures are already invalid.
 
 Recording and collection names must identify immediate child groups. Names
 must be nonempty and must not contain path separators, `.` or `..` path

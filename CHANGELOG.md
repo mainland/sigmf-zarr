@@ -135,6 +135,10 @@ complete.
   validation issue, and continue validating. A write through `local://` or
   `simplecache::file://` changes such a file in place, including its other
   names outside the store.
+- Reject an unbatched `append_samples()` call without `capture` and a
+  `set_samples()` call that changes the time length when the last capture has
+  an explicit `core:sample_count`, because the count would no longer end at
+  the last sample. Pass `capture=` to append.
 - Maintain logical sample, metadata, recording, collection, and store SHA-512
   hashes that do not depend on the physical Zarr encoding. Array hashes cover
   fixed logical slabs, so verification decodes each chunk once. The store hash
@@ -155,6 +159,16 @@ complete.
   `extensions/` or `indexes/` group, an array under `recordings/` or
   `collections/`, a non-object `integrity` attribute, a non-string index
   `unit`, and symbolic links below the root of a local store.
+- Report a non-integer `core:offset`, `core:sample_start`, or
+  `core:sample_count`, a capture or annotation outside the samples, and a
+  last capture whose `core:sample_count` does not end at the last sample.
+  Validation checks a batched recording after projection onto each item.
+  Default export also requires a declared datatype, a representable signal
+  layout, and a lossless export plan.
+- Apply the SigMF schema and the same sample-span checks when creating a
+  recording, and reject a `core:sha512` that is not exactly 128 hexadecimal
+  digits, a `core:offset` that leaves stored spans outside the samples, and
+  per-item captures and annotations outside the item's samples.
 - Report `MemoryError` during validation as an issue. The optional
   `max_array_bytes` argument of `validate_store()` and the
   `--max-array-bytes` option of `sigmf-zarr store validate` skip hash

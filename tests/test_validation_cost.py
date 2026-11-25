@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -162,19 +163,23 @@ def test_validation_skips_item_metadata_chunks_over_limit(
     original = SigMFRecording._validate_item_metadata_entries
 
     def counted(
-        self: SigMFRecording, *, max_text_bytes: int | None = None
+        self: SigMFRecording,
+        *,
+        max_text_bytes: int | None = None,
+        on_entry: Callable[[int, JSONObject], None] | None = None,
     ) -> bool:
         """Record each entry scan.
 
         Args:
             self: Recording being validated.
             max_text_bytes: Text limit passed by validation.
+            on_entry: Per-entry check passed by validation.
 
         Returns:
             Whether every entry was checked.
         """
         calls.append(max_text_bytes)
-        return original(self, max_text_bytes=max_text_bytes)
+        return original(self, max_text_bytes=max_text_bytes, on_entry=on_entry)
 
     monkeypatch.setattr(
         SigMFRecording, "_validate_item_metadata_entries", counted
