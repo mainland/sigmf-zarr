@@ -29,6 +29,10 @@ from zarr.core.group import Group
 from zarr.core.sync import sync
 
 from sigmf_zarr._consolidated import members, without_consolidated_metadata
+from sigmf_zarr._sample_spans import (
+    _metadata_integer,
+    _validate_sample_metadata,
+)
 from sigmf_zarr._text import escape_text
 from sigmf_zarr.export_plan import (
     validate_sigmf_collection_schema,
@@ -42,6 +46,7 @@ from sigmf_zarr.integrity import (
 )
 from sigmf_zarr.json import JSONObject, JSONValue, json_value
 from sigmf_zarr.readonly import ReadOnlyArray, ReadOnlyGroup
+from sigmf_zarr.signals import project_item_metadata, sort_signal_metadata
 from sigmf_zarr.store import SigMFRecording, SigMFZarrStore
 from sigmf_zarr.store._backend import backend_store
 from sigmf_zarr.store._collection import _reject_derived_streams
@@ -753,10 +758,29 @@ def _recording_layout_issues(
                         "index 'unit' attribute must be a string",
                     )
                 )
+    metadata_issue = _core_metadata_issue(path, recording)
+    if metadata_issue is not None:
+        issues.append(metadata_issue)
+    return issues
+
+
+def _core_metadata_issue(
+    path: str, recording: SigMFRecording
+) -> ValidationIssue | None:
+    """Check shared metadata against the schema, then against the samples.
+
+    Args:
+        path: Logical recording path.
+        recording: Opened recording.
+
+    Returns:
+        Schema issue, or else the first sample-span issue, or None.
+    """
     schema_issue = _sigmf_schema_issue(path, recording)
     if schema_issue is not None:
-        issues.append(schema_issue)
-    return issues
+        return schema_issue
+    # Span checks assume metadata that satisfies the schema.
+    return _sample_span_issue(path, recording)
 
 
 def _json_path(parts: Iterable[str | int]) -> str:
@@ -824,6 +848,142 @@ def _sigmf_schema_issue(
             return ValidationIssue(
                 path, f"metadata does not satisfy the SigMF schema: {detail}"
             )
+    return None
+
+
+def _batched_shared_span_issue(recording: SigMFRecording) -> str | None:
+    """Check the shared metadata of a batched recording.
+
+    Shared capture starts index items, not time samples, so they are not
+    compared with the time length. Each item projects them onto its own time
+    axis.
+
+    Args:
+        recording: Opened batched recording.
+
+    Returns:
+        Message for the first violation, or None.
+    """  # pydoclint noqa: DOC501, DOC503
+    try:
+        offset = _metadata_integer(
+            recording.global_metadata.get("core:offset", 0),
+            field="core:offset",
+            label="global metadata",
+        )
+        if offset < 0:
+            raise ValueError("core:offset must be nonnegative")
+        for index, capture in enumerate(recording.captures):
+            label = f"capture {index}"
+            start = _metadata_integer(
+                capture.get("core:sample_start"),
+                field="core:sample_start",
+                label=label,
+            )
+            if start < 0:
+                raise ValueError(f"{label} has negative core:sample_start")
+            if "core:sample_count" in capture:
+                _metadata_integer(
+                    capture["core:sample_count"],
+                    field="core:sample_count",
+                    label=label,
+                )
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _item_span_check(
+    recording: SigMFRecording,
+) -> Callable[[int, JSONObject], None]:
+    """Return a per-entry check of projected sample spans.
+
+    Args:
+        recording: Opened batched recording.
+
+    Returns:
+        Function that raises `ValueError` for an entry that export rejects.
+    """
+    shared = recording.metadata()
+
+    def check(item: int, entry: JSONObject) -> None:
+        _check_item_span(recording, shared, item, entry)
+
+    return check
+
+
+def _check_item_span(
+    recording: SigMFRecording,
+    shared: JSONObject,
+    item: int,
+    entry: JSONObject,
+) -> None:
+    """Check one batch item's projected metadata against the time length.
+
+    Args:
+        recording: Opened batched recording.
+        shared: Shared recording metadata.
+        item: Item position.
+        entry: Decoded per-item metadata bundle.
+
+    Raises:
+        ValueError: If export of the item would reject its sample spans.
+    """
+    try:
+        resolved = SigMFRecording._resolve_item_entry(shared, entry)
+        metadata = sort_signal_metadata(
+            project_item_metadata(resolved, shared, entry, item)
+        )
+        _validate_sample_metadata(
+            cast(JSONObject, metadata["global"]),
+            cast(list[JSONObject], metadata["captures"]),
+            cast(list[JSONObject], metadata["annotations"]),
+            sample_count=recording.sample_count,
+        )
+    except ValueError as exc:
+        raise ValueError(f"item {item}: {exc}") from exc
+
+
+def _sample_span_issue(
+    path: str, recording: SigMFRecording
+) -> ValidationIssue | None:
+    """Check sample indexes in shared metadata against the samples.
+
+    Reports the problems that make export refuse a recording without
+    `force=True`. An unbatched recording is checked in full. A batched
+    recording is checked here for its shared metadata, and per item by
+    `_item_metadata_issues()` when it has per-item metadata. Without per-item
+    metadata, one item per applicable shared capture stands for all items.
+
+    Args:
+        path: Logical recording path.
+        recording: Opened recording.
+
+    Returns:
+        Issue for the first violation, or None.
+    """
+    try:
+        if not recording.batched:
+            _validate_sample_metadata(
+                recording.global_metadata,
+                recording.captures,
+                recording.annotations,
+                sample_count=recording.sample_count,
+            )
+            return None
+        message = _batched_shared_span_issue(recording)
+        if message is not None:
+            return ValidationIssue(path, message)
+        if not recording.has_item_metadata and len(recording) > 0:
+            shared = recording.metadata()
+            starts = {0} | {
+                cast(int, capture["core:sample_start"])
+                for capture in recording.captures
+            }
+            for item in sorted(starts):
+                if item < len(recording):
+                    _check_item_span(recording, shared, item, {})
+    except ValueError as exc:
+        return ValidationIssue(path, _issue_message(exc))
     return None
 
 
@@ -1019,9 +1179,14 @@ def _item_metadata_issues(
                     f"max_array_bytes={max_array_bytes}",
                 )
             ], False
+    on_entry = (
+        _item_span_check(recording)
+        if _batched_shared_span_issue(recording) is None
+        else None
+    )
     try:
         complete = recording._validate_item_metadata_entries(
-            max_text_bytes=max_array_bytes
+            max_text_bytes=max_array_bytes, on_entry=on_entry
         )
     except ValueError as exc:
         return [ValidationIssue(path, _issue_message(exc))], True

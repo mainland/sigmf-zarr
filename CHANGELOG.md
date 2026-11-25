@@ -159,6 +159,12 @@ complete.
   `extensions/` or `indexes/` group, an array under `recordings/` or
   `collections/`, a non-object `integrity` attribute, a non-string index
   `unit`, and symbolic links below the root of a local store.
+- Report a non-integer `core:offset`, `core:sample_start`, or
+  `core:sample_count`, a capture or annotation outside the samples, and a
+  last capture whose `core:sample_count` does not end at the last sample.
+  Validation checks a batched recording after projection onto each item.
+  Default export also requires a declared datatype, a representable signal
+  layout, and a lossless export plan.
 - Report `MemoryError` during validation as an issue. The optional
   `max_array_bytes` argument of `validate_store()` and the
   `--max-array-bytes` option of `sigmf-zarr store validate` skip hash

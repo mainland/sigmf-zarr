@@ -517,6 +517,13 @@ of the last sample. `append_samples()` raises `ValueError` before any write in
 that case, so pass `capture=` to describe the appended segment. `set_samples()`
 raises `ValueError` for the same reason when it changes the time length.
 
+`validate_store()` reports a recording whose capture or annotation lies
+outside the samples, whose sample indexes are not integers, or whose last
+capture has a `core:sample_count` that does not end at the last sample. Export
+applies the same sample-span checks unless `force=True`. Export has additional
+requirements. Declare `core:datatype`, select a layout representable in SigMF,
+and check the export plan for metadata or arrays that the export would omit.
+
 A shared capture must pass the checks that `validate_store()` applies. Its
 `core:sample_start` must be a nonnegative integer that does not precede the
 start of the last stored capture, and the capture must satisfy the SigMF

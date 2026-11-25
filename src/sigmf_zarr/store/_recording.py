@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import warnings
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -1395,7 +1395,10 @@ class SigMFRecording:
             self._validate_item_metadata_entries()
 
     def _validate_item_metadata_entries(
-        self, *, max_text_bytes: int | None = None
+        self,
+        *,
+        max_text_bytes: int | None = None,
+        on_entry: Callable[[int, JSONObject], None] | None = None,
     ) -> bool:
         """Validate stored per-item JSON entries in item order.
 
@@ -1409,6 +1412,8 @@ class SigMFRecording:
         Args:
             max_text_bytes: Greatest total UTF-8 size of the entries to decode,
                 or ``None`` for no limit.
+            on_entry: Optional check called with each item position and its
+                decoded entry. It may raise `ValueError`.
 
         Returns:
             True if every entry was validated, or False if the entries hold
@@ -1435,10 +1440,12 @@ class SigMFRecording:
                     )
                     if text_bytes > max_text_bytes:
                         return False
-                type(self)._decode_item_metadata_entry(
+                entry = type(self)._decode_item_metadata_entry(
                     raw,
                     item_index=start + offset,
                 )
+                if on_entry is not None:
+                    on_entry(start + offset, entry)
         return True
 
     def _validate_channel_metadata_groups(self) -> None:
@@ -3036,24 +3043,39 @@ class SigMFRecording:
             else ["{}"] * len(positions)
         )
         shared = self.metadata()
-        shared_global = cast(JSONObject, shared.get("global", {}))
         for item, raw in zip(positions, encoded, strict=True):
             entry = type(self)._decode_item_metadata_entry(
                 raw, item_index=item
             )
-            metadata: JSONObject = {
-                "global": {
-                    **shared_global,
-                    **cast(JSONObject, entry.get("global", {})),
-                }
+            yield item, self._resolve_item_entry(shared, entry)
+
+    @staticmethod
+    def _resolve_item_entry(
+        shared: JSONObject, entry: JSONObject
+    ) -> JSONObject:
+        """Resolve shared metadata and one decoded per-item bundle.
+
+        Args:
+            shared: Shared recording metadata.
+            entry: Decoded per-item metadata bundle.
+
+        Returns:
+            Resolved `global`, `captures`, and `annotations`. The result shares
+            nested objects with the arguments, so callers must not modify it.
+        """
+        metadata: JSONObject = {
+            "global": {
+                **cast(JSONObject, shared.get("global", {})),
+                **cast(JSONObject, entry.get("global", {})),
             }
-            for key in ("captures", "annotations"):
-                common = cast(list[JSONValue], shared.get(key, []))
-                local = cast(list[JSONValue], entry.get(key, []))
-                # Reuse the shared list when the item adds nothing, so the cost
-                # per item does not grow with shared annotations.
-                metadata[key] = [*common, *local] if local else common
-            yield item, metadata
+        }
+        for key in ("captures", "annotations"):
+            common = cast(list[JSONValue], shared.get(key, []))
+            local = cast(list[JSONValue], entry.get(key, []))
+            # Reuse the shared list when the item adds nothing, so the cost per
+            # item does not grow with shared annotations.
+            metadata[key] = [*common, *local] if local else common
+        return metadata
 
     def channel_metadata(
         self, channel_index: int | np.integer[Any]
