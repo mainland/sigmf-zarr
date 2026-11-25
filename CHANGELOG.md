@@ -135,6 +135,10 @@ complete.
   validation issue, and continue validating. A write through `local://` or
   `simplecache::file://` changes such a file in place, including its other
   names outside the store.
+- Reject an unbatched `append_samples()` call without `capture` and a
+  `set_samples()` call that changes the time length when the last capture has
+  an explicit `core:sample_count`, because the count would no longer end at
+  the last sample. Pass `capture=` to append.
 - Maintain logical sample, metadata, recording, collection, and store SHA-512
   hashes that do not depend on the physical Zarr encoding. Array hashes cover
   fixed logical slabs, so verification decodes each chunk once. The store hash

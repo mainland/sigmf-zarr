@@ -511,6 +511,12 @@ leading `item` axis and `core:sample_start` defaults to the old item count.
 A shared capture timestamp applies only to the item at that offset. It does
 not establish timestamps for later items.
 
+When the last capture of an unbatched recording has an explicit
+`core:sample_count`, an append without `capture` would leave that count short
+of the last sample. `append_samples()` raises `ValueError` before any write in
+that case, so pass `capture=` to describe the appended segment. `set_samples()`
+raises `ValueError` for the same reason when it changes the time length.
+
 A shared capture must pass the checks that `validate_store()` applies. Its
 `core:sample_start` must be a nonnegative integer that does not precede the
 start of the last stored capture, and the capture must satisfy the SigMF
