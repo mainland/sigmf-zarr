@@ -217,7 +217,8 @@ def import_panoradio_dataset(
         batch_size: Maximum number of items per sample conversion and append.
         global_metadata: Optional global metadata. Source dataset, datatype,
             and sample rate values take precedence over supplied values.
-        sample_chunks: Optional sample-array chunk shape.
+        sample_chunks: Optional sample-array chunk shape. The three elements
+            cover the item, I/Q component, and time axes, in that order.
         sample_shards: Optional sample-array shard shape.
         automatic_sharding: Whether to derive format-3 shards when explicit
             shards are not supplied.
