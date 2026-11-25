@@ -453,7 +453,9 @@ Shared and per-item annotations retain time-sample coordinates. Before an
 append writes samples or metadata, it validates the projected SigMF schema
 and sample spans of the new items and any existing items affected by the new
 shared capture. For an unbatched recording, it checks the captures and
-annotations against the proposed time length.
+annotations against the proposed time length. If a replacement changes the
+time length, `set_samples()` also checks the recording metadata against the
+proposed length before writing samples.
 
 For independently acquired items, `append_samples(..., item_captures=...)`
 accepts one capture list or `None` per appended item. Each list is stored in

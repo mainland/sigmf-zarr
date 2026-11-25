@@ -522,6 +522,10 @@ When the last capture of an unbatched recording has an explicit
 of the last sample. `append_samples()` raises `ValueError` before any write in
 that case, so pass `capture=` to describe the appended segment. `set_samples()`
 raises `ValueError` for the same reason when it changes the time length.
+Before replacing samples at a different time length, `set_samples()` also
+checks the existing metadata against the proposed length. If a capture or
+annotation extends beyond the proposed samples, `set_samples()` raises
+`ValueError` before any write.
 
 `validate_store()` reports a recording whose capture or annotation lies
 outside the samples, whose sample indexes are not integers, or whose last

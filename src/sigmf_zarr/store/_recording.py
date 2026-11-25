@@ -3955,6 +3955,9 @@ class SigMFRecording:
     def set_samples(self, samples: npt.ArrayLike) -> None:
         """Set the full sample array for an unbatched recording.
 
+        A time length change checks existing metadata against the proposed time
+        length before writing.
+
         Args:
             samples: Full sample array to write.
 
@@ -3964,7 +3967,8 @@ class SigMFRecording:
                 axis is empty, the samples are not numeric or cannot be stored
                 in the sample dtype without changing a value, or the time
                 length changes while the last capture has an explicit
-                `core:sample_count`.
+                `core:sample_count` or the existing metadata would be invalid
+                at the proposed length.
         """
         if self.batched:
             raise ValueError(
@@ -3997,6 +4001,11 @@ class SigMFRecording:
             raise ValueError("The time axis must contain at least one sample")
         if new_time_length != old_time_length:
             self._reject_stale_capture_count("Changing the time length")
+            _check_signal_metadata(
+                cast(JSONObject, self.metadata()),
+                name="recording metadata",
+                sample_count=new_time_length,
+            )
         sample_array = _exact_samples(sample_array, self._samples_array.dtype)
         with self._length_change_rollback(values_replaced=True):
             if new_time_length != old_time_length:

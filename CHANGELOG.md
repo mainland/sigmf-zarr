@@ -142,6 +142,9 @@ complete.
   `set_samples()` call that changes the time length when the last capture has
   an explicit `core:sample_count`, because the count would no longer end at
   the last sample. Pass `capture=` to append.
+- Check existing metadata against the proposed time length before
+  `set_samples()` changes that length. Reject a replacement that would place
+  a capture or annotation outside the samples.
 - Maintain logical sample, metadata, recording, collection, and store SHA-512
   hashes that do not depend on the physical Zarr encoding. Array hashes cover
   fixed logical slabs, so verification decodes each chunk once. The store hash
