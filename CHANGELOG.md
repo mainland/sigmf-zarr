@@ -162,6 +162,8 @@ complete.
 - Check projected per-item metadata against the SigMF schema during managed
   writes and store validation. Require an explicit start for every per-item
   capture. Check shared and per-item annotations when `core:offset` changes.
+- Verify declared per-item `core:sha512` values during store validation and
+  reject malformed digest lengths in managed per-item metadata writes.
 - Report a non-integer `core:offset`, `core:sample_start`, or
   `core:sample_count`, a capture or annotation outside the samples, and a
   last capture whose `core:sample_count` does not end at the last sample.
