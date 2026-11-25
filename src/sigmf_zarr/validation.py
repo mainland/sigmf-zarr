@@ -14,6 +14,7 @@ from collections.abc import (
     Iterator,
     Mapping,
 )
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from os import PathLike
@@ -30,7 +31,7 @@ from zarr.core.sync import sync
 
 from sigmf_zarr._consolidated import members, without_consolidated_metadata
 from sigmf_zarr._sample_spans import (
-    _metadata_integer,
+    _validate_batched_shared_spans,
     _validate_sample_metadata,
 )
 from sigmf_zarr._text import escape_text
@@ -851,47 +852,6 @@ def _sigmf_schema_issue(
     return None
 
 
-def _batched_shared_span_issue(recording: SigMFRecording) -> str | None:
-    """Check the shared metadata of a batched recording.
-
-    Shared capture starts index items, not time samples, so they are not
-    compared with the time length. Each item projects them onto its own time
-    axis.
-
-    Args:
-        recording: Opened batched recording.
-
-    Returns:
-        Message for the first violation, or None.
-    """  # pydoclint noqa: DOC501, DOC503
-    try:
-        offset = _metadata_integer(
-            recording.global_metadata.get("core:offset", 0),
-            field="core:offset",
-            label="global metadata",
-        )
-        if offset < 0:
-            raise ValueError("core:offset must be nonnegative")
-        for index, capture in enumerate(recording.captures):
-            label = f"capture {index}"
-            start = _metadata_integer(
-                capture.get("core:sample_start"),
-                field="core:sample_start",
-                label=label,
-            )
-            if start < 0:
-                raise ValueError(f"{label} has negative core:sample_start")
-            if "core:sample_count" in capture:
-                _metadata_integer(
-                    capture["core:sample_count"],
-                    field="core:sample_count",
-                    label=label,
-                )
-    except ValueError as exc:
-        return str(exc)
-    return None
-
-
 def _item_span_check(
     recording: SigMFRecording,
 ) -> Callable[[int, JSONObject], None]:
@@ -970,9 +930,9 @@ def _sample_span_issue(
                 sample_count=recording.sample_count,
             )
             return None
-        message = _batched_shared_span_issue(recording)
-        if message is not None:
-            return ValidationIssue(path, message)
+        _validate_batched_shared_spans(
+            recording.global_metadata, recording.captures
+        )
         if not recording.has_item_metadata and len(recording) > 0:
             shared = recording.metadata()
             starts = {0} | {
@@ -1179,11 +1139,13 @@ def _item_metadata_issues(
                     f"max_array_bytes={max_array_bytes}",
                 )
             ], False
-    on_entry = (
-        _item_span_check(recording)
-        if _batched_shared_span_issue(recording) is None
-        else None
-    )
+    on_entry = None
+    with suppress(ValueError):
+        # Malformed shared metadata is reported by the shared check.
+        _validate_batched_shared_spans(
+            recording.global_metadata, recording.captures
+        )
+        on_entry = _item_span_check(recording)
     try:
         complete = recording._validate_item_metadata_entries(
             max_text_bytes=max_array_bytes, on_entry=on_entry

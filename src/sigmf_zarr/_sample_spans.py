@@ -83,6 +83,48 @@ def _validate_sample_span(
     return end
 
 
+def _validate_batched_shared_spans(
+    global_info: JSONObject, captures: Sequence[JSONObject]
+) -> None:
+    """Validate the shared metadata of a batched recording.
+
+    Shared capture starts index items, not time samples, so they are not
+    compared with the time length. Each item projects them onto its own time
+    axis.
+
+    Args:
+        global_info: Shared global metadata with an optional `core:offset`.
+        captures: Shared capture entries.
+
+    Raises:
+        ValueError: If `core:offset` is not a nonnegative integer, a capture
+            start is not a nonnegative integer, or a capture count is not an
+            integer.
+    """
+    offset = _metadata_integer(
+        global_info.get("core:offset", 0),
+        field="core:offset",
+        label="global metadata",
+    )
+    if offset < 0:
+        raise ValueError("core:offset must be nonnegative")
+    for index, capture in enumerate(captures):
+        label = f"capture {index}"
+        start = _metadata_integer(
+            capture.get("core:sample_start"),
+            field="core:sample_start",
+            label=label,
+        )
+        if start < 0:
+            raise ValueError(f"{label} has negative core:sample_start")
+        if "core:sample_count" in capture:
+            _metadata_integer(
+                capture["core:sample_count"],
+                field="core:sample_count",
+                label=label,
+            )
+
+
 def _validate_sample_metadata(
     global_info: JSONObject,
     captures: Sequence[JSONObject],

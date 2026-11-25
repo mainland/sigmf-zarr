@@ -7,6 +7,7 @@ import pytest
 
 from sigmf_zarr.json import JSONValue
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
+from tests.testdata import plant_metadata
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -53,8 +54,8 @@ def test_invalid_append_offset_preserves_samples(
             "rec",
             sample_shape=(4,),
             sample_axes=("time",),
-            global_metadata={"core:offset": offset},
         )
+        plant_metadata(recording, global_metadata={"core:offset": offset})
         before = recording.metadata()
         with pytest.raises(ValueError, match="core:offset"):
             recording.append_samples(np.ones(2), capture={})

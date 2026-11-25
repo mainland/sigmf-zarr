@@ -165,6 +165,10 @@ complete.
   Validation checks a batched recording after projection onto each item.
   Default export also requires a declared datatype, a representable signal
   layout, and a lossless export plan.
+- Apply the SigMF schema and the same sample-span checks when creating a
+  recording, and reject a `core:sha512` that is not exactly 128 hexadecimal
+  digits, a `core:offset` that leaves stored spans outside the samples, and
+  per-item captures and annotations outside the item's samples.
 - Report `MemoryError` during validation as an issue. The optional
   `max_array_bytes` argument of `validate_store()` and the
   `--max-array-bytes` option of `sigmf-zarr store validate` skip hash

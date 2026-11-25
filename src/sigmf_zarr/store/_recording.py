@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import warnings
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -46,6 +47,11 @@ from sigmf_zarr._dtype import (
     is_logical_sample_dtype,
     is_numeric_sample_dtype,
     logical_sample_dtype,
+)
+from sigmf_zarr._sample_spans import (
+    _validate_batched_shared_spans,
+    _validate_sample_metadata,
+    _validate_sample_span,
 )
 from sigmf_zarr.export_plan import validate_sigmf_schema
 from sigmf_zarr.indexes import (
@@ -234,6 +240,7 @@ def _check_sigmf_schema(
     captures: list[JSONValue],
     *,
     name: str,
+    annotations: list[JSONValue] | None = None,
 ) -> None:
     """Check metadata fields against the schema that validation applies.
 
@@ -246,6 +253,7 @@ def _check_sigmf_schema(
         global_fields: Global fields to check.
         captures: Ordered capture records to check.
         name: Metadata name for error messages.
+        annotations: Annotation records to check, or `None` for none.
 
     Raises:
         ValueError: If the fields violate the SigMF schema.
@@ -253,7 +261,7 @@ def _check_sigmf_schema(
     document: JSONObject = {
         "global": {"core:datatype": "rf32_le", **global_fields},
         "captures": captures,
-        "annotations": [],
+        "annotations": annotations or [],
     }
     with warnings.catch_warnings():
         # sigmf warns about undeclared namespaces, which SigMF-Zarr permits.
@@ -262,6 +270,28 @@ def _check_sigmf_schema(
             validate_sigmf_schema(document)
         except ValueError as exc:
             raise ValueError(f"Invalid {name}: {exc}") from exc
+
+
+_SHA512_DIGEST = re.compile(r"[0-9a-fA-F]{128}")
+"""Exactly 128 hexadecimal digits, which the schema pattern does not anchor."""
+
+
+def _check_sha512_digest(value: object) -> None:
+    """Require `core:sha512` to be exactly 128 hexadecimal digits.
+
+    The SigMF schema pattern has no end anchor, so it accepts trailing text.
+
+    Args:
+        value: Proposed `core:sha512` value.
+
+    Raises:
+        ValueError: If `value` is a string that is not exactly 128 hexadecimal
+            digits. Other types are left to the schema.
+    """
+    if isinstance(value, str) and _SHA512_DIGEST.fullmatch(value) is None:
+        raise ValueError(
+            f"{SHA512_KEY!r} must be exactly 128 hexadecimal digits"
+        )
 
 
 class SigMFRecording:
@@ -704,6 +734,13 @@ class SigMFRecording:
         recording_annotations = json_object_list(
             annotations or [], name="annotations"
         )
+        type(self)._check_creation_metadata(
+            global_metadata or {},
+            recording_captures,
+            recording_annotations,
+            batched=batched,
+            sample_count=sample_shape[normalized_axes.index("time")],
+        )
         group = self._store._recordings_group.create_group(self.name)
         chunk_shape = sample_chunks or type(self)._default_creation_chunks(
             sample_dtype,
@@ -755,6 +792,58 @@ class SigMFRecording:
                 "annotations": recording_annotations,
             }
         )
+
+    @classmethod
+    def _check_creation_metadata(
+        cls,
+        global_metadata: JSONObject,
+        captures: list[JSONObject],
+        annotations: list[JSONObject],
+        *,
+        batched: bool,
+        sample_count: int,
+    ) -> None:
+        """Apply the schema and sample-span checks of validation.
+
+        Args:
+            global_metadata: Caller global metadata.
+            captures: Caller captures.
+            annotations: Caller annotations.
+            batched: Whether the recording has an item axis.
+            sample_count: Initial time length. A batched recording starts with
+                no items, so only its shared fields are checked.
+
+        Raises:
+            ValueError: If the metadata violates the SigMF schema, or a span
+                lies outside the samples. Export would refuse such a recording.
+        """
+        fields = {
+            key: value
+            for key, value in global_metadata.items()
+            if key != "core:extensions"
+            and not key.startswith(
+                f"{SigMFRecording.ZARR_EXTENSION_NAMESPACE}:"
+            )
+        }
+        _check_sigmf_schema(
+            fields,
+            cast(list[JSONValue], captures),
+            name="creation metadata",
+            annotations=cast(list[JSONValue], annotations),
+        )
+        _check_sha512_digest(fields.get(SHA512_KEY))
+        try:
+            if batched:
+                _validate_batched_shared_spans(global_metadata, captures)
+            else:
+                _validate_sample_metadata(
+                    global_metadata,
+                    captures,
+                    annotations,
+                    sample_count=sample_count,
+                )
+        except ValueError as exc:
+            raise ValueError(f"Invalid creation metadata: {exc}") from exc
 
     @staticmethod
     def _largest_divisor_at_most(value: int, limit: int) -> int:
@@ -2444,12 +2533,45 @@ class SigMFRecording:
         _check_sigmf_schema(
             {key: normalized_value}, [], name=f"global metadata {key!r}"
         )
+        if key == SHA512_KEY:
+            _check_sha512_digest(normalized_value)
+        if key == "core:offset":
+            self._check_offset_change(normalized_value)
         self._invalidate_integrity(metadata=True)
         metadata = dict(self.global_metadata)
         if key in self._SHA512_ENCODING_FIELDS:
             metadata.pop(SHA512_KEY, None)
         metadata[key] = normalized_value
         self._raw_group.attrs["global"] = metadata
+
+    def _check_offset_change(self, offset: JSONValue) -> None:
+        """Check the stored spans against a new `core:offset`.
+
+        Only the spans are checked, not the whole document, so a recording that
+        is already invalid elsewhere stays editable.
+
+        Args:
+            offset: Proposed `core:offset`.
+
+        Raises:
+            ValueError: If the stored captures or annotations no longer lie
+                within the samples at the new offset.
+        """
+        metadata = {**self.global_metadata, "core:offset": offset}
+        try:
+            if self.batched:
+                _validate_batched_shared_spans(metadata, self.captures)
+            else:
+                _validate_sample_metadata(
+                    metadata,
+                    self.captures,
+                    self.annotations,
+                    sample_count=self.sample_count,
+                )
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid global metadata 'core:offset': {exc}"
+            ) from exc
 
     def clear_sha512(self) -> None:
         """Remove ``core:sha512`` after unmanaged sample data changes."""
@@ -2606,12 +2728,56 @@ class SigMFRecording:
             )
         return normalized
 
-    @classmethod
+    def _item_spans(self) -> tuple[int, JSONValue]:
+        """Return the time length and shared offset that bound item spans.
+
+        Returns:
+            Time length and shared `core:offset`.
+        """
+        return self.sample_count, self.global_metadata.get("core:offset", 0)
+
+    @staticmethod
+    def _check_item_spans(
+        entry: JSONObject,
+        *,
+        spans: tuple[int, JSONValue],
+        name: str,
+    ) -> None:
+        """Check per-item captures and annotations against the time length.
+
+        This operation raises `ValueError` if an item capture or annotation
+        lies outside the item's samples or has a non-integer index or count.
+
+        Args:
+            entry: Normalized per-item metadata bundle.
+            spans: Time length and shared `core:offset` from `_item_spans()`.
+            name: Human-readable bundle name for errors.
+        """
+        sample_count, shared_offset = spans
+        item_global = cast(JSONObject, entry.get("global", {}))
+        offset = item_global.get("core:offset", shared_offset)
+        if type(offset) is not int:
+            # Validation reports a malformed shared offset.
+            return
+        for kind in ("captures", "annotations"):
+            for index, span in enumerate(
+                cast(list[JSONObject], entry.get(kind, []))
+            ):
+                _validate_sample_span(
+                    span,
+                    sample_count=sample_count,
+                    label=f"{name} {kind[:-1]} {index}",
+                    sample_offset=offset,
+                )
+
     def _encode_item_metadata(
-        cls,
+        self,
         values: Sequence[JSONObject | None],
     ) -> list[str]:
         """Encode per-item metadata bundles as canonical JSON strings.
+
+        This operation raises `ValueError` if a bundle is invalid or has a span
+        outside the item's samples.
 
         Args:
             values: Item metadata bundles.
@@ -2620,16 +2786,15 @@ class SigMFRecording:
             Compact JSON object strings in item order.
         """
         return [
-            cls._encode_item_metadata_entry(
+            self._encode_item_metadata_entry(
                 value,
                 item_index=index,
             )
             for index, value in enumerate(values)
         ]
 
-    @classmethod
     def _encode_item_metadata_entry(
-        cls,
+        self,
         value: JSONObject | None,
         *,
         item_index: int,
@@ -2643,13 +2808,15 @@ class SigMFRecording:
         Returns:
             Canonical compact JSON object string.
         """
+        name = f"item_metadata[{item_index}]"
+        entry = type(self)._normalize_item_metadata_entry(value, name=name)
+        type(self)._check_item_spans(
+            entry, spans=self._item_spans(), name=name
+        )
         # Canonical JSON prevents insignificant formatting differences from
         # changing logical metadata hashes.
         return json.dumps(
-            cls._normalize_item_metadata_entry(
-                value,
-                name=f"item_metadata[{item_index}]",
-            ),
+            entry,
             allow_nan=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -2778,7 +2945,7 @@ class SigMFRecording:
                 f"Expected metadata for {len(self)} items, got {len(values)}"
             )
         encoded = np.asarray(
-            type(self)._encode_item_metadata(values),
+            self._encode_item_metadata(values),
             dtype=object,
         )
         array = self._create_item_metadata_array(
@@ -2815,7 +2982,7 @@ class SigMFRecording:
                 "item_metadata is only supported for batched recordings"
             )
         normalized_index = self._item_position(item_index)
-        encoded = type(self)._encode_item_metadata_entry(
+        encoded = self._encode_item_metadata_entry(
             value,
             item_index=normalized_index,
         )
@@ -2865,7 +3032,7 @@ class SigMFRecording:
             )
         encoded = np.asarray(
             [
-                type(self)._encode_item_metadata_entry(
+                self._encode_item_metadata_entry(
                     value,
                     item_index=item_index,
                 )
@@ -3312,7 +3479,7 @@ class SigMFRecording:
             return (
                 None
                 if item_metadata is None
-                else type(self)._encode_item_metadata(item_metadata)
+                else self._encode_item_metadata(item_metadata)
             )
         shared_offset = self.global_metadata.get("core:offset", 0)
         encoded = []
