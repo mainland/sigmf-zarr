@@ -43,6 +43,7 @@ from sigmf_zarr._import_target import (
     open_import_store,
     remove_new_store_on_failure,
 )
+from sigmf_zarr._path_ownership import remove_if_same
 from sigmf_zarr._sample_spans import (
     _metadata_integer,
     _validate_sample_metadata,
@@ -952,17 +953,18 @@ def _publish_new_file(source: Path, target: Path) -> None:
         target: Final path.
 
     Raises:
-        OSError: If publication fails for another reason.
+        OSError: If publication fails or hard links are unavailable.
     """
     try:
         os.link(source, target)
     except OSError as exc:
         if exc.errno not in _NO_HARD_LINK_ERRNOS:
             raise
-        # Without hard links, claim the name exclusively and then replace only
-        # that empty placeholder.
-        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        source.replace(target)
+        raise OSError(
+            errno.ENOTSUP,
+            "Atomic no-overwrite publication requires hard-link support",
+            str(target),
+        ) from exc
 
 
 def _publish_new_sigmf_pair(
@@ -974,8 +976,9 @@ def _publish_new_sigmf_pair(
 ) -> None:
     """Publish a SigMF metadata/data pair at paths that must not exist.
 
-    This operation raises `FileExistsError` if an entry exists at either final
-    path. A data file published by this call is removed again.
+    This operation raises `FileExistsError` if either final path exists. A data
+    file published by this call is removed only while it retains the published
+    identity.
 
     This operation raises `OSError` if publication fails for another reason.
 
@@ -994,13 +997,14 @@ def _publish_new_sigmf_pair(
     _publish_new_file(tmp_data, data_path)
     try:
         _publish_new_file(tmp_meta, meta_path)
-    except BaseException:
-        # Remove the data file only while it is still the one published here.
-        try:
-            if os.path.samestat(data_path.lstat(), data_identity):
-                data_path.unlink()
-        except FileNotFoundError:
-            pass
+    except BaseException as exc:
+        remove_if_same(
+            data_path,
+            data_identity,
+            exc,
+            remove=Path.unlink,
+            kind="published SigMF data file",
+        )
         raise
 
 

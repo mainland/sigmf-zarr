@@ -247,7 +247,9 @@ complete.
 - Write archive members with UID and GID 0, empty owner names, fixed modes, and
   modification time 0, so identical exports produce identical archives.
 - Without `overwrite`, treat a dangling symbolic link as an existing export
-  target, and never replace a target created while export runs.
+  target, and never replace a target created while export runs. Require hard
+  links for atomic no-overwrite publication, and retain a competing data file
+  at a named recovery path if it replaces the export's file during cleanup.
 - Plan exports without writing output, and project explicitly selected indexes
   into the `sigmf-zarr-indexes` extension. Planning raises `KeyError` for a
   missing recording, as export does.
@@ -314,8 +316,9 @@ complete.
 - Replace an existing target with `overwrite_store` only when it is an empty
   directory or a SigMF-Zarr store, and refuse a target that equals or
   contains an input. Check sample chunk and shard options before replacing
-  anything. A failed import removes only a directory that it created,
-  identified by device and inode.
+  anything. A failed import moves a newly created target to a private name
+  before comparing device and inode and removing it. If another process
+  replaced the target, the error names the retained directory for recovery.
 - Accept only `(str, int)` pickle keys with a label of at most 256
   characters, an `int16` SNR other than a Boolean, and total label text no
   longer than the file. Limit text integers and memo indexes to the ranges
