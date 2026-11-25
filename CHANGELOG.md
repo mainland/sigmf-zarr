@@ -28,6 +28,13 @@ complete.
   without the SigMF-Zarr schema name and a directory of unrelated files,
   raises `FileExistsError` and keeps its content. Without `overwrite=True`,
   the error states whether the target is a SigMF-Zarr store or other content.
+- Raise `OSError` for every failure of a store backend that is not a built-in
+  error class, chained to the original exception. The conversion covers the
+  fsspec backend that SigMF-Zarr opens for a store URL, such as `s3://`, and
+  its construction. A missing backend package raises `OSError` that names the
+  protocol. Built-in error classes, such as `TypeError`, propagate unchanged.
+  The command line reports these failures with exit status 2 and no
+  traceback.
 - Record `sigmf-zarr:dtype` and create `samples` arrays in little-endian byte
   order in both Zarr formats. Recording creation and every importer convert
   big-endian sample values exactly, `sigmf_dtype_to_zarr()` returns the

@@ -69,6 +69,18 @@ opened through an fsspec local file system, as in `local:///data/store.zarr`
 or `simplecache::file:///data/store.zarr`, is a local store. A failed read,
 including a failed remote read, is reported as an issue.
 
+SigMF-Zarr opens the fsspec backend for a store URL, such as `s3://`, and
+converts a backend failure to `OSError`, chained to the original exception.
+The conversion applies to every exception that is not an instance of
+`OSError`, `ValueError`, `LookupError`, `TypeError`, `AttributeError`,
+`NameError`, `ArithmeticError`, `RuntimeError`, `MemoryError`, or
+`AssertionError`. These classes propagate unchanged, so a programming error in
+SigMF-Zarr or a backend still raises its own exception. If the package for a
+backend protocol is not installed, opening the store raises `OSError` with a
+message such as `store backend for 's3' is unavailable: Install s3fs to access
+S3`. A backend object that the caller passes to Zarr or SigMF-Zarr directly is
+not wrapped, so its failures reach the caller unchanged.
+
 `integrity update` recalculates every hash, then checks structure and hash
 presence without reading the samples again.
 
