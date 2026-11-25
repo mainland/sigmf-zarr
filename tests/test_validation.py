@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -48,7 +49,9 @@ def test_validation_walk_uses_zarr_file_url_path(
 
     def record_walk(
         root: Path,
-    ) -> list[validation.ValidationIssue]:
+    ) -> tuple[
+        list[validation.ValidationIssue], list[validation.ValidationIssue]
+    ]:
         """Record each directory the public validator inspects.
 
         Args:
@@ -900,6 +903,105 @@ def test_validation_reports_symbolic_links(tmp_path: Path) -> None:
         ("indexes/zarr.json", "symbolic link below the store root"),
         ("recordings/rec/samples/c", "symbolic link below the store root"),
     ]
+
+
+def _hard_link_messages(report: Any) -> list[tuple[str, str]]:
+    """Return the path and message of each hard-link issue.
+
+    Args:
+        report: Validation report.
+
+    Returns:
+        Path and message pairs for issues that mention hard links.
+    """
+    return [
+        (issue.path, issue.message)
+        for issue in report.issues
+        if "hard links" in issue.message
+    ]
+
+
+def test_validation_reports_hard_linked_file_and_continues(
+    tmp_path: Path,
+) -> None:
+    """A file linked outside the store is reported and validation goes on.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _validation_store(tmp_path)
+    store_path = tmp_path / "validation.zarr"
+    group = zarr.open_group(store_path, path="recordings/rec", mode="r+")
+    _set_attribute(group, "global", "core:version", "1.2")
+    document = store_path / "recordings" / "rec" / "zarr.json"
+    os.link(document, tmp_path / "outside.json")
+
+    report = validate_store(store_path)
+
+    linked = _hard_link_messages(report)
+    assert [path for path, _ in linked] == ["recordings/rec/zarr.json"]
+    assert "2 hard links" in linked[0][1]
+    assert report.recordings_checked == 1
+    assert len(report.issues) > 1
+
+
+def test_validation_reports_each_name_of_a_linked_file(tmp_path: Path) -> None:
+    """Two names inside the store for one file are both reported.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _validation_store(tmp_path)
+    store_path = tmp_path / "validation.zarr"
+    chunks = store_path / "recordings" / "rec" / "samples" / "c"
+    os.link(chunks / "0", chunks / "1")
+
+    report = validate_store(store_path)
+
+    assert sorted(path for path, _ in _hard_link_messages(report)) == [
+        "recordings/rec/samples/c/0",
+        "recordings/rec/samples/c/1",
+    ]
+
+
+def test_validation_reports_hard_links_through_local_url(
+    tmp_path: Path,
+) -> None:
+    """A `local://` URL gives the same hard-link report as a path.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    # Zarr opens synchronous fsspec file systems only with fsspec 2024.12 or
+    # later.
+    pytest.importorskip("fsspec.implementations.asyn_wrapper")
+    _validation_store(tmp_path)
+    store_path = tmp_path / "validation.zarr"
+    os.link(
+        store_path / "recordings" / "rec" / "zarr.json",
+        tmp_path / "outside.json",
+    )
+
+    by_path = validate_store(store_path)
+    by_url = validate_store(f"local://{store_path}")
+
+    assert _hard_link_messages(by_url) == _hard_link_messages(by_path)
+    assert len(_hard_link_messages(by_url)) == 1
+
+
+def test_validation_reports_no_hard_links_in_a_plain_store(
+    tmp_path: Path,
+) -> None:
+    """A store without hard links reports none.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+    """
+    _validation_store(tmp_path)
+
+    assert (
+        _hard_link_messages(validate_store(tmp_path / "validation.zarr")) == []
+    )
 
 
 def _set_attribute(

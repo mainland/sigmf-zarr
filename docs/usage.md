@@ -63,9 +63,10 @@ more than the limit. The limit also applies with `--skip-integrity`.
 Before it reads a local store, `validate` lists the directory tree without
 following links. If it finds a symbolic link, an entry that is neither a
 regular file nor a directory, such as a FIFO or device, or a directory that it
-cannot list, it reports each one and reads no store content. A store opened
-through an fsspec local file system, as in `local:///data/store.zarr` or
-`simplecache::file:///data/store.zarr`, is a local store. A failed read,
+cannot list, it reports each one and reads no store content. It also reports
+each regular file with more than one hard link and continues validation. A store
+opened through an fsspec local file system, as in `local:///data/store.zarr`
+or `simplecache::file:///data/store.zarr`, is a local store. A failed read,
 including a failed remote read, is reported as an issue.
 
 `integrity update` recalculates every hash, then checks structure and hash

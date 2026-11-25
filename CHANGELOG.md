@@ -116,6 +116,10 @@ complete.
 
 ### Integrity, validation, and provenance
 
+- Report each regular file in a local store with more than one hard link as a
+  validation issue, and continue validating. A write through `local://` or
+  `simplecache::file://` changes such a file in place, including its other
+  names outside the store.
 - Maintain logical sample, metadata, recording, collection, and store SHA-512
   hashes that do not depend on the physical Zarr encoding. Array hashes cover
   fixed logical slabs, so verification decodes each chunk once. The store hash

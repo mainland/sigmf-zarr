@@ -831,7 +831,9 @@ _EMPTY_NAMES: tuple[str, ...] = ()
 """Child names used after a listing failure."""
 
 
-def _local_file_issues(root: Path) -> list[ValidationIssue]:
+def _local_file_issues(
+    root: Path,
+) -> tuple[list[ValidationIssue], list[ValidationIssue]]:
     """Report entries below a local store root that are unsafe to read.
 
     The walk uses `lstat` information only and never follows a link or opens a
@@ -840,18 +842,25 @@ def _local_file_issues(root: Path) -> list[ValidationIssue]:
     never end. Zarr also resolves keys inside a directory that cannot be
     listed, so a link hidden there would go unreported.
 
+    A regular file with more than one hard link is reported separately, because
+    it does not make a read unsafe. A store opened through an fsspec local file
+    system writes such a file in place, which changes every other name for it.
+
     Args:
         root: Local store root. A root that the caller names through a symbolic
             link is followed.
 
     Returns:
-        One issue for each symbolic link, each entry that is neither a regular
-        file nor a directory, and each directory that cannot be listed. None
-        when `root` is not a directory.
+        A pair. The first item holds one issue for each symbolic link, each
+        entry that is neither a regular file nor a directory, and each
+        directory that cannot be listed. The second holds one issue for each
+        regular file with more than one hard link. Both are empty when `root`
+        is not a directory.
     """
     if not root.is_dir():
-        return []
+        return [], []
     issues = []
+    linked = []
     pending = [""]
     while pending:
         relative = pending.pop()
@@ -875,6 +884,18 @@ def _local_file_issues(root: Path) -> list[ValidationIssue]:
                     pending.append(path)
                     continue
                 elif entry.is_file(follow_symlinks=False):
+                    # DirEntry does not cache the link count on Linux, so this
+                    # costs one extra lstat per file.
+                    links = entry.stat(follow_symlinks=False).st_nlink
+                    if links > 1:
+                        linked.append(
+                            ValidationIssue(
+                                path,
+                                f"file has {links} hard links, so a write "
+                                "through an fsspec local file system can "
+                                "change a file outside the store",
+                            )
+                        )
                     continue
                 else:
                     message = (
@@ -884,7 +905,7 @@ def _local_file_issues(root: Path) -> list[ValidationIssue]:
             except OSError as exc:
                 message = f"cannot be inspected: {exc.strerror or exc}"
             issues.append(ValidationIssue(path, message))
-    return issues
+    return issues, linked
 
 
 def _reported[T](
@@ -1497,15 +1518,16 @@ def validate_store(
         )
     )
     local_root = backend_local_root(backend)
+    linked_issues: list[ValidationIssue] = []
     if local_root is not None:
-        file_issues = _local_file_issues(local_root)
+        file_issues, linked_issues = _local_file_issues(local_root)
         if file_issues:
             # Reading content could block, exhaust memory, or follow a link out
             # of the store.
             return ValidationReport(
                 issues=tuple(
                     sorted(
-                        file_issues,
+                        file_issues + linked_issues,
                         key=lambda issue: (issue.path, issue.message),
                     )
                 ),
@@ -1521,6 +1543,7 @@ def validate_store(
     # The local walk above has ruled out special files and links, so these
     # whole-store reads cannot block or leave the store.
     issues = _hierarchy_issues(store)
+    issues.extend(linked_issues)
     issues.extend(_orphan_prefix_issues(store))
     integrity_issue = _integrity_type_issue("/", store.metadata())
     if integrity_issue is not None:
