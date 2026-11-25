@@ -522,6 +522,10 @@ When the last capture of an unbatched recording has an explicit
 of the last sample. `append_samples()` raises `ValueError` before any write in
 that case, so pass `capture=` to describe the appended segment. `set_samples()`
 raises `ValueError` for the same reason when it changes the time length.
+Before replacing samples at a different time length, `set_samples()` also
+checks the existing metadata against the proposed length. If a capture or
+annotation extends beyond the proposed samples, `set_samples()` raises
+`ValueError` before any write.
 
 `validate_store()` reports a recording whose capture or annotation lies
 outside the samples, whose sample indexes are not integers, or whose last
@@ -530,10 +534,12 @@ applies the same sample-span checks unless `force=True`. Export has additional
 requirements. Declare `core:datatype`, select a layout representable in SigMF,
 and check the export plan for metadata or arrays that the export would omit.
 
-A shared capture must pass the checks that `validate_store()` applies. Its
-`core:sample_start` must be a nonnegative integer that does not precede the
-start of the last stored capture, and the capture must satisfy the SigMF
-schema. `append_samples()` raises `ValueError` before any write otherwise.
+A shared capture's `core:sample_start` must be a nonnegative integer at or
+after the start of the last stored capture. For batched recordings, the
+append checks the projected SigMF schema and sample spans for new items and
+any existing items affected by the new shared capture. For unbatched
+recordings, it checks the metadata against the proposed time length.
+`append_samples()` raises `ValueError` before any write if these checks fail.
 
 For independently acquired items, supply `item_captures` with one capture list
 per appended item. Use multiple captures within a list for transitions or
@@ -831,14 +837,19 @@ recording.set_item_metadata_slice(
 )
 ```
 
+`clear_item_metadata()` checks the projected shared metadata for all items
+before removing the local bundles. It raises `ValueError` and keeps the
+bundles if removing them would make an item's projected metadata invalid.
+
 The low-level `mutate_item_metadata()` context remains available for bulk
-encoded-array changes. On exit it reads and validates complete Zarr chunks,
-not individual scalar entries. Like `mutate_samples()`, it cannot resize the
-array. If the body changes the shape, the context restores the original shape,
-even when the body raises. It then raises `ValueError`, unless the body raised
-its own exception. Entries outside a shrunken extent are lost and become empty
-metadata objects. Values written inside the context remain, and the metadata
-hashes remain absent. `SigMFCollection.mutate()` restores the original
+encoded-array changes. On exit it reads one Zarr chunk at a time and checks
+each bundle and its projected SigMF schema and sample spans. Like
+`mutate_samples()`, it cannot resize the array. If the body changes the
+shape, the context restores the original shape, even when the body raises.
+It then raises `ValueError`, unless the body raised its own exception.
+Entries outside a shrunken extent are lost and become empty metadata objects.
+Written values remain if validation fails, and the metadata hashes remain
+absent. `SigMFCollection.mutate()` restores the original
 collection attributes if the body raises or the result is invalid. All
 `item_metadata` chunks use CRC32C so normal reads detect physical corruption
 before JSON is accepted.

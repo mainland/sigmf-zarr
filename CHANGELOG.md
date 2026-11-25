@@ -135,10 +135,19 @@ complete.
   validation issue, and continue validating. A write through `local://` or
   `simplecache::file://` changes such a file in place, including its other
   names outside the store.
+- Validate capture spans against the proposed time length or absolute item
+  positions before an append. Include shared captures supplied by the same
+  call and check existing items affected by a backdated shared capture.
+  Check the projected SigMF schema and sample spans on exit from
+  `mutate_item_metadata()`. Reject `clear_item_metadata()` if the remaining
+  shared metadata would make an item's projection invalid.
 - Reject an unbatched `append_samples()` call without `capture` and a
   `set_samples()` call that changes the time length when the last capture has
   an explicit `core:sample_count`, because the count would no longer end at
   the last sample. Pass `capture=` to append.
+- Check existing metadata against the proposed time length before
+  `set_samples()` changes that length. Reject a replacement that would place
+  a capture or annotation outside the samples.
 - Maintain logical sample, metadata, recording, collection, and store SHA-512
   hashes that do not depend on the physical Zarr encoding. Array hashes cover
   fixed logical slabs, so verification decodes each chunk once. The store hash

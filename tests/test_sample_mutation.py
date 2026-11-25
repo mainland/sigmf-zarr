@@ -8,7 +8,9 @@ from typing import Any
 import numpy as np
 import pytest
 
+from sigmf_zarr.json import JSONObject
 from sigmf_zarr.store import SigMFZarrStore, ZarrFormat
+from sigmf_zarr.validation import validate_store
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -48,6 +50,93 @@ def test_rejected_sample_replacement_preserves_recording(
     assert recording.metadata() == metadata
     assert store.verify_integrity()
     assert store.recordings.open("rec").sample_shape == (4,)
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("section", ["annotations", "captures"])
+def test_sample_replacement_rejects_shrink_past_metadata(
+    tmp_path: Path, zarr_format: ZarrFormat, section: str
+) -> None:
+    """Reject a shorter time axis that would exclude sample metadata.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        section: Metadata section with an entry beyond the proposed extent.
+    """
+    with SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    ) as store:
+        recording = store.recordings.create(
+            "rec",
+            sample_shape=(8,),
+            sample_axes=("time",),
+            captures=[{"core:sample_start": 7}]
+            if section == "captures"
+            else [],
+            annotations=(
+                [{"core:sample_start": 7, "core:sample_count": 1}]
+                if section == "annotations"
+                else []
+            ),
+        )
+        original = np.arange(8, dtype=np.float32)
+        recording.set_samples(original)
+        recording.add_index(
+            "quality", original, axis="time", field="test:quality"
+        )
+        store.update_integrity()
+        metadata = recording.metadata()
+        assert validate_store(store).valid
+
+        entry = "annotation" if section == "annotations" else "capture"
+        with pytest.raises(ValueError, match=rf"{entry} 0 starts at sample 7"):
+            recording.set_samples(np.zeros(4, dtype=np.float32))
+
+        reopened = store.recordings.open("rec")
+        assert reopened.sample_shape == (8,)
+        np.testing.assert_array_equal(reopened.samples[:], original)
+        np.testing.assert_array_equal(reopened.index("quality")[:], original)
+        assert reopened.metadata() == metadata
+        assert store.verify_integrity()
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("time_length", [4, 12])
+def test_sample_replacement_accepts_valid_time_length(
+    tmp_path: Path, zarr_format: ZarrFormat, time_length: int
+) -> None:
+    """Allow length changes that preserve valid capture and annotation spans.
+
+    Args:
+        tmp_path: Pytest temporary path fixture.
+        zarr_format: Physical Zarr format to create.
+        time_length: New time length in samples.
+    """
+    with SigMFZarrStore.create(
+        tmp_path / "store.zarr", zarr_format=zarr_format
+    ) as store:
+        captures: list[JSONObject] = [{"core:sample_start": 12}]
+        annotations: list[JSONObject] = [
+            {"core:sample_start": 12, "core:sample_count": 2}
+        ]
+        recording = store.recordings.create(
+            "rec",
+            sample_shape=(8,),
+            sample_axes=("time",),
+            global_metadata={"core:offset": 10},
+            captures=captures,
+            annotations=annotations,
+        )
+        replacement = np.arange(time_length, dtype=np.float32)
+        recording.set_samples(replacement)
+
+        reopened = store.recordings.open("rec")
+        assert reopened.sample_shape == (time_length,)
+        np.testing.assert_array_equal(reopened.samples[:], replacement)
+        assert reopened.captures == captures
+        assert reopened.annotations == annotations
+        assert validate_store(store).valid
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
